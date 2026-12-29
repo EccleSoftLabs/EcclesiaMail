@@ -29,8 +29,12 @@ use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
     dismissible_dialog, icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
-    ui_icon_pack_tile, ui_input, ui_nav_row, ui_section_header, ui_select, ui_separator, ui_switch,
-    ui_tab, ui_tabs, ui_textarea, ui_theme_chip, ui_theme_family_preview,
+    ui_icon_pack_tile, ui_input, ui_nav_row, ui_progress, ui_section_header, ui_select,
+    ui_separator, ui_spinner, ui_switch, ui_tab, ui_tabs, ui_textarea, ui_theme_chip,
+    ui_theme_family_preview,
+};
+use crate::updater::{
+    CURRENT_VERSION, UpdateChannel, UpdatePhase, build_platform_label, format_byte_size,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,10 +48,11 @@ enum SettingsTab {
     Portability,
     Intelligence,
     Feedback,
+    Updates,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Accounts,
         Self::Privacy,
@@ -56,6 +61,7 @@ impl SettingsTab {
         Self::Portability,
         Self::Intelligence,
         Self::Feedback,
+        Self::Updates,
     ];
 
     const fn label_key(self) -> &'static str {
@@ -68,6 +74,7 @@ impl SettingsTab {
             Self::Portability => "settings.portability",
             Self::Intelligence => "settings.intelligence",
             Self::Feedback => "settings.feedback",
+            Self::Updates => "settings.updates",
         }
     }
 
@@ -87,6 +94,9 @@ impl SettingsTab {
             Self::Portability => "mbox eml pst import export archive backup",
             Self::Intelligence => "ai air-gapped offline byok slm followup guard local model smart",
             Self::Feedback => "sound audio haptic tactile studio cues mechanical",
+            Self::Updates => {
+                "update updates release github version channel stable beta download install about"
+            }
         }
     }
 
@@ -100,6 +110,7 @@ impl SettingsTab {
             Self::Portability => UiIcon::Download,
             Self::Intelligence => UiIcon::Sparkles,
             Self::Feedback => UiIcon::Sliders,
+            Self::Updates => UiIcon::Package,
         }
     }
 }
@@ -337,6 +348,7 @@ fn settings_content(
                             SettingsTab::Portability => portability_tab(store).into_element(),
                             SettingsTab::Intelligence => intelligence_tab(store).into_element(),
                             SettingsTab::Feedback => feedback_tab(store).into_element(),
+                            SettingsTab::Updates => updates_tab(store, close).into_element(),
                         })),
                 ),
         )
@@ -1391,6 +1403,204 @@ fn feedback_tab(store: AppStore) -> View {
                 move |on: &bool| store.set_cues_enabled(*on),
             ),
         )))
+}
+
+fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> View {
+    let channel_items: Vec<SelectItem> = UpdateChannel::ALL
+        .iter()
+        .map(|c| SelectItem::new(c.id(), t!(c.label_key())))
+        .collect();
+    let platform = build_platform_label();
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.updates"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .gap_0p5()
+                                .child(
+                                    text(move || {
+                                        let snap = store.update_state.get();
+                                        match snap.phase {
+                                            UpdatePhase::Idle => t!("updates.status_idle"),
+                                            UpdatePhase::Checking => t!("updates.checking"),
+                                            UpdatePhase::UpToDate => {
+                                                t!("updates.status_up_to_date")
+                                            }
+                                            UpdatePhase::Available => {
+                                                let v =
+                                                    snap.available_version.unwrap_or_else(|| {
+                                                        SharedString::from(CURRENT_VERSION)
+                                                    });
+                                                t!("updates.available_title", version = v.as_ref())
+                                            }
+                                            UpdatePhase::Downloading => t!("updates.downloading"),
+                                            UpdatePhase::Ready => t!("updates.ready_detail"),
+                                            UpdatePhase::Installing => t!("updates.installing"),
+                                            UpdatePhase::Error => t!("updates.status_error"),
+                                        }
+                                    })
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().card_foreground),
+                                )
+                                .child(
+                                    text(move || {
+                                        t!(
+                                            "updates.current_version_line",
+                                            version = CURRENT_VERSION,
+                                            platform = platform.as_str()
+                                        )
+                                    })
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(move || {
+                                        let snap = store.update_state.get();
+                                        match snap.phase {
+                                            UpdatePhase::Downloading => match snap.total_bytes {
+                                                Some(total) if total > 0 => t!(
+                                                    "updates.download_progress",
+                                                    received =
+                                                        format_byte_size(snap.received_bytes),
+                                                    total = format_byte_size(total)
+                                                ),
+                                                _ => t!(
+                                                    "updates.download_progress_unknown",
+                                                    received =
+                                                        format_byte_size(snap.received_bytes)
+                                                ),
+                                            },
+                                            UpdatePhase::Error => snap
+                                                .error
+                                                .map(|e| e.to_string())
+                                                .unwrap_or_else(|| t!("updates.error_hint")),
+                                            _ => t!("updates.subtitle"),
+                                        }
+                                    })
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let snap = store.update_state.get();
+                            match snap.phase {
+                                UpdatePhase::Checking => view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui_spinner(ControlSize::Sm))
+                                    .into_element(),
+                                UpdatePhase::Available
+                                    if snap.can_install_in_app && snap.download_url.is_some() =>
+                                {
+                                    ui_button(
+                                        move || SharedString::from(t!("updates.download_action")),
+                                        ButtonVariant::Primary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::Download),
+                                        move || store.download_available_update(),
+                                    )
+                                    .test_id("settings-update-download-btn")
+                                    .into_element()
+                                }
+                                UpdatePhase::Ready => ui_button(
+                                    move || SharedString::from(t!("updates.install_restart")),
+                                    ButtonVariant::Primary,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Package),
+                                    move || store.install_ready_update(),
+                                )
+                                .test_id("settings-update-install-btn")
+                                .into_element(),
+                                _ => ui_button(
+                                    move || SharedString::from(t!("updates.check_now")),
+                                    ButtonVariant::Outline,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Refresh),
+                                    move || store.check_for_updates(true),
+                                )
+                                .test_id("settings-update-check-btn")
+                                .into_element(),
+                            }
+                        })),
+                )
+                .child(when(
+                    move || {
+                        store.update_state.with(|s| {
+                            matches!(s.phase, UpdatePhase::Checking | UpdatePhase::Downloading)
+                        })
+                    },
+                    move || {
+                        let snap = store.update_state.get();
+                        ui_progress(
+                            snap.progress_percent().unwrap_or(0.0),
+                            snap.phase == UpdatePhase::Checking || snap.total_bytes.is_none(),
+                            move || Some(SharedString::from(t!("updates.downloading"))),
+                        )
+                    },
+                )),
+        )
+        .child(
+            ui_card()
+                .child(setting_row(
+                    move || SharedString::from(t!("updates.auto_check_title")),
+                    move || SharedString::from(t!("updates.auto_check_desc")),
+                    ui_switch(
+                        move || store.auto_check_updates.get(),
+                        move || Some(SharedString::from(t!("updates.auto_check_title"))),
+                        move |on: &bool| store.set_auto_check_updates(*on),
+                    )
+                    .test_id("settings-auto-updates-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("updates.channel_label")),
+                    move || SharedString::from(t!("updates.channel_desc")),
+                    ui_select(
+                        channel_items,
+                        move || Some(SharedString::from(store.update_channel.get().id())),
+                        move || SharedString::from(t!(store.update_channel.get().label_key())),
+                        move || Some(SharedString::from(t!("updates.channel_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_update_channel(UpdateChannel::from_id(id.as_ref()));
+                            }
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("nav.about")),
+                    move || SharedString::from(t!("about.runtime_desc")),
+                    ui_button(
+                        move || SharedString::from(t!("nav.about")),
+                        ButtonVariant::Outline,
+                        ControlSize::Sm,
+                        Some(UiIcon::Info),
+                        move || {
+                            close_settings();
+                            store.open_about();
+                        },
+                    )
+                    .test_id("settings-open-about-btn"),
+                )),
+        )
 }
 
 fn setting_row(

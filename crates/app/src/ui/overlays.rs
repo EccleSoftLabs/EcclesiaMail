@@ -6,14 +6,15 @@ use std::time::Duration;
 use nsh_base::{
     Anchor, ContextMenuElement, HoverCardElement, MenuElement, MenuItemElement, PopoverElement,
     SheetElement, SheetEvent, SubmenuElement, ToastManager, ToastMotion, ToastOptions,
-    ToastStackState, TooltipElement, context_menu, hover_card, menu, menu_item, menu_separator,
-    popover, sheet, submenu, theme, toast, toast_stack, tooltip,
+    ToastStackState, context_menu, hover_card, menu, menu_item, menu_separator, popover, sheet,
+    submenu, theme, toast, toast_stack,
 };
 use nsh_core::LiveRegion;
 use nsh_core::prelude::*;
 use nsh_core::time::now;
+use nsh_ui::{TooltipElement, tooltip as nsh_ui_tooltip};
 
-use crate::ui::controls::{ButtonVariant, ControlSize, ui_button};
+use crate::ui::controls::{ButtonVariant, ControlSize, ui_button, ui_kbd};
 use crate::ui::glass::floating_popup_style;
 use crate::ui::icons::{UiIcon, icon};
 use crate::ui::motion::{FAST_MS, with_row_motion};
@@ -75,11 +76,7 @@ pub fn ui_menu_item(
                     .text_sm()
                     .text_color(move || theme().popover_foreground),
             )
-            .children(shortcut.map(|sc| {
-                text(sc)
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground)
-            })),
+            .children(shortcut.map(ui_kbd)),
     )
 }
 
@@ -141,21 +138,9 @@ pub fn ui_sheet(open: Signal<bool>, content: impl IntoElement) -> SheetElement {
         )
 }
 
-/// Styled hover tooltip wrapping `nsh_base::tooltip()`, passed to an element's `.tooltip(...)`.
+/// Styled hover tooltip backed by `nsh_ui::tooltip()`, passed to an element's `.tooltip(...)`.
 pub fn ui_tooltip(tip: impl IntoReactive<SharedString>) -> TooltipElement {
-    tooltip()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(move || theme().popover)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_md()
-        .child(
-            text(tip)
-                .text_xs()
-                .text_color(move || theme().popover_foreground),
-        )
+    nsh_ui_tooltip().child(text(tip))
 }
 
 /// Payload displayed inside one toast notification card.

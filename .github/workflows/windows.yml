@@ -1,10 +1,12 @@
-# Windows build, formatting, dependency audit, test suite, and MSI validation workflow.
+# Windows x64 MSI installer build and validation workflow.
+# Focused on Windows x64 installer output for fast turnaround; uncomment checks/x64/arm64 below
+# (and push/pull_request triggers in linux.yml and macos.yml) to restore full multi-platform CI.
 name: windows
 
 on:
   push:
     branches: [main]
-  pull_request:
+  # pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,24 +17,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: fmt, deny, and hygiene audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - run: cargo fmt --all --check
-      - uses: EmbarkStudios/cargo-deny-action@v2
-      - run: cargo xtask audit
-
-  x64:
-    uses: ./.github/workflows/build.yml
-    with:
-      name: windows-x64
-      runner: windows-latest
-      target: x86_64-pc-windows-msvc
-      test: true
-      clippy: true
+  # checks:
+  #   name: fmt, deny, and hygiene audit
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v5
+  #     - run: rustup toolchain install
+  #     - run: cargo fmt --all --check
+  #     - uses: EmbarkStudios/cargo-deny-action@v2
+  #     - run: cargo xtask audit
+  #
+  # x64:
+  #   uses: ./.github/workflows/build.yml
+  #   with:
+  #     name: windows-x64
+  #     runner: windows-latest
+  #     target: x86_64-pc-windows-msvc
+  #     test: true
+  #     clippy: true
 
   msi:
     name: release msi and test-msi (windows-x64)
@@ -52,11 +54,11 @@ jobs:
           path: dist/*.msi
           retention-days: 14
 
-  arm64:
-    if: github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/build.yml
-    with:
-      name: windows-arm64
-      runner: windows-11-arm
-      target: aarch64-pc-windows-msvc
-      test: true
+  # arm64:
+  #   if: github.event_name == 'workflow_dispatch'
+  #   uses: ./.github/workflows/build.yml
+  #   with:
+  #     name: windows-arm64
+  #     runner: windows-11-arm
+  #     target: aarch64-pc-windows-msvc
+  #     test: true

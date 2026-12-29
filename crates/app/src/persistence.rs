@@ -108,12 +108,18 @@ pub struct AppSettings {
     pub quiet_hours_vip_only: bool,
     /// Selected v4 bird application icon (Carrier Dove by default).
     pub app_icon: AppIconStyle,
-    /// Selected interface UI icon pack (Ecclesia Classic or Kubai Line/Duotone/Layered).
+    /// Selected interface UI icon pack (Kubai Line by default; Classic, Duotone, and Layered optional).
     pub ui_icon_pack: UiIconPack,
     /// Whether changing the application icon also refreshes Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: bool,
     /// Whether the user dismissed the compact keyboard shortcuts coach tip in the triage list.
     pub tip_dismissed: bool,
+    /// Whether EcclesiaMail automatically checks for new releases in the background on desktop.
+    pub auto_check_updates: bool,
+    /// Preferred release channel (`"stable"` or `"beta"`).
+    pub update_channel: String,
+    /// Optional semver release tag explicitly skipped by the user.
+    pub skipped_update_version: String,
 }
 
 impl Default for AppSettings {
@@ -150,9 +156,12 @@ impl Default for AppSettings {
             quiet_hours_enabled: false,
             quiet_hours_vip_only: false,
             app_icon: AppIconStyle::CarrierDove,
-            ui_icon_pack: UiIconPack::Classic,
+            ui_icon_pack: UiIconPack::KubaiLine,
             sync_shell_icon_shortcuts: true,
             tip_dismissed: false,
+            auto_check_updates: true,
+            update_channel: "stable".to_owned(),
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -575,8 +584,11 @@ mod tests {
             quiet_hours_enabled: true,
             quiet_hours_vip_only: true,
             app_icon: AppIconStyle::BarnSwallow,
-            ui_icon_pack: UiIconPack::KubaiLine,
+            ui_icon_pack: UiIconPack::Classic,
             sync_shell_icon_shortcuts: false,
+            auto_check_updates: false,
+            update_channel: "beta".to_owned(),
+            skipped_update_version: "0.2.0".to_owned(),
             ..Default::default()
         };
         settings
@@ -612,8 +624,11 @@ mod tests {
         assert!(loaded.quiet_hours_enabled);
         assert!(loaded.quiet_hours_vip_only);
         assert_eq!(loaded.app_icon, AppIconStyle::BarnSwallow);
-        assert_eq!(loaded.ui_icon_pack, UiIconPack::KubaiLine);
+        assert_eq!(loaded.ui_icon_pack, UiIconPack::Classic);
         assert!(!loaded.sync_shell_icon_shortcuts);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.update_channel, "beta");
+        assert_eq!(loaded.skipped_update_version, "0.2.0");
         assert_eq!(
             loaded.custom_shortcuts.get("archive").map(String::as_str),
             Some("shift+e")

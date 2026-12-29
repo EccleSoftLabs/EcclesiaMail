@@ -1,0 +1,90 @@
+# Automated GitHub Release workflow publishing Windows MSI installer, SHA-256 checksum,
+# and NSH-compatible `latest.json` update manifest for EcclesiaMail's in-app updater.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+      release_number:
+        description: 'Sequential MSI release counter (e.g. 1)'
+        required: false
+        default: '1'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    name: build windows-x64 msi and manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-x64
+      - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
+      - name: Build and verify Windows MSI
+        shell: pwsh
+        run: |
+          $rel = if ("${{ inputs.release_number }}" -ne "") { "${{ inputs.release_number }}" } else { "1" }
+          cargo xtask dist --release $rel
+          cargo xtask test-msi
+      - name: Generate SHA-256 checksum and NSH latest.json manifest
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $msi = Get-ChildItem dist\*.msi | Sort-Object LastWriteTime | Select-Object -Last 1
+          if (-not $msi) { throw "No MSI produced in dist/" }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $stream = [IO.File]::OpenRead($msi.FullName)
+          try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+          } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+          }
+          "$hash  $($msi.Name)" | Set-Content -Encoding ascii -NoNewline "$($msi.FullName).sha256"
+          $manifest = [ordered]@{
+            id = "com.ecclesiamail.app"
+            version = $ver
+            notes = "EcclesiaMail $tag release. See https://github.com/${{ github.repository }}/releases/tag/$tag for full changelog."
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url = "https://github.com/${{ github.repository }}/releases/download/$tag/$($msi.Name)"
+                sha256 = $hash
+                size = $msi.Length
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 "dist/latest.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: |
+            dist/*.msi
+            dist/*.msi.sha256
+            dist/latest.json
+          retention-days: 30
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $assets = @(Get-ChildItem dist\*.msi, dist\*.msi.sha256, dist\latest.json | ForEach-Object { $_.FullName })
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "EcclesiaMail $tag" --generate-notes
+          }

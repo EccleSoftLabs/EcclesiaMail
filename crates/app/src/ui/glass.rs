@@ -10,6 +10,7 @@ use nsh_core::GlassEffect;
 use nsh_core::element::StyleRefinement;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
+use nsh_ui::theme::{semantic::RADIUS_LG, theme as nsh_ui_theme};
 
 use crate::theme::{
     canvas_bg, canvas_fg, paper_dark_bg, paper_dark_fg, paper_light_bg, paper_light_fg,
@@ -72,9 +73,10 @@ pub fn shell_rail_surface(rail: View) -> View {
 /// Acrylic-safe fill on Windows 11, and crisp opaque surface on Linux.
 #[must_use]
 pub fn floating_popup_style(s: StyleRefinement) -> StyleRefinement {
+    let t = nsh_ui_theme();
     let base = s
         .p_1()
-        .rounded(px(12.0))
+        .rounded(move || t.length(RADIUS_LG))
         .border_curve(BorderCurve::Continuous);
     if is_ios_liquid_glass() {
         base.glass_effect(GlassEffect::Regular)

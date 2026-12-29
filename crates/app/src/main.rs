@@ -74,7 +74,7 @@ fn main() -> ExitCode {
             append_redacted_diagnostic(&bg_support, "desktop session started");
         });
 
-    platform::run_app(
+    let exit = platform::run_app(
         platform::AppSource::Rust(ecclesiamail_app::root()),
         platform::AppOptions {
             title: "EcclesiaMail".to_owned(),
@@ -83,7 +83,15 @@ fn main() -> ExitCode {
             size: initial_size,
             ..Default::default()
         },
-    )
+    );
+    #[cfg(target_os = "linux")]
+    {
+        exit.into()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        exit
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

@@ -993,24 +993,24 @@ impl FromStr for AppIconStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiIconPack {
-    /// Built-in EcclesiaMail 1.5px geometric vector icons (default).
+    /// Animated Kubai Line vector icons with 1.5px strokes and hover motion (default).
     #[default]
-    Classic,
-    /// Animated Kubai Line vector icons with 1.5px strokes and hover motion.
     KubaiLine,
     /// Animated Kubai Duotone two-tone vector icons with hover motion.
     KubaiDuotone,
     /// Animated Kubai Layered vector icons with hover motion.
     KubaiLayered,
+    /// Built-in EcclesiaMail 1.5px static geometric vector icons.
+    Classic,
 }
 
 impl UiIconPack {
     /// All selectable interface icon packs in Settings display order.
     pub const ALL: [Self; 4] = [
-        Self::Classic,
         Self::KubaiLine,
         Self::KubaiDuotone,
         Self::KubaiLayered,
+        Self::Classic,
     ];
 
     /// Stable persisted identifier stored in `settings.toml`.
@@ -1090,8 +1090,10 @@ mod app_icon_style_tests {
 
     #[test]
     fn ui_icon_pack_invariants_and_roundtrips() {
-        assert_eq!(UiIconPack::default(), UiIconPack::Classic);
+        assert_eq!(UiIconPack::default(), UiIconPack::KubaiLine);
         assert_eq!(UiIconPack::ALL.len(), 4);
+        assert_eq!(UiIconPack::ALL[0], UiIconPack::KubaiLine);
+        assert!(UiIconPack::ALL.contains(&UiIconPack::Classic));
         let mut seen = HashSet::new();
         for pack in UiIconPack::ALL {
             assert!(seen.insert(pack.id()));
@@ -1099,6 +1101,7 @@ mod app_icon_style_tests {
             assert_eq!(pack.to_string().parse::<UiIconPack>().ok(), Some(pack));
         }
         assert_eq!(UiIconPack::from_id("kubai"), Some(UiIconPack::KubaiLine));
+        assert_eq!(UiIconPack::from_id("classic"), Some(UiIconPack::Classic));
         assert_eq!(UiIconPack::from_id("unknown-pack"), None);
     }
 

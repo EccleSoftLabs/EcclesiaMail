@@ -13,11 +13,12 @@ pub mod motion;
 pub mod overlays;
 
 pub use controls::{
-    BadgeTone, ButtonVariant, ControlSize, ui_app_icon_tile, ui_avatar, ui_avatar_tinted, ui_badge,
-    ui_badge_reactive, ui_button, ui_card, ui_email_cta_button, ui_empty_state, ui_icon_button,
-    ui_icon_pack_tile, ui_inline_link, ui_input, ui_input_spellcheck, ui_mini_theme_preview,
-    ui_nav_row, ui_section_header, ui_select, ui_separator, ui_switch, ui_tab, ui_tabs,
-    ui_textarea, ui_theme_chip, ui_theme_family_preview, ui_unread_dot,
+    BadgeTone, ButtonVariant, ControlSize, ui_alert, ui_app_icon_tile, ui_avatar, ui_avatar_tinted,
+    ui_badge, ui_badge_reactive, ui_button, ui_card, ui_email_cta_button, ui_empty_state,
+    ui_icon_button, ui_icon_pack_tile, ui_inline_link, ui_input, ui_input_spellcheck, ui_kbd,
+    ui_mini_theme_preview, ui_nav_row, ui_progress, ui_section_header, ui_select, ui_separator,
+    ui_spinner, ui_switch, ui_tab, ui_tabs, ui_textarea, ui_theme_chip, ui_theme_family_preview,
+    ui_unread_dot,
 };
 pub use feedback::{CueKind, StudioCues};
 pub use glass::{floating_popup_style, opaque_canvas, shell_rail_surface};

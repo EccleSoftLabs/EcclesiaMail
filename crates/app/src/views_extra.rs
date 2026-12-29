@@ -17,7 +17,7 @@ use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
     dismissible_dialog, icon, ui_avatar_tinted, ui_badge, ui_badge_reactive, ui_button, ui_card,
-    ui_empty_state, ui_icon_button, ui_input, ui_nav_row, ui_section_header, ui_separator,
+    ui_empty_state, ui_icon_button, ui_input, ui_kbd, ui_nav_row, ui_section_header, ui_separator,
     ui_tooltip,
 };
 
@@ -971,22 +971,9 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
                                         .child(when(
                                             move || !cmd.display_shortcut(store).is_empty(),
                                             move || {
-                                                view()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(px(4.0))
-                                                .bg(move || theme().muted)
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .child(
-                                                    text(move || cmd.display_shortcut(store))
-                                                        .text_xs()
-                                                        .font_family(
-                                                            "JetBrains Mono, Consolas, monospace",
-                                                        )
-                                                        .tabular_nums()
-                                                        .text_color(move || theme().foreground),
-                                                )
+                                                ui_kbd(move || {
+                                                    SharedString::from(cmd.display_shortcut(store))
+                                                })
                                             },
                                         ))
                                 }))

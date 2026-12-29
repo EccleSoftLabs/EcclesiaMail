@@ -332,6 +332,20 @@ pub fn warning_foreground() -> AdaptiveColor {
         .unwrap_or(theme().foreground)
 }
 
+/// Semantic informational color token (hue 250), aligned with `nsh-ui` `Info` alerts and badges.
+#[must_use]
+pub fn info() -> AdaptiveColor {
+    theme().color("info").unwrap_or(theme().primary)
+}
+
+/// Semantic foreground drawn over [`info`].
+#[must_use]
+pub fn info_foreground() -> AdaptiveColor {
+    theme()
+        .color("info-foreground")
+        .unwrap_or(theme().primary_foreground)
+}
+
 /// Semantic encrypted-channel badge color token (hue 165).
 #[must_use]
 pub fn encrypted() -> AdaptiveColor {
@@ -418,6 +432,7 @@ mod tests {
         ("destructive-foreground", "destructive"),
         ("success-foreground", "success"),
         ("warning-foreground", "warning"),
+        ("info-foreground", "info"),
         ("encrypted-foreground", "encrypted"),
         ("vip-foreground", "vip"),
     ];

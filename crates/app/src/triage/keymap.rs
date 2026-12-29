@@ -360,7 +360,7 @@ pub fn execute_command(store: AppStore, action: CommandAction) {
 /// Registers modal keyboard triage shortcuts and global palette bindings on the current component
 /// owner, strictly suspending single-key triage keys behind open modals, secondary views, text
 /// inputs, and the Settings shortcut recorder.
-pub fn bind_workspace_shortcuts(store: AppStore, search_ref: ElementRef) {
+pub fn bind_workspace_shortcuts(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) {
     let always = KeyOptions {
         when: When::Always,
         ..KeyOptions::default()
@@ -510,7 +510,9 @@ pub fn bind_workspace_shortcuts(store: AppStore, search_ref: ElementRef) {
     on_key_with("/", not_editing, move |_| {
         if can_triage() {
             store.active_section.set(WorkspaceSection::Mail);
-            search_ref.focus();
+            if let Some(api) = search_ref.api::<nsh_ui::InputApi>() {
+                api.focus();
+            }
         }
     });
 }

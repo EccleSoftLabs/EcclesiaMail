@@ -423,7 +423,7 @@ fn validate_executable(program: &Path) -> Result<PathBuf, SandboxError> {
 }
 
 /// Strips the Windows verbatim `\\?\` prefix for Win32 APIs that prefer normal DOS paths.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {

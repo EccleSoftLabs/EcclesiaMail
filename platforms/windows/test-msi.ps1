@@ -471,21 +471,29 @@ try {
         if ($crtFound.Count -gt 0) { $resolvedCrt = $crtFound[0] }
     }
 
-    $extractedFiles = @(Get-ChildItem -Path $extractDir -Recurse -File)
-    foreach ($fileKey in $filesTbl.Keys) {
-        $match = $extractedFiles | Where-Object { $_.Name -ieq $fileKey } | Select-Object -First 1
-        Assert-True ($null -ne $match) "Unpacked payload missing '$fileKey'"
-        if ($null -ne $match) {
-            $srcPath = if ($fileKey -ieq 'ecclesiamail.exe') { $exeFull }
-                elseif ($fileKey -ieq 'ecclesiamail-cli.exe') { $cliFull }
-                elseif ($resolvedCrt) { Join-Path $resolvedCrt $fileKey }
-                else { $null }
-            if ($srcPath -and (Test-Path $srcPath)) {
-                $srcHash = (Get-FileHash -Path $srcPath -Algorithm SHA256).Hash
-                $dstHash = (Get-FileHash -Path $match.FullName -Algorithm SHA256).Hash
-                Assert-True ($srcHash -eq $dstHash) "SHA-256 mismatch for '$fileKey' (expected $srcHash, got $dstHash)"
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $extractedFiles = @(Get-ChildItem -Path $extractDir -Recurse -File)
+        foreach ($fileKey in $filesTbl.Keys) {
+            $match = $extractedFiles | Where-Object { $_.Name -ieq $fileKey } | Select-Object -First 1
+            Assert-True ($null -ne $match) "Unpacked payload missing '$fileKey'"
+            if ($null -ne $match) {
+                $srcPath = if ($fileKey -ieq 'ecclesiamail.exe') { $exeFull }
+                    elseif ($fileKey -ieq 'ecclesiamail-cli.exe') { $cliFull }
+                    elseif ($resolvedCrt) { Join-Path $resolvedCrt $fileKey }
+                    else { $null }
+                if ($srcPath -and (Test-Path $srcPath)) {
+                    $srcStream = [IO.File]::OpenRead($srcPath)
+                    try { $srcHash = [BitConverter]::ToString($sha256.ComputeHash($srcStream)).Replace('-', '') } finally { $srcStream.Dispose() }
+                    $dstStream = [IO.File]::OpenRead($match.FullName)
+                    try { $dstHash = [BitConverter]::ToString($sha256.ComputeHash($dstStream)).Replace('-', '') } finally { $dstStream.Dispose() }
+                    Assert-True ($srcHash -eq $dstHash) "SHA-256 mismatch for '$fileKey' (expected $srcHash, got $dstHash)"
+                }
             }
         }
+    }
+    finally {
+        $sha256.Dispose()
     }
 
     if ($failures.Count -gt 0) {

@@ -4,8 +4,10 @@
 //! - Strict RFC 6068 `mailto:` URI parsing and header-injection refusal
 //! - Native print spool PDF generation and bundled Windows icon verification
 
+#[cfg(target_os = "windows")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::time::Duration;
 
 use ecclesiamail_platform::app_icon::{EXPECTED_ICON_FRAME_SIZES, verify_icon_assets};
@@ -13,7 +15,9 @@ use ecclesiamail_platform::associations::{
     MailtoError, entries, format_mailto, icon_resource_id, parse_mailto,
 };
 use ecclesiamail_platform::print::PrintJob;
-use ecclesiamail_platform::sandbox::{SandboxError, SandboxPolicy, SandboxedChild};
+#[cfg(target_os = "windows")]
+use ecclesiamail_platform::sandbox::SandboxedChild;
+use ecclesiamail_platform::sandbox::{SandboxError, SandboxPolicy};
 
 #[test]
 fn rejects_invalid_and_traversal_scratch_paths() {

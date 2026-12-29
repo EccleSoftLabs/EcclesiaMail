@@ -6,8 +6,8 @@ EcclesiaMail incorporates and links against open-source software components. All
 
 | Component | License | Purpose |
 | --- | --- | --- |
-| **Native Shell (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-platform-*`, `nsh-testing`, `nsh-ui`)** | Apache-2.0 | Native cross-platform UI engine, official styled component library, and OS view backends |
-| **Kubai Icons (`kubai-icons`, `kubai-icons-nsh`)** | MIT | Optional animated vector UI icon packs (Line, Duotone, Layered) for Native Shell |
+| **Native Shell (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-platform-*`, `nsh-testing`, `nsh-updater`, `nsh-ui`)** | Apache-2.0 | Native cross-platform UI engine, official styled component library, in-app updater, and OS view backends |
+| **Kubai Icons (`kubai-icons`, `kubai-icons-nsh`)** | MIT | Default animated vector UI icon packs (Line, Duotone, Layered) for Native Shell |
 | **SQLite / `rusqlite`** | Public Domain / MIT | Embedded local relational message and metadata vault |
 | **Tantivy** | MIT | Full-text search index engine backed by encrypted disk segments |
 | **`html5ever`** | MIT / Apache-2.0 | Standards-compliant HTML5 parser |

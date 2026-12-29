@@ -158,11 +158,17 @@ pub enum UiIcon {
     EyeOff,
     /// Document / attachment file text.
     FileText,
+    /// Informational circle (About, version & status info).
+    Info,
+    /// Source repository branch / releases indicator.
+    GitBranch,
+    /// Software package / installer release indicator.
+    Package,
 }
 
 impl UiIcon {
     /// Total number of registered icons.
-    const COUNT: usize = 71;
+    const COUNT: usize = 74;
 
     const fn index(self) -> usize {
         match self {
@@ -237,6 +243,9 @@ impl UiIcon {
             Self::PanelBottom => 68,
             Self::EyeOff => 69,
             Self::FileText => 70,
+            Self::Info => 71,
+            Self::GitBranch => 72,
+            Self::Package => 73,
         }
     }
 
@@ -441,6 +450,15 @@ impl UiIcon {
             Self::FileText => {
                 r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/>"#
             }
+            Self::Info => {
+                r#"<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>"#
+            }
+            Self::GitBranch => {
+                r#"<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#
+            }
+            Self::Package => {
+                r#"<path d="M16.5 9.4 7.55 4.24"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/>"#
+            }
         }
     }
 
@@ -518,6 +536,9 @@ impl UiIcon {
             Self::PanelBottom => line::panel_bottom(),
             Self::EyeOff => line::eye_off(),
             Self::FileText => line::file_text(),
+            Self::Info => line::info(),
+            Self::GitBranch => line::git_branch(),
+            Self::Package => line::package(),
         }
     }
 
@@ -592,6 +613,9 @@ impl UiIcon {
             Self::PanelBottom => duotone::panel_bottom(),
             Self::EyeOff => duotone::eye_off(),
             Self::FileText => duotone::file_text(),
+            Self::Info => duotone::info(),
+            Self::GitBranch => duotone::git_branch(),
+            Self::Package => duotone::package(),
         }
     }
 
@@ -668,6 +692,9 @@ impl UiIcon {
             Self::PanelBottom => layered::panel_bottom(),
             Self::EyeOff => layered::eye_off(),
             Self::FileText => layered::file_text(),
+            Self::Info => layered::info(),
+            Self::GitBranch => layered::git_branch(),
+            Self::Package => layered::package(),
         }
     }
 
@@ -746,7 +773,7 @@ pub fn icon(
 ) -> impl IntoElement {
     let pack = use_context::<AppStore>().map(|s| s.ui_icon_pack);
     dynamic(move || {
-        let active = pack.map_or(UiIconPack::Classic, |sig| sig.get());
+        let active = pack.map_or_else(UiIconPack::default, |sig| sig.get());
         icon_in_pack(active, kind, size_pt, tint)
     })
 }
@@ -760,7 +787,7 @@ pub fn dynamic_icon(
 ) -> impl IntoElement {
     let pack = use_context::<AppStore>().map(|s| s.ui_icon_pack);
     dynamic(move || {
-        let active = pack.map_or(UiIconPack::Classic, |sig| sig.get());
+        let active = pack.map_or_else(UiIconPack::default, |sig| sig.get());
         icon_in_pack(active, kind(), size_pt, tint)
     })
 }

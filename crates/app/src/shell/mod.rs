@@ -13,6 +13,7 @@ use nsh_core::element::desktop::{
 };
 use nsh_core::prelude::*;
 
+use crate::about_ui::about_view;
 use crate::calendar_ui::calendar_view;
 use crate::collab_ui::collab_view;
 use crate::composer::{composer_modal, undo_send_live_banner};
@@ -56,7 +57,7 @@ enum MailLayoutMode {
 /// `Dossier`, `RawSource`) are mounted strictly lazily behind `when(...)` / `dynamic(...)` so
 /// cold start stays fast and idle RAM stays low.
 pub fn workspace_shell(store: AppStore) -> impl IntoElement {
-    let search_ref = element_ref();
+    let search_ref = component_ref::<nsh_ui::Input>();
     store.register_search_ref(search_ref);
     bind_workspace_shortcuts(store, search_ref);
     sync_native_application_menu(store);
@@ -178,6 +179,7 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
                                 }
                                 WorkspaceSection::Rules => rules_view(store).into_element(),
                                 WorkspaceSection::TeamNotes => collab_view(store).into_element(),
+                                WorkspaceSection::About => about_view(store).into_element(),
                             })
                         })),
                 )
@@ -246,7 +248,7 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
 
 fn mail_workspace(
     store: AppStore,
-    search_ref: ElementRef,
+    search_ref: ComponentRef<nsh_ui::Input>,
     mail_layout: Memo<MailLayoutMode>,
 ) -> View {
     let bottom_list_height = signal(280.0_f32);
@@ -1203,6 +1205,23 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                 },
                             )
                             .test_id("rail-settings-btn"),
+                        )
+                        .child(
+                            ui_nav_row(
+                                UiIcon::Info,
+                                move || SharedString::from(t!("nav.about")),
+                                move || store.active_section.get() == WorkspaceSection::About,
+                                move || {
+                                    store
+                                        .update_state
+                                        .with(|u| u.is_offering().then_some(1usize))
+                                },
+                                move || {
+                                    close_drawer_if_compact();
+                                    store.open_about();
+                                },
+                            )
+                            .test_id("rail-about-btn"),
                         ),
                 ),
         ),

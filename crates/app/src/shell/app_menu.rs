@@ -25,7 +25,16 @@ pub fn sync_native_application_menu(store: AppStore) {
         let bind_shortcut =
             |s: &'static str| -> Option<&'static str> { if recording { None } else { Some(s) } };
 
-        let mut app_items = vec![MenuItem::role(MenuRole::About)];
+        let mut app_items = vec![
+            MenuItem::new(t!("nav.about")).on_select(move || {
+                store.open_about();
+            }),
+            MenuItem::new(t!("menu.check_updates")).on_select(move || {
+                store.open_about();
+                store.check_for_updates(true);
+            }),
+            MenuItem::separator(),
+        ];
         let mut settings_item = MenuItem::new(t!("nav.settings")).on_select(move || {
             store.open_settings();
         });
@@ -285,5 +294,20 @@ pub fn titlebar_app_menu(store: AppStore) -> impl IntoElement {
         Some(UiIcon::Settings),
         Some(SharedString::from(key_label("mod+,"))),
         move || store.open_settings(),
+    ))
+    .child(ui_menu_item(
+        move || SharedString::from(t!("menu.check_updates")),
+        Some(UiIcon::Refresh),
+        None,
+        move || {
+            store.open_about();
+            store.check_for_updates(true);
+        },
+    ))
+    .child(ui_menu_item(
+        move || SharedString::from(t!("nav.about")),
+        Some(UiIcon::Info),
+        None,
+        move || store.open_about(),
     ))
 }

@@ -1,0 +1,1007 @@
+//! Dedicated **About** workspace page modeled on Argus's clean overview, project link cards,
+//! diagnostics tools, license/notices viewers, and live in-app NSH updater workflow, built
+//! exclusively from `nsh-ui` components and EcclesiaMail's OKLCH design tokens.
+
+use std::time::Duration;
+
+use nsh_base::theme;
+use nsh_core::element::ImageSrc;
+use nsh_core::prelude::*;
+use nsh_ui::{
+    AlertVariant, ButtonVariant as NshButtonVariant, Size as NshSize, button as nsh_ui_button,
+    card, card_content, card_description, card_header, card_title, description_details,
+    description_item, description_list, description_term,
+};
+
+use crate::app_icon::preview_data_uri;
+use crate::state::AppStore;
+use crate::ui::{
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
+    dismissible_dialog, icon, ui_alert, ui_badge, ui_button, ui_card, ui_icon_button, ui_progress,
+    ui_section_header, ui_separator, ui_spinner,
+};
+use crate::updater::{
+    AboutCheckOutcome, AboutUpdateCheck, CURRENT_VERSION, GITHUB_DISCUSSIONS_URL,
+    GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL, KUBAI_ICONS_URL, NSH_UI_WEBSITE_URL,
+    NSH_WEBSITE_URL, UpdatePhase, build_platform_label, follow_about_check, format_byte_size,
+    is_offering_phase,
+};
+
+const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../../../THIRD_PARTY_NOTICES.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutDialog {
+    WhatsNew,
+    License,
+    Notices,
+}
+
+fn open_external_url(url: &'static str) {
+    let target = url.to_owned();
+    spawn(async move {
+        let _ = open_url(target).await;
+    });
+}
+
+fn open_logs_directory(store: AppStore) {
+    let log_dir = store.support_dir_path().join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&log_dir)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&log_dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&log_dir).spawn();
+    }
+}
+
+/// Renders the dedicated **About** workspace page (`WorkspaceSection::About`) with hero overview,
+/// live NSH in-app update actions, project link cards, runtime description list, diagnostics copy,
+/// log directory shortcut, and in-app License & Third-Party Notices viewers.
+pub fn about_view(store: AppStore) -> impl IntoElement {
+    let active_dialog = signal(None::<AboutDialog>);
+    let asked_check = signal(AboutUpdateCheck::Idle);
+
+    // Follow an About-initiated manual update check through completion and emit one concise toast.
+    effect(move || {
+        let snap = store.update_state.get();
+        let current_asked = asked_check.get_untracked();
+        let (next_asked, outcome) =
+            follow_about_check(current_asked, snap.phase, snap.checks_ended);
+        if next_asked != current_asked {
+            asked_check.set(next_asked);
+        }
+        match outcome {
+            Some(AboutCheckOutcome::UpToDate) => {
+                store
+                    .toasts
+                    .push(t!("updates.status_up_to_date"), Duration::from_secs(3));
+            }
+            Some(AboutCheckOutcome::Found) => {
+                let ver = snap.available_version.unwrap_or_default();
+                store.toasts.push(
+                    t!("updates.found_toast", version = ver.as_ref()),
+                    Duration::from_secs(5),
+                );
+            }
+            Some(AboutCheckOutcome::Failed) => {
+                let reason = snap
+                    .error
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| t!("updates.status_error"));
+                store.toasts.push(reason, Duration::from_secs(6));
+            }
+            None => {}
+        }
+    });
+
+    let narrow = computed(move || store.window_width.get() < 960.0);
+
+    view()
+        .test_id("about-view")
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .relative()
+        .bg(move || theme().background)
+        .child(
+            scroll().flex_1().min_h(px(0.0)).child(
+                view().w_full().items_center().px_6().py_6().child(
+                    view()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .min_w(px(0.0))
+                        .gap_5()
+                        .child(about_hero_card(store, active_dialog, asked_check, narrow))
+                        .child(update_status_panel(store))
+                        .child(project_links_grid(narrow))
+                        .child(runtime_details_card(store, narrow))
+                        .child(
+                            view()
+                                .gap_3()
+                                .child(ui_section_header(move || {
+                                    SharedString::from(t!("about.support_heading"))
+                                }))
+                                .child(support_cards(store, active_dialog)),
+                        ),
+                ),
+            ),
+        )
+        .child(when(
+            move || active_dialog.with(Option::is_some),
+            move || about_text_dialog(store, active_dialog),
+        ))
+}
+
+fn about_hero_card(
+    store: AppStore,
+    active_dialog: Signal<Option<AboutDialog>>,
+    asked_check: Signal<AboutUpdateCheck>,
+    narrow: Memo<bool>,
+) -> impl IntoElement {
+    let platform_label = build_platform_label();
+
+    card().test_id("about-hero-card").child(
+        card_content().child(
+            view()
+                .flex_row()
+                .style_when(narrow, |s| s.flex_col().items_stretch())
+                .items_center()
+                .gap_5()
+                .child(
+                    view()
+                        .w(px(76.0))
+                        .h(px(76.0))
+                        .flex_shrink(0.0)
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(16.0))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().muted.opacity(0.65))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            image(move || {
+                                ImageSrc::from(SharedString::from(preview_data_uri(
+                                    store.app_icon.get(),
+                                )))
+                            })
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .object_fit(ResizeMode::Contain)
+                            .accessibility_elements_hidden(true),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(move || t!("app.name"))
+                                        .role(AccessibilityRole::Header)
+                                        .text_2xl()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(ui_badge(
+                                    move || {
+                                        SharedString::from(t!(
+                                            "about.version_badge",
+                                            version = CURRENT_VERSION
+                                        ))
+                                    },
+                                    BadgeTone::Neutral,
+                                    None,
+                                ))
+                                .child(
+                                    text(move || {
+                                        t!(
+                                            "about.build_platform",
+                                            platform = platform_label.as_str()
+                                        )
+                                    })
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            text(move || t!("app.tagline"))
+                                .text_sm()
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            text(move || t!("about.vault_status"))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(move || t!("about.copyright"))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink(0.0)
+                        .gap_2()
+                        .style_when(narrow, |s| s.flex_row().flex_wrap())
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("about.whats_new")),
+                                ButtonVariant::Outline,
+                                ControlSize::Sm,
+                                Some(UiIcon::Sparkles),
+                                move || active_dialog.set(Some(AboutDialog::WhatsNew)),
+                            )
+                            .test_id("about-whats-new-btn"),
+                        )
+                        .child(about_update_action_button(store, asked_check))
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("nav.settings")),
+                                ButtonVariant::Ghost,
+                                ControlSize::Sm,
+                                Some(UiIcon::Settings),
+                                move || store.open_settings(),
+                            )
+                            .test_id("about-open-settings-btn"),
+                        ),
+                ),
+        ),
+    )
+}
+
+fn about_update_action_button(
+    store: AppStore,
+    asked_check: Signal<AboutUpdateCheck>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let snap = store.update_state.get();
+        match snap.phase {
+            UpdatePhase::Checking => nsh_ui_button()
+                .test_id("about-check-update-btn")
+                .variant(NshButtonVariant::Outline)
+                .size(NshSize::Sm)
+                .disabled(true)
+                .child(ui_spinner(ControlSize::Sm))
+                .child(text(move || t!("updates.checking")))
+                .into_element(),
+            UpdatePhase::Downloading => nsh_ui_button()
+                .test_id("about-check-update-btn")
+                .variant(NshButtonVariant::Secondary)
+                .size(NshSize::Sm)
+                .disabled(true)
+                .child(ui_spinner(ControlSize::Sm))
+                .child(text(move || t!("updates.downloading")))
+                .into_element(),
+            UpdatePhase::Ready => ui_button(
+                move || SharedString::from(t!("updates.install_restart")),
+                ButtonVariant::Primary,
+                ControlSize::Sm,
+                Some(UiIcon::Package),
+                move || store.install_ready_update(),
+            )
+            .test_id("about-install-update-btn")
+            .into_element(),
+            UpdatePhase::Available => {
+                if snap.can_install_in_app && snap.download_url.is_some() {
+                    ui_button(
+                        move || SharedString::from(t!("updates.download_action")),
+                        ButtonVariant::Primary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Download),
+                        move || store.download_available_update(),
+                    )
+                    .test_id("about-download-update-btn")
+                    .into_element()
+                } else {
+                    let url = snap.release_url.to_string();
+                    ui_button(
+                        move || SharedString::from(t!("updates.open_release")),
+                        ButtonVariant::Primary,
+                        ControlSize::Sm,
+                        Some(UiIcon::ExternalLink),
+                        move || {
+                            let target = url.clone();
+                            spawn(async move {
+                                let _ = open_url(target).await;
+                            });
+                        },
+                    )
+                    .test_id("about-open-release-btn")
+                    .into_element()
+                }
+            }
+            _ => ui_button(
+                move || SharedString::from(t!("updates.check_now")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                Some(UiIcon::Refresh),
+                move || {
+                    let current = store.update_state.get_untracked();
+                    if is_offering_phase(current.phase) {
+                        return;
+                    }
+                    asked_check.set(AboutUpdateCheck::Asked {
+                        ended: current.checks_ended,
+                    });
+                    store.check_for_updates(true);
+                },
+            )
+            .test_id("about-check-update-btn")
+            .into_element(),
+        }
+    })
+}
+
+fn update_status_panel(store: AppStore) -> impl IntoElement {
+    when(
+        move || store.update_state.with(|s| s.phase != UpdatePhase::Idle),
+        move || {
+            dynamic(move || {
+                let snap = store.update_state.get();
+                match snap.phase {
+                    UpdatePhase::Idle => view().into_element(),
+                    UpdatePhase::Checking => card()
+                        .test_id("about-update-card")
+                        .child(
+                            card_content().child(
+                                view()
+                                    .gap_3()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(ui_spinner(ControlSize::Sm))
+                                            .child(
+                                                text(move || t!("updates.checking"))
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().card_foreground),
+                                            ),
+                                    )
+                                    .child(ui_progress(0.0_f32, true, move || {
+                                        Some(SharedString::from(t!("updates.checking")))
+                                    })),
+                            ),
+                        )
+                        .into_element(),
+                    UpdatePhase::UpToDate => ui_alert(
+                        AlertVariant::Success,
+                        move || SharedString::from(t!("updates.status_up_to_date")),
+                        move || {
+                            let snap = store.update_state.get();
+                            let when = snap
+                                .checked_at_label
+                                .unwrap_or_else(|| SharedString::from(t!("sync.just_now")));
+                            SharedString::from(t!(
+                                "updates.up_to_date_detail",
+                                version = CURRENT_VERSION,
+                                when = when.as_ref()
+                            ))
+                        },
+                    )
+                    .test_id("about-update-card")
+                    .into_element(),
+                    UpdatePhase::Available
+                    | UpdatePhase::Downloading
+                    | UpdatePhase::Ready
+                    | UpdatePhase::Installing => {
+                        let ver = snap
+                            .available_version
+                            .clone()
+                            .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                        let ver_for_skip = ver.clone();
+                        let release_url = snap.release_url.to_string();
+                        let progress_pct = snap.progress_percent().unwrap_or(0.0);
+                        let is_downloading = snap.phase == UpdatePhase::Downloading;
+                        let is_ready = snap.phase == UpdatePhase::Ready;
+                        let is_installing = snap.phase == UpdatePhase::Installing;
+                        let progress_text = if is_downloading {
+                            match snap.total_bytes {
+                                Some(total) if total > 0 => t!(
+                                    "updates.download_progress",
+                                    received = format_byte_size(snap.received_bytes),
+                                    total = format_byte_size(total)
+                                ),
+                                _ => t!(
+                                    "updates.download_progress_unknown",
+                                    received = format_byte_size(snap.received_bytes)
+                                ),
+                            }
+                        } else if is_ready {
+                            t!("updates.ready_detail")
+                        } else if is_installing {
+                            t!("updates.installing")
+                        } else {
+                            t!("updates.available_detail", version = ver.as_ref())
+                        };
+                        let notes_preview = snap.release_notes.clone();
+
+                        card()
+                            .test_id("about-update-card")
+                            .child(
+                                card_header()
+                                    .child(card_title().child(text(move || {
+                                        t!("updates.available_title", version = ver.as_ref())
+                                    })))
+                                    .child(card_description().child(text(progress_text))),
+                            )
+                            .child(
+                                card_content().child(
+                                    view()
+                                        .gap_3()
+                                        .children(is_downloading.then(|| {
+                                            ui_progress(
+                                                progress_pct,
+                                                snap.total_bytes.is_none(),
+                                                move || {
+                                                    Some(SharedString::from(t!(
+                                                        "updates.downloading"
+                                                    )))
+                                                },
+                                            )
+                                        }))
+                                        .children(notes_preview.map(|notes| {
+                                            view()
+                                                .p_3()
+                                                .rounded(px(8.0))
+                                                .bg(move || theme().muted.opacity(0.55))
+                                                .child(
+                                                    text(notes)
+                                                        .text_xs()
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                        }))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .children(
+                                                    (snap.phase == UpdatePhase::Available
+                                                        && snap.can_install_in_app
+                                                        && snap.download_url.is_some())
+                                                    .then(|| {
+                                                        ui_button(
+                                                            move || {
+                                                                SharedString::from(t!(
+                                                                    "updates.download_action"
+                                                                ))
+                                                            },
+                                                            ButtonVariant::Primary,
+                                                            ControlSize::Sm,
+                                                            Some(UiIcon::Download),
+                                                            move || {
+                                                                store.download_available_update()
+                                                            },
+                                                        )
+                                                    }),
+                                                )
+                                                .children(is_ready.then(|| {
+                                                    ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "updates.install_restart"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Primary,
+                                                        ControlSize::Sm,
+                                                        Some(UiIcon::Package),
+                                                        move || store.install_ready_update(),
+                                                    )
+                                                }))
+                                                .child(ui_button(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "updates.open_release"
+                                                        ))
+                                                    },
+                                                    ButtonVariant::Outline,
+                                                    ControlSize::Sm,
+                                                    Some(UiIcon::ExternalLink),
+                                                    move || {
+                                                        let target = release_url.clone();
+                                                        spawn(async move {
+                                                            let _ = open_url(target).await;
+                                                        });
+                                                    },
+                                                ))
+                                                .children(
+                                                    (!is_downloading && !is_installing).then(
+                                                        || {
+                                                            let skip_v = ver_for_skip.clone();
+                                                            ui_button(
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "updates.skip_version"
+                                                                    ))
+                                                                },
+                                                                ButtonVariant::Ghost,
+                                                                ControlSize::Sm,
+                                                                None,
+                                                                move || {
+                                                                    store.skip_update_version(
+                                                                        skip_v.as_ref(),
+                                                                    );
+                                                                },
+                                                            )
+                                                        },
+                                                    ),
+                                                ),
+                                        ),
+                                ),
+                            )
+                            .into_element()
+                    }
+                    UpdatePhase::Error => ui_alert(
+                        AlertVariant::Destructive,
+                        move || SharedString::from(t!("updates.status_error")),
+                        move || {
+                            store
+                                .update_state
+                                .get()
+                                .error
+                                .unwrap_or_else(|| SharedString::from(t!("updates.error_hint")))
+                        },
+                    )
+                    .test_id("about-update-card")
+                    .into_element(),
+                }
+            })
+        },
+    )
+}
+
+fn project_links_grid(narrow: Memo<bool>) -> impl IntoElement {
+    view()
+        .grid()
+        .grid_template_columns(move || {
+            SharedString::from(if narrow.get() {
+                "minmax(0, 1fr)"
+            } else {
+                "minmax(0, 1fr) minmax(0, 1fr)"
+            })
+        })
+        .gap_3()
+        .child(project_link_card(
+            "about-link-repository",
+            UiIcon::GitBranch,
+            "about.link_repo_title",
+            "github.com/EccleSoftLabs/EcclesiaMail",
+            GITHUB_REPO_URL,
+            &[
+                ("about.link_releases", UiIcon::Package, GITHUB_RELEASES_URL),
+                (
+                    "about.link_issues",
+                    UiIcon::AlertTriangle,
+                    GITHUB_ISSUES_URL,
+                ),
+                (
+                    "about.link_discussions",
+                    UiIcon::MessageSquare,
+                    GITHUB_DISCUSSIONS_URL,
+                ),
+            ],
+        ))
+        .child(project_link_card(
+            "about-link-platform",
+            UiIcon::Sparkles,
+            "about.link_stack_title",
+            "nsh.dev / ui.nsh.dev / icons.kubai.design",
+            NSH_WEBSITE_URL,
+            &[
+                ("about.link_nsh", UiIcon::ExternalLink, NSH_WEBSITE_URL),
+                ("about.link_nsh_ui", UiIcon::LayoutGrid, NSH_UI_WEBSITE_URL),
+                ("about.link_kubai", UiIcon::Star, KUBAI_ICONS_URL),
+            ],
+        ))
+}
+
+fn project_link_card(
+    test_id_name: &'static str,
+    card_icon: UiIcon,
+    title_key: &'static str,
+    address: &'static str,
+    primary_url: &'static str,
+    sub_links: &'static [(&'static str, UiIcon, &'static str)],
+) -> impl IntoElement {
+    let base = view()
+        .test_id(test_id_name)
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .rounded(px(14.0))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .shadow_sm()
+        .hover(|s| {
+            s.bg(move || theme().accent.opacity(0.35))
+                .border_color(move || theme().primary.opacity(0.45))
+        });
+    let base = if reduce_motion() {
+        base
+    } else {
+        base.transition_colors().duration(150.0)
+    };
+
+    base.child(
+        // Signature Argus-inspired accent top line.
+        view()
+            .ms(px(16.0))
+            .w(px(36.0))
+            .h(px(2.0))
+            .rounded_full()
+            .bg(move || theme().primary),
+    )
+    .child(
+        nsh_ui_button()
+            .variant(NshButtonVariant::Ghost)
+            .size(NshSize::Lg)
+            .role(Some(AccessibilityRole::Link))
+            .accessibility_label(move || Some(SharedString::from(t!(title_key))))
+            .on_press(move |_: &nsh_ui::PressEvent| open_external_url(primary_url))
+            .w_full()
+            .h(Length::Auto)
+            .min_h(px(64.0))
+            .px_4()
+            .py_3()
+            .justify_between()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        view()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.0))
+                            .bg(move || theme().muted)
+                            .child(icon(card_icon, 18.0, move || theme().primary)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .items_start()
+                            .gap_0p5()
+                            .child(
+                                text(move || t!(title_key))
+                                    .number_of_lines(1)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(move || t!("about.link_address", address = address))
+                                    .number_of_lines(1)
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    ),
+            )
+            .child(icon(UiIcon::ExternalLink, 14.0, move || {
+                theme().muted_foreground
+            })),
+    )
+    .child(ui_separator())
+    .child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1p5()
+            .children(sub_links.iter().map(|&(label_key, ic, url)| {
+                ui_button(
+                    move || SharedString::from(t!(label_key)),
+                    ButtonVariant::Ghost,
+                    ControlSize::Sm,
+                    Some(ic),
+                    move || open_external_url(url),
+                )
+            })),
+    )
+}
+
+fn runtime_details_card(store: AppStore, narrow: Memo<bool>) -> impl IntoElement {
+    let platform = build_platform_label();
+
+    card()
+        .test_id("about-runtime-card")
+        .child(
+            card_header()
+                .child(card_title().child(text(move || t!("about.runtime_title"))))
+                .child(card_description().child(text(move || t!("about.runtime_desc")))),
+        )
+        .child(
+            card_content().child(
+                description_list()
+                    .columns(move || if narrow.get() { 1_u32 } else { 2_u32 })
+                    .size(NshSize::Sm)
+                    .child(
+                        description_item()
+                            .child(description_term().child(text(move || t!("about.meta_version"))))
+                            .child(
+                                description_details().child(
+                                    text(move || {
+                                        t!("about.version_badge", version = CURRENT_VERSION)
+                                    })
+                                    .tabular_nums(),
+                                ),
+                            ),
+                    )
+                    .child(
+                        description_item()
+                            .child(
+                                description_term().child(text(move || t!("about.meta_platform"))),
+                            )
+                            .child(description_details().child(text(move || {
+                                t!("about.build_platform", platform = platform.as_str())
+                            }))),
+                    )
+                    .child(
+                        description_item()
+                            .child(description_term().child(text(move || t!("about.meta_engine"))))
+                            .child(
+                                description_details()
+                                    .child(text(move || t!("about.meta_engine_value"))),
+                            ),
+                    )
+                    .child(
+                        description_item()
+                            .child(description_term().child(text(move || t!("about.meta_icons"))))
+                            .child(
+                                description_details()
+                                    .child(text(move || t!(store.ui_icon_pack.get().label_key()))),
+                            ),
+                    )
+                    .child(
+                        description_item()
+                            .child(description_term().child(text(move || t!("about.meta_channel"))))
+                            .child(
+                                description_details().child(text(move || {
+                                    t!(store.update_channel.get().label_key())
+                                })),
+                            ),
+                    )
+                    .child(
+                        description_item()
+                            .child(description_term().child(text(move || t!("about.meta_license"))))
+                            .child(
+                                description_details()
+                                    .child(text(move || t!("about.meta_license_value"))),
+                            ),
+                    ),
+            ),
+        )
+}
+
+fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) -> impl IntoElement {
+    ui_card()
+        .child(support_row(
+            UiIcon::Copy,
+            "about.diagnostics_title",
+            "about.diagnostics_desc",
+            ui_button(
+                move || SharedString::from(t!("about.diagnostics_copy")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                Some(UiIcon::Copy),
+                move || {
+                    let summary = store.redacted_diagnostics_summary();
+                    spawn(async move {
+                        let _ = set_clipboard_text(summary).await;
+                    });
+                    store
+                        .toasts
+                        .push(t!("about.diagnostics_copied"), Duration::from_secs(3));
+                },
+            )
+            .test_id("about-copy-diagnostics-btn"),
+        ))
+        .child(ui_separator())
+        .child(support_row(
+            UiIcon::FolderOpen,
+            "about.logs_title",
+            "about.logs_desc",
+            ui_button(
+                move || SharedString::from(t!("about.logs_open")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                Some(UiIcon::FolderOpen),
+                move || open_logs_directory(store),
+            )
+            .test_id("about-open-logs-btn"),
+        ))
+        .child(ui_separator())
+        .child(support_row(
+            UiIcon::Sparkles,
+            "about.onboarding_title",
+            "about.onboarding_desc",
+            ui_button(
+                move || SharedString::from(t!("about.onboarding_open")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                None,
+                move || store.open_onboarding(),
+            )
+            .test_id("about-open-onboarding-btn"),
+        ))
+        .child(ui_separator())
+        .child(support_row(
+            UiIcon::FileText,
+            "about.license_title",
+            "about.license_desc",
+            ui_button(
+                move || SharedString::from(t!("about.view_doc")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                None,
+                move || active_dialog.set(Some(AboutDialog::License)),
+            )
+            .test_id("about-license-btn"),
+        ))
+        .child(ui_separator())
+        .child(support_row(
+            UiIcon::Info,
+            "about.notices_title",
+            "about.notices_desc",
+            ui_button(
+                move || SharedString::from(t!("about.view_doc")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                None,
+                move || active_dialog.set(Some(AboutDialog::Notices)),
+            )
+            .test_id("about-notices-btn"),
+        ))
+}
+
+fn support_row(
+    row_icon: UiIcon,
+    title_key: &'static str,
+    desc_key: &'static str,
+    action: impl IntoElement,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    view()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .flex_shrink(0.0)
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .bg(move || theme().muted)
+                        .child(icon(row_icon, 16.0, move || theme().muted_foreground)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            text(move || t!(title_key))
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            text(move || t!(desc_key))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                ),
+        )
+        .child(action)
+}
+
+fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) -> AnyElement {
+    let close = move || active_dialog.set(None);
+    let kind = active_dialog
+        .get_untracked()
+        .unwrap_or(AboutDialog::WhatsNew);
+    let title = match kind {
+        AboutDialog::WhatsNew => t!("about.whats_new"),
+        AboutDialog::License => t!("about.license_title"),
+        AboutDialog::Notices => t!("about.notices_title"),
+    };
+    let body = match kind {
+        AboutDialog::WhatsNew => store
+            .update_state
+            .get_untracked()
+            .release_notes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| t!("about.whats_new_default")),
+        AboutDialog::License => LICENSE_TEXT.to_owned(),
+        AboutDialog::Notices => THIRD_PARTY_NOTICES_TEXT.to_owned(),
+    };
+
+    dismissible_dialog(
+        title.clone(),
+        DialogPlacement::Centered { top: px(40.0) },
+        close,
+        dialog_card(
+            view()
+                .test_id("about-doc-dialog")
+                .w(px(640.0))
+                .max_h(px(540.0))
+                .min_h(px(0.0))
+                .p_5()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(title)
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(ui_icon_button(
+                            UiIcon::Close,
+                            move || Some(SharedString::from(t!("viewport.close"))),
+                            ControlSize::Sm,
+                            || false,
+                            close,
+                        )),
+                )
+                .child(ui_separator())
+                .child(
+                    scroll().flex_1().min_h(px(0.0)).child(
+                        text(body)
+                            .selectable(true)
+                            .text_xs()
+                            .font_family(if matches!(kind, AboutDialog::WhatsNew) {
+                                "Inter, system-ui, sans-serif"
+                            } else {
+                                "JetBrains Mono, Consolas, monospace"
+                            })
+                            .text_color(move || theme().popover_foreground),
+                    ),
+                ),
+        ),
+    )
+}

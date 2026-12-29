@@ -34,7 +34,7 @@ const STREAMS: [(StreamCategory, &str); 6] = [
 /// Renders the middle triage pane containing the encrypted search box, fast filter chips, Stream
 /// Tabs strip with overflow menu, contextual bulk action bar, compact triage action toolbar, and
 /// 120Hz virtualized thread list.
-pub fn triage_column(store: AppStore, search_ref: ElementRef) -> impl IntoElement {
+pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> impl IntoElement {
     let initial_mount = stored(true);
     effect(move || {
         let _ = store.search_query.get();
@@ -153,7 +153,7 @@ pub fn triage_column(store: AppStore, search_ref: ElementRef) -> impl IntoElemen
         ))
 }
 
-fn search_bar_row(store: AppStore, search_ref: ElementRef) -> impl IntoElement {
+fn search_bar_row(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -166,8 +166,8 @@ fn search_bar_row(store: AppStore, search_ref: ElementRef) -> impl IntoElement {
                 ControlSize::Sm,
             )
             .test_id("vault-search-input")
-            .element_ref(&search_ref)
-            .on_submit(move |submitted: &str| {
+            .component_ref(&search_ref)
+            .on_submit(move |submitted: &String| {
                 store.record_recent_search(submitted);
             })
             .flex_1()

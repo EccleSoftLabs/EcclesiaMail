@@ -96,6 +96,24 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     // Sound and Haptics tab shows default-silent subtle sound and haptic cues.
     app.press("Sound and Haptics")?;
     app.wait_for("Subtle sound and haptic cues")?;
+
+    // Updates tab exposes in-app updater controls and channel preferences.
+    app.press("Updates")?;
+    app.wait_for("Check for updates automatically")?;
+    assert!(app.screen().shows("Check for updates"));
+    app.press("id:settings-open-about-btn")?;
+
+    // Dedicated About page renders Argus-inspired hero, links, runtime details, and legal dialogs.
+    app.wait_for("Support, diagnostics, and legal")?;
+    assert!(app.screen().shows("GitHub Repository"));
+    assert!(app.screen().shows("Native Shell & Design Stack"));
+    assert!(app.screen().shows("Build and runtime"));
+    app.press("id:about-whats-new-btn")?;
+    app.wait_for("Built-in NSH in-app updater backed by GitHub Releases")?;
+    app.press("Close")?;
+    app.press("id:about-notices-btn")?;
+    app.wait_for("Third-Party Notices")?;
+    app.press("Close")?;
     Ok(())
 }
 

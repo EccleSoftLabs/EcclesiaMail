@@ -60,6 +60,11 @@ use crate::persistence::{
 use crate::theme::{Contrast, ReadingFont, ThemeChoice, apply_choice, apply_ui_zoom};
 use crate::ui::feedback::{CueKind, StudioCues};
 use crate::ui::overlays::ToastController;
+use crate::updater::{
+    CURRENT_VERSION, InstallOutcome, ReleaseCheckOutcome, UpdateChannel, UpdatePhase,
+    UpdateSnapshot, build_platform_label, check_for_release, download_release_asset,
+    install_downloaded_update,
+};
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -100,6 +105,8 @@ pub enum WorkspaceSection {
     Rules,
     /// Live Shared Drafting and isolated Internal Team Notes.
     TeamNotes,
+    /// Dedicated About page with build details, diagnostics, licenses, and in-app updater.
+    About,
 }
 
 /// Reading pane placement relative to the conversation thread list.
@@ -1422,7 +1429,7 @@ pub struct AppStore {
     /// Live vault search input query.
     pub search_query: Signal<String>,
     /// Reference to the vault search input so `/` and Command Palette focus it reliably.
-    search_input_ref: Stored<Option<ElementRef>>,
+    search_input_ref: Stored<Option<ComponentRef<nsh_ui::Input>>>,
     /// Compiled structured Tantivy query derived from natural-language input.
     pub compiled_nl_query: Signal<Option<SharedString>>,
     /// Multi-stage local undo history (`u`).
@@ -1583,6 +1590,14 @@ pub struct AppStore {
     pub search_filter_unread: Signal<bool>,
     /// Recent non-empty search queries for fast recall.
     pub recent_searches: Signal<Vec<SharedString>>,
+    /// Live in-app release updater state (NSH manifest + GitHub Releases).
+    pub update_state: Signal<UpdateSnapshot>,
+    /// Whether EcclesiaMail checks for updates quietly in the background after startup.
+    pub auto_check_updates: Signal<bool>,
+    /// Selected release update channel (`Stable` or `Beta`).
+    pub update_channel: Signal<UpdateChannel>,
+    /// Semver release tag explicitly skipped by the user.
+    pub skipped_update_version: Signal<String>,
     /// Whether the user confirmed backing up their Recovery Key.
     pub recovery_key_backed_up: Signal<bool>,
     /// Quiet relative timestamp label for the last sync check (`"Just now"`, `"14:22"`).
@@ -1718,6 +1733,9 @@ impl AppStore {
         let initial_app_icon = loaded_settings.app_icon;
         let initial_ui_icon_pack = loaded_settings.ui_icon_pack;
         let initial_sync_shell_icon_shortcuts = loaded_settings.sync_shell_icon_shortcuts;
+        let initial_auto_check_updates = loaded_settings.auto_check_updates;
+        let initial_update_channel = UpdateChannel::from_id(&loaded_settings.update_channel);
+        let initial_skipped_update = loaded_settings.skipped_update_version.clone();
         ecclesiamail_platform::app_icon::set_active_icon_quiet(initial_app_icon);
         let initial_window_width = loaded_settings
             .window_placement
@@ -1818,6 +1836,10 @@ impl AppStore {
             search_filter_has_attachment: signal(false),
             search_filter_unread: signal(false),
             recent_searches: signal(Vec::new()),
+            update_state: signal(UpdateSnapshot::default()),
+            auto_check_updates: signal(initial_auto_check_updates),
+            update_channel: signal(initial_update_channel),
+            skipped_update_version: signal(initial_skipped_update),
             recovery_key_backed_up: signal(initial_recovery_backed_up),
             last_synced_label: signal(SharedString::from(t!("sync.just_now"))),
             notifications_enabled: signal(initial_notifications),
@@ -1835,8 +1857,8 @@ impl AppStore {
         store
     }
 
-    /// Registers the vault search input [`ElementRef`] so `/` and Command Palette can focus it.
-    pub fn register_search_ref(&self, r: ElementRef) {
+    /// Registers the vault search input [`ComponentRef`] so `/` and Command Palette can focus it.
+    pub fn register_search_ref(&self, r: ComponentRef<nsh_ui::Input>) {
         self.search_input_ref.with(|slot| *slot = Some(r));
     }
 
@@ -1844,8 +1866,10 @@ impl AppStore {
     pub fn focus_search_input(&self) {
         self.active_section.set(WorkspaceSection::Mail);
         self.search_input_ref.with(|slot| {
-            if let Some(r) = slot {
-                r.focus();
+            if let Some(r) = slot
+                && let Some(api) = r.api::<nsh_ui::InputApi>()
+            {
+                api.focus();
             }
         });
     }
@@ -2111,6 +2135,7 @@ impl AppStore {
                 "rules" => self.active_section.set(WorkspaceSection::Rules),
                 "notes" | "collab" => self.active_section.set(WorkspaceSection::TeamNotes),
                 "sender-gate" | "screener" => self.active_section.set(WorkspaceSection::SenderGate),
+                "about" | "updates" => self.open_about(),
                 "settings" => self.open_settings(),
                 _ => self.active_section.set(WorkspaceSection::Mail),
             },
@@ -4998,6 +5023,362 @@ impl AppStore {
         self.ui_icon_pack.set(pack);
         self.update_and_persist_settings(|s| s.ui_icon_pack = pack);
         self.cues.play(CueKind::Toggle);
+    }
+
+    /// Navigates cleanly to the dedicated About workspace page after closing floating modals.
+    pub fn open_about(&self) {
+        self.close_all_modals();
+        self.active_section.set(WorkspaceSection::About);
+    }
+
+    /// Returns the active local application support directory (`settings.toml`, `logs/`, `updates/`).
+    #[must_use]
+    pub fn support_dir_path(&self) -> PathBuf {
+        self.backend
+            .with(|opt| opt.as_ref().map(|b| b.support_dir.clone()))
+            .unwrap_or_else(crate::persistence::desktop_support_dir)
+    }
+
+    /// Updates whether automatic background release checks run after desktop startup.
+    pub fn set_auto_check_updates(&self, enabled: bool) {
+        self.auto_check_updates.set(enabled);
+        self.update_and_persist_settings(|s| s.auto_check_updates = enabled);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the preferred release update channel (`Stable` or `Beta`), clearing stale offers.
+    pub fn set_update_channel(&self, channel: UpdateChannel) {
+        if self.update_channel.get_untracked() == channel {
+            return;
+        }
+        self.update_channel.set(channel);
+        self.update_and_persist_settings(|s| s.update_channel = channel.id().to_owned());
+        self.update_state.update(|snap| {
+            if !matches!(snap.phase, UpdatePhase::Installing) {
+                let ended = snap.checks_ended;
+                *snap = UpdateSnapshot {
+                    checks_ended: ended,
+                    ..UpdateSnapshot::default()
+                };
+            }
+        });
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Marks `version` as skipped and clears the current update offer from the UI.
+    pub fn skip_update_version(&self, version: &str) {
+        let owned = version.trim().to_owned();
+        self.skipped_update_version.set(owned.clone());
+        self.update_and_persist_settings(|s| s.skipped_update_version = owned);
+        self.update_state.update(|snap| {
+            let ended = snap.checks_ended;
+            *snap = UpdateSnapshot {
+                checks_ended: ended,
+                ..UpdateSnapshot::default()
+            };
+        });
+    }
+
+    /// Schedules one quiet background update check 45 seconds after desktop launch when enabled
+    /// (never runs in headless tests where `data_dir()` is `None`).
+    pub fn schedule_startup_update_check(&self) {
+        if data_dir().is_none() || !self.auto_check_updates.get_untracked() {
+            return;
+        }
+        let store = *self;
+        spawn(async move {
+            timer(Duration::from_secs(45)).await;
+            if store.auto_check_updates.get_untracked()
+                && store
+                    .update_state
+                    .with_untracked(|s| s.phase == UpdatePhase::Idle)
+            {
+                store.check_for_updates(false);
+            }
+        });
+    }
+
+    /// Checks GitHub Releases (NSH `latest.json` first, GitHub Releases API fallback) on a
+    /// worker thread and projects the result into `self.update_state`.
+    pub fn check_for_updates(&self, manual: bool) {
+        let busy = self.update_state.with_untracked(|s| {
+            matches!(
+                s.phase,
+                UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+            )
+        });
+        if busy {
+            return;
+        }
+        let channel = self.update_channel.get_untracked();
+        let locale = self.language.get_untracked().tag().to_owned();
+        let skipped = self.skipped_update_version.get_untracked();
+
+        self.update_state.update(|s| {
+            s.phase = UpdatePhase::Checking;
+            s.error = None;
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("ecclesiamail-update-check".to_owned())
+            .spawn(move || {
+                let res = check_for_release(channel, &locale);
+                let _ = tx.send(res);
+            });
+
+        let store = *self;
+        spawn(async move {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let checked_label = SharedString::from(t!("sync.just_now"));
+                        match result {
+                            Ok(ReleaseCheckOutcome::UpToDate { source_label }) => {
+                                store.update_state.update(|s| {
+                                    s.phase = UpdatePhase::UpToDate;
+                                    s.available_version = None;
+                                    s.release_notes = None;
+                                    s.download_url = None;
+                                    s.asset_name = None;
+                                    s.expected_sha256 = None;
+                                    s.downloaded_path = None;
+                                    s.received_bytes = 0;
+                                    s.total_bytes = None;
+                                    s.can_install_in_app = false;
+                                    s.source_label = Some(SharedString::from(source_label));
+                                    s.checked_at_label = Some(checked_label);
+                                    s.checks_ended += 1;
+                                    s.error = None;
+                                });
+                            }
+                            Ok(ReleaseCheckOutcome::Available(rel)) => {
+                                if !manual && !skipped.is_empty() && rel.version == skipped {
+                                    store.update_state.update(|s| {
+                                        s.phase = UpdatePhase::UpToDate;
+                                        s.checked_at_label = Some(checked_label);
+                                        s.checks_ended += 1;
+                                        s.error = None;
+                                    });
+                                } else {
+                                    let ver_copy = rel.version.clone();
+                                    store.update_state.update(|s| {
+                                        s.phase = UpdatePhase::Available;
+                                        s.available_version = Some(SharedString::from(rel.version));
+                                        s.release_notes = rel.notes.map(SharedString::from);
+                                        s.release_url = SharedString::from(rel.release_url);
+                                        s.download_url = rel.download_url.map(SharedString::from);
+                                        s.asset_name = rel.asset_name.map(SharedString::from);
+                                        s.expected_sha256 = rel.expected_sha256;
+                                        s.downloaded_path = None;
+                                        s.received_bytes = 0;
+                                        s.total_bytes = rel.expected_size;
+                                        s.can_install_in_app = rel.can_install_in_app;
+                                        s.source_label = Some(SharedString::from(rel.source_label));
+                                        s.checked_at_label = Some(checked_label);
+                                        s.checks_ended += 1;
+                                        s.error = None;
+                                    });
+                                    if !manual {
+                                        store.toasts.push(
+                                            t!("updates.found_toast", version = ver_copy.as_str()),
+                                            Duration::from_secs(6),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                store.update_state.update(|s| {
+                                    s.phase = if manual {
+                                        UpdatePhase::Error
+                                    } else {
+                                        UpdatePhase::Idle
+                                    };
+                                    s.checked_at_label = Some(checked_label);
+                                    s.checks_ended += 1;
+                                    s.error = manual.then(|| SharedString::from(err));
+                                });
+                            }
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        timer(Duration::from_millis(80)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        store.update_state.update(|s| {
+                            s.phase = UpdatePhase::Error;
+                            s.checks_ended += 1;
+                            s.error = Some(SharedString::from(t!("updates.error_hint")));
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Downloads and SHA-256 verifies the currently offered release asset in the background.
+    pub fn download_available_update(&self) {
+        let snap = self.update_state.get_untracked();
+        if snap.phase != UpdatePhase::Available {
+            return;
+        }
+        let (Some(url), Some(asset_name)) = (snap.download_url, snap.asset_name) else {
+            let target = snap.release_url.to_string();
+            spawn(async move {
+                let _ = open_url(target).await;
+            });
+            return;
+        };
+        let expected_sha256 = snap.expected_sha256;
+        let expected_size = snap.total_bytes;
+        let support_dir = self.support_dir_path();
+
+        self.update_state.update(|s| {
+            s.phase = UpdatePhase::Downloading;
+            s.received_bytes = 0;
+            s.error = None;
+        });
+
+        enum DownloadMsg {
+            Progress(u64, Option<u64>),
+            Done(Result<PathBuf, String>),
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("ecclesiamail-update-download".to_owned())
+            .spawn(move || {
+                let mut last_sent = std::time::Instant::now();
+                let res = download_release_asset(
+                    &support_dir,
+                    url.as_ref(),
+                    asset_name.as_ref(),
+                    expected_sha256.as_deref(),
+                    expected_size,
+                    |received, total| {
+                        if last_sent.elapsed() >= Duration::from_millis(120)
+                            || total.is_some_and(|t| received >= t)
+                        {
+                            last_sent = std::time::Instant::now();
+                            let _ = tx.send(DownloadMsg::Progress(received, total));
+                        }
+                    },
+                );
+                let _ = tx.send(DownloadMsg::Done(res));
+            });
+
+        let store = *self;
+        spawn(async move {
+            loop {
+                let mut finished = false;
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        DownloadMsg::Progress(received, total) => {
+                            store.update_state.update(|s| {
+                                s.received_bytes = received;
+                                if total.is_some() {
+                                    s.total_bytes = total;
+                                }
+                            });
+                        }
+                        DownloadMsg::Done(Ok(path)) => {
+                            store.update_state.update(|s| {
+                                s.phase = UpdatePhase::Ready;
+                                s.downloaded_path = Some(path);
+                                s.error = None;
+                            });
+                            finished = true;
+                            break;
+                        }
+                        DownloadMsg::Done(Err(err)) => {
+                            store.update_state.update(|s| {
+                                s.phase = UpdatePhase::Error;
+                                s.error = Some(SharedString::from(err));
+                            });
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+                timer(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    /// Launches the verified downloaded installer or swaps the packaged NSH app bundle and restarts.
+    pub fn install_ready_update(&self) {
+        let snap = self.update_state.get_untracked();
+        let Some(path) = snap.downloaded_path.clone() else {
+            return;
+        };
+        self.update_state.update(|s| {
+            s.phase = UpdatePhase::Installing;
+            s.error = None;
+        });
+        match install_downloaded_update(
+            &path,
+            snap.expected_sha256.as_deref(),
+            snap.release_url.as_ref(),
+        ) {
+            Ok(InstallOutcome::RestartApp) => {
+                nsh_core::element::desktop::restart();
+            }
+            Ok(InstallOutcome::QuitForInstaller) => {
+                nsh_core::element::desktop::quit();
+            }
+            Ok(InstallOutcome::OpenReleaseUrl(url)) => {
+                self.update_state.update(|s| s.phase = UpdatePhase::Ready);
+                spawn(async move {
+                    let _ = open_url(url).await;
+                });
+            }
+            Err(err) => {
+                self.update_state.update(|s| {
+                    s.phase = UpdatePhase::Error;
+                    s.error = Some(SharedString::from(err));
+                });
+            }
+        }
+    }
+
+    /// Builds a PII-redacted diagnostic summary for clipboard export on the About page.
+    #[must_use]
+    pub fn redacted_diagnostics_summary(&self) -> String {
+        let theme = self.theme_choice.get_untracked();
+        let icon_pack = self.ui_icon_pack.get_untracked();
+        let app_icon = self.app_icon.get_untracked();
+        let channel = self.update_channel.get_untracked();
+        let update = self.update_state.get_untracked();
+        let account_count = self.accounts.with_untracked(Vec::len);
+        let enclave = self
+            .backend
+            .with(|opt| opt.as_ref().is_some_and(|b| b.keys.enclave_backed));
+        format!(
+            "EcclesiaMail Diagnostics\n\
+             Version: v{CURRENT_VERSION}\n\
+             Platform: {}\n\
+             UI Engine: Native Shell 0.11.1 + nsh-ui 0.2.0\n\
+             Theme: {} ({:?})\n\
+             App Icon: {}\n\
+             Interface Icons: {}\n\
+             Vault Enclave: {}\n\
+             Configured Accounts: {}\n\
+             Update Channel: {} ({:?})",
+            build_platform_label(),
+            theme.family.id,
+            theme.contrast,
+            app_icon.id(),
+            icon_pack.id(),
+            if enclave { "enabled" } else { "ephemeral" },
+            account_count,
+            channel.id(),
+            update.phase,
+        )
     }
 }
 

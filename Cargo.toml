@@ -48,6 +48,7 @@ nsh-core = { version = "0.11.1", features = ["svg"] }
 nsh-base = { version = "0.11.1", default-features = false, features = ["editor", "rich-editor", "math"] }
 nsh-engine = { version = "0.11.1", default-features = false }
 nsh-testing = { version = "0.11.1", default-features = false }
+nsh-updater = "0.11.1"
 nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["svg", "editor", "rich-editor", "math", "media"] }
 nsh-platform-macos = { version = "0.11.1", default-features = false, features = ["svg", "editor", "rich-editor", "math"] }
 nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["svg", "editor", "rich-editor", "math", "sound"] }

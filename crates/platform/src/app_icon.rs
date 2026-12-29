@@ -1677,17 +1677,23 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "windows")]
     const TEST_ICO_01: &[u8] =
         include_bytes!("../../../platforms/windows/app_icons/app-icon-01-carrier-dove.ico");
+    #[cfg(target_os = "windows")]
     const TEST_ICO_02: &[u8] =
         include_bytes!("../../../platforms/windows/app_icons/app-icon-02-barn-swallow.ico");
+    #[cfg(target_os = "windows")]
     const TEST_ICO_03: &[u8] =
         include_bytes!("../../../platforms/windows/app_icons/app-icon-03-peace-dove.ico");
+    #[cfg(target_os = "windows")]
     const TEST_ICO_04: &[u8] =
         include_bytes!("../../../platforms/windows/app_icons/app-icon-04-eastern-bluebird.ico");
+    #[cfg(target_os = "windows")]
     const TEST_ICO_05: &[u8] =
         include_bytes!("../../../platforms/windows/app_icons/app-icon-05-golden-oriole.ico");
 
+    #[cfg(target_os = "windows")]
     const fn test_ico_for(style: AppIconStyle) -> &'static [u8] {
         match style {
             AppIconStyle::CarrierDove => TEST_ICO_01,

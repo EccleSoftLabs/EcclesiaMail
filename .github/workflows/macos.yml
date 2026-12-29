@@ -1,10 +1,10 @@
-# macOS build, test, and desktop archive workflow.
+# macOS build, test, and desktop archive workflow (auto-build paused to focus CI on Windows MSI).
 name: macos
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # push:
+  #   branches: [main]
+  # pull_request:
   workflow_dispatch:
 
 permissions:

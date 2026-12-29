@@ -348,7 +348,7 @@ const fn is_auth_failure(verdict: AuthVerdict) -> bool {
     )
 }
 
-fn auth_badge(key: &'static str, verdict: AuthVerdict) -> View {
+fn auth_badge(key: &'static str, verdict: AuthVerdict) -> impl IntoElement {
     let (tone, verdict_key) = match verdict {
         AuthVerdict::Pass => (BadgeTone::Success, "shield.verdict_pass"),
         AuthVerdict::Fail | AuthVerdict::SoftFail | AuthVerdict::PermError => {

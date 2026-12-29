@@ -4,6 +4,7 @@
 //! embedded WebViews. The desktop entry point (`src/main.rs`) and headless integration tests start
 //! it via [`root`].
 
+pub mod about_ui;
 pub mod app_icon;
 pub mod calendar_ui;
 pub mod cli_ipc;
@@ -20,6 +21,7 @@ pub mod state;
 pub mod theme;
 pub mod triage;
 pub mod ui;
+pub mod updater;
 pub mod viewport;
 pub mod views_extra;
 
@@ -90,6 +92,7 @@ pub fn App() -> impl IntoElement {
                     win.set_placement(saved);
                 }
                 crate::app_icon::apply_process_icon(store.app_icon.get_untracked());
+                store.schedule_startup_update_check();
 
                 effect(move || {
                     if let Some(state) = win.state() {

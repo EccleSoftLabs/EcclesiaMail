@@ -16,6 +16,9 @@
       ]
     }
   },
+  "updater": {
+    "github": "EccleSoftLabs/EcclesiaMail"
+  },
   "dependencies": {
     "nsh-ui": "^0.2.0",
     "kubai-icons-nsh": "^0.39.0"

@@ -54,6 +54,7 @@ struct Levels {
     destructive: f32,
     success: f32,
     warning: f32,
+    info: f32,
     encrypted: f32,
     vip: f32,
 }
@@ -81,6 +82,7 @@ const LIGHT: Levels = Levels {
     destructive: 0.53,
     success: 0.50,
     warning: 0.50,
+    info: 0.50,
     encrypted: 0.49,
     vip: 0.50,
 };
@@ -108,6 +110,7 @@ const DARK: Levels = Levels {
     destructive: 0.70,
     success: 0.74,
     warning: 0.80,
+    info: 0.74,
     encrypted: 0.75,
     vip: 0.80,
 };
@@ -135,6 +138,7 @@ const CONTRAST_LIGHT: Levels = Levels {
     destructive: 0.42,
     success: 0.38,
     warning: 0.40,
+    info: 0.38,
     encrypted: 0.38,
     vip: 0.40,
 };
@@ -162,6 +166,7 @@ const CONTRAST_DARK: Levels = Levels {
     destructive: 0.80,
     success: 0.85,
     warning: 0.88,
+    info: 0.85,
     encrypted: 0.85,
     vip: 0.88,
 };
@@ -279,6 +284,8 @@ fn palette_tokens(hues: Hues, contrast: Contrast, side: Side) -> Vec<(&'static s
         ("success-foreground", fixed(lv.on_primary, 0.01, 150.0)),
         ("warning", fixed(lv.warning, 0.14, 70.0)),
         ("warning-foreground", fixed(lv.on_primary, 0.01, 70.0)),
+        ("info", fixed(lv.info, 0.14, 250.0)),
+        ("info-foreground", fixed(lv.on_primary, 0.01, 250.0)),
         ("encrypted", fixed(lv.encrypted, 0.13, 165.0)),
         ("encrypted-foreground", fixed(lv.on_primary, 0.01, 165.0)),
         ("vip", fixed(lv.vip, 0.14, 80.0)),
