@@ -1,0 +1,30 @@
+From: =?UNKNOWN-CHARSET-999?B?!!!not-valid-base64!!!?= <broken@example.invalid>
+To: recipient@example.org
+Subject: =?GB18030?B?truncated_without_end
+Date: Not-A-Real-Date
+Authentication-Results: mx.example.org; spf=permerror; dkim=fail; dmarc=none; garbage===;;;
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer-bound"
+
+--outer-bound
+Content-Type: multipart/alternative; boundary="inner-bound"
+
+--inner-bound
+Content-Type: text/plain; charset="nonexistent-encoding-42"
+Content-Transfer-Encoding: quoted-printable
+
+Broken QP =ZZ sequence and unclosed boundary below.
+
+--inner-bound
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+VHJ1bmNhdGVkIEhUTUw=***CORRUPT***
+
+--outer-bound
+Content-Type: application/ms-tnef; name="winmail.dat"
+Content-Transfer-Encoding: base64
+
+eJ8+IgABAgQAAP////8=
+
+--outer-bound-never-closed

@@ -1,0 +1,11 @@
+# Daylight Ivory: warm sunlit ivory paper paired with calm cyan-teal accents.
+hue = 194
+chroma = 0.13
+tint = 0.55
+
+[light]
+background = "oklch(0.978 0.010 88)"
+card = "oklch(0.992 0.007 88)"
+popover = "oklch(0.992 0.007 88)"
+sidebar = "oklch(0.952 0.012 88)"
+canvas = "oklch(0.990 0.006 88)"

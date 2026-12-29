@@ -1,0 +1,22 @@
+[package]
+name = "ecclesiamail-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Consent-gated sovereign local classifiers, Follow-Up Guard, Voice Profile, NL search compiler, BYOK adapters, and signed SLM pack lifecycle for EcclesiaMail."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+ecclesiamail-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,632 @@
+//! Real encrypted vault key derivation (OS hardware enclave + HKDF subkeys + Vault Recovery Key),
+//! atomic `settings.toml` persistence across restarts, orphaned `.noindex` temp cleanup, and
+//! PII-redacted diagnostic logging.
+//!
+//! Zero hardcoded encryption keys exist anywhere in production code: desktop launches seal and
+//! unseal a 256-bit CSPRNG master key via [`ecclesiamail_crypto::enclave::KeyStore`] (Windows
+//! DPAPI / macOS Keychain / Linux Secret Service) and expand domain-separated subkeys via
+//! [`ecclesiamail_crypto::kdf::derive_vault_subkeys`]. Ephemeral headless test environments
+//! generate a fresh random CSPRNG master key per isolated temp directory.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ecclesiamail_ai::AiPrivacyMode;
+use ecclesiamail_core::{AppIconStyle, UiIconPack};
+use ecclesiamail_crypto::enclave::{
+    VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
+    wrap_master_key_with_recovery,
+};
+use ecclesiamail_crypto::{
+    Argon2Params, KeyStore, SecretKeyBytes, VaultSubkeys, derive_vault_subkeys,
+};
+use ecclesiamail_renderer::ImageFetchPolicy;
+use nsh_core::desktop::WindowPlacement;
+use nsh_core::platform::Appearance;
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::AppLanguage;
+use crate::theme::{Contrast, ReadingFont, ThemeChoice, find_family};
+
+const SETTINGS_FILENAME: &str = "settings.toml";
+const MASTER_KEY_NAME: &str = "vault-master";
+const RECOVERY_WRAP_FILENAME: &str = "recovery.wrap";
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn unique_sibling_tmp(dir: &Path, stem: &str) -> PathBuf {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{stem}.{}.{seq}.tmp", std::process::id()))
+}
+
+/// Persistent user preferences stored atomically in `<support_dir>/settings.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Active OKLCH theme identifier (`"obsidian_midnight"`, `"warm_linen"`, etc.).
+    pub theme_id: String,
+    /// Contrast tier (`"standard"` or `"high"`).
+    pub contrast: String,
+    /// Preferred light/dark appearance (`"light"`, `"dark"`, or `"system"`).
+    pub appearance: String,
+    /// Active BCP-47 locale tag (`"en"` or `"ar"`).
+    pub language: String,
+    /// Interface zoom scale (`0.85..=1.35`).
+    pub ui_zoom: f32,
+    /// Editorial Reader typeface id.
+    pub reading_font: String,
+    /// Editorial Reader font size in points (`14.0..=24.0`).
+    pub reading_font_size: f32,
+    /// Remote image OHTTP fetch policy.
+    pub ohttp_policy: ImageFetchPolicy,
+    /// Optional OHTTP relay endpoint URL for blind remote image fetching.
+    pub ohttp_relay_url: String,
+    /// Whether unknown first-contact senders route to Sender Gate.
+    pub sender_gate_enabled: bool,
+    /// Sovereign AI privacy mode (`AirGapped` by default).
+    pub ai_privacy_mode: AiPrivacyMode,
+    /// Whether Follow-Up Guard alerts are active.
+    pub followup_guard_enabled: bool,
+    /// Configured BYOK endpoint URL (used strictly when explicit BYOK consent is active).
+    pub byok_endpoint: String,
+    /// Default-silent Studio Mechanical Cues enabled flag (`false` by default).
+    pub cues_enabled: bool,
+    /// User-customized command shortcut overrides (`command_id -> keystroke`).
+    pub custom_shortcuts: BTreeMap<String, String>,
+    /// Last saved main window placement (size, position, maximized state).
+    pub window_placement: Option<WindowPlacement>,
+    /// Persisted width of the conversation list pane in logical points (`260.0..=520.0`).
+    pub list_pane_width: f32,
+    /// Reading pane placement (`"right"`, `"bottom"`, or `"hidden"`).
+    pub reading_pane_layout: String,
+    /// Thread list spacing density (`"comfortable"` or `"compact"`).
+    pub list_density: String,
+    /// Focus mode flag hiding navigation and thread list while reading.
+    pub focus_mode: bool,
+    /// Whether the user dismissed the initial welcome sample emails.
+    pub welcome_dismissed: bool,
+    /// User-created custom folder names.
+    pub custom_folders: Vec<String>,
+    /// Snoozed conversation entries (`thread_id -> snooze preset/until label`).
+    pub snoozed_threads: BTreeMap<String, String>,
+    /// Custom default outbound signature text.
+    pub signature_text: String,
+    /// Whether the automatic vacation responder is enabled.
+    pub vacation_responder_enabled: bool,
+    /// Automatic reply body sent when vacation responder is active.
+    pub vacation_responder_message: String,
+    /// Whether the user has confirmed backing up their Recovery Key offline.
+    pub recovery_key_backed_up: bool,
+    /// Whether desktop notifications are enabled.
+    pub notifications_enabled: bool,
+    /// Whether quiet hours suppress non-urgent notifications.
+    pub quiet_hours_enabled: bool,
+    /// Whether quiet hours still allow VIP sender notifications.
+    pub quiet_hours_vip_only: bool,
+    /// Selected v4 bird application icon (Carrier Dove by default).
+    pub app_icon: AppIconStyle,
+    /// Selected interface UI icon pack (Ecclesia Classic or Kubai Line/Duotone/Layered).
+    pub ui_icon_pack: UiIconPack,
+    /// Whether changing the application icon also refreshes Start Menu, Desktop, and Taskbar shortcuts.
+    pub sync_shell_icon_shortcuts: bool,
+    /// Whether the user dismissed the compact keyboard shortcuts coach tip in the triage list.
+    pub tip_dismissed: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_id: "obsidian_midnight".to_owned(),
+            contrast: "standard".to_owned(),
+            appearance: "dark".to_owned(),
+            language: "en".to_owned(),
+            ui_zoom: 1.0,
+            reading_font: ReadingFont::Newsreader.id().to_owned(),
+            reading_font_size: 16.0,
+            ohttp_policy: ImageFetchPolicy::AskViaBlindRelay,
+            ohttp_relay_url: String::new(),
+            sender_gate_enabled: true,
+            ai_privacy_mode: AiPrivacyMode::AirGapped,
+            followup_guard_enabled: true,
+            byok_endpoint: "http://127.0.0.1:11434".to_owned(),
+            cues_enabled: false,
+            custom_shortcuts: BTreeMap::new(),
+            window_placement: None,
+            list_pane_width: 340.0,
+            reading_pane_layout: "right".to_owned(),
+            list_density: "comfortable".to_owned(),
+            focus_mode: false,
+            welcome_dismissed: false,
+            custom_folders: Vec::new(),
+            snoozed_threads: BTreeMap::new(),
+            signature_text: String::new(),
+            vacation_responder_enabled: false,
+            vacation_responder_message: String::new(),
+            recovery_key_backed_up: false,
+            notifications_enabled: true,
+            quiet_hours_enabled: false,
+            quiet_hours_vip_only: false,
+            app_icon: AppIconStyle::CarrierDove,
+            ui_icon_pack: UiIconPack::Classic,
+            sync_shell_icon_shortcuts: true,
+            tip_dismissed: false,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Resolves the saved [`ThemeChoice`] cleanly with safe defaults if an id is unrecognized.
+    #[must_use]
+    pub fn theme_choice(&self) -> ThemeChoice {
+        let family = find_family(&self.theme_id).unwrap_or(ThemeChoice::default().family);
+        let contrast = if self.contrast.eq_ignore_ascii_case("high") {
+            Contrast::High
+        } else {
+            Contrast::Standard
+        };
+        let appearance = match self.appearance.to_ascii_lowercase().as_str() {
+            "light" => Appearance::Light,
+            "dark" => Appearance::Dark,
+            _ => family.preferred_appearance.unwrap_or(Appearance::Dark),
+        };
+        ThemeChoice {
+            family,
+            contrast,
+            appearance,
+        }
+    }
+
+    /// Updates theme fields from `choice`.
+    pub fn apply_theme_choice(&mut self, choice: ThemeChoice) {
+        self.theme_id = choice.family.id.to_owned();
+        self.contrast = match choice.contrast {
+            Contrast::Standard => "standard".to_owned(),
+            Contrast::High => "high".to_owned(),
+        };
+        self.appearance = match choice.appearance {
+            Appearance::Light => "light".to_owned(),
+            Appearance::Dark => "dark".to_owned(),
+            _ => "system".to_owned(),
+        };
+    }
+
+    /// Resolves the saved [`AppLanguage`].
+    #[must_use]
+    pub fn app_language(&self) -> AppLanguage {
+        AppLanguage::from_tag(&self.language)
+    }
+
+    /// Resolves the saved [`ReadingFont`].
+    #[must_use]
+    pub fn font(&self) -> ReadingFont {
+        ReadingFont::from_id(&self.reading_font)
+    }
+
+    /// Loads `settings.toml` from `dir`, returning [`Default`] if missing or unreadable.
+    #[must_use]
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let path = dir.join(SETTINGS_FILENAME);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        toml::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Atomically persists `settings.toml` into `dir` (`tmp` write + `sync_all` + atomic replace).
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be created, TOML serialization fails, or writing,
+    /// syncing, or atomically replacing `settings.toml` fails.
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("create settings dir failed: {e}"))?;
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| format!("serialize settings.toml failed: {e}"))?;
+        let target = dir.join(SETTINGS_FILENAME);
+        let tmp = unique_sibling_tmp(dir, SETTINGS_FILENAME);
+        let write_result = (|| -> Result<(), String> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("open temp settings failed: {e}"))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| format!("write temp settings failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync temp settings failed: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Resolves the per-user application support directory (`%LOCALAPPDATA%\EcclesiaMail` on Windows,
+/// `~/Library/Application Support/com.ecclesiamail.app` on macOS, `~/.local/share/ecclesiamail` on
+/// Linux).
+#[must_use]
+pub fn desktop_support_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("EcclesiaMail");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.ecclesiamail.app");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("ecclesiamail");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("ecclesiamail");
+        }
+    }
+    std::env::temp_dir().join("ecclesiamail-support")
+}
+
+/// Active vault cryptographic material (256-bit master key + HKDF-expanded domain subkeys).
+pub struct VaultKeyMaterial {
+    /// Root 256-bit vault master key (sealed in OS enclave on desktop).
+    pub master_key: SecretKeyBytes,
+    /// Domain-separated subkeys (`sqlcipher`, `search_index`, `search_mac`, `blob_store`, `meta`).
+    pub subkeys: VaultSubkeys,
+    /// True when backed by the persistent OS hardware enclave rather than ephemeral test memory.
+    pub enclave_backed: bool,
+}
+
+impl std::fmt::Debug for VaultKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultKeyMaterial")
+            .field("enclave_backed", &self.enclave_backed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultKeyMaterial {
+    /// Opens or creates vault keys for `vault_dir`.
+    ///
+    /// When `use_os_enclave` is `true` (persistent desktop directory), the master key is sealed
+    /// and unsealed through [`ecclesiamail_crypto::enclave::KeyStore`]. When `false` (isolated
+    /// ephemeral headless test vault), a fresh CSPRNG master key is generated in memory without
+    /// touching user OS keychains or using any hardcoded constant.
+    ///
+    /// # Errors
+    /// Returns an error if the OS enclave key store cannot be opened, loading or sealing the
+    /// master key fails, or HKDF subkey derivation fails.
+    pub fn open_or_create(vault_dir: &Path, use_os_enclave: bool) -> Result<Self, String> {
+        let (master_key, enclave_backed) = if use_os_enclave {
+            let enclave_dir = vault_dir.join("enclave");
+            let ks = KeyStore::open(&enclave_dir)
+                .map_err(|e| format!("failed opening OS enclave key store: {e}"))?;
+            match ks.load_or_create_master_key(MASTER_KEY_NAME) {
+                Ok(key) => (key, true),
+                Err(err) => {
+                    log::warn!("OS enclave unavailable ({err}); refusing static fallback");
+                    return Err(format!("OS enclave error: {err}"));
+                }
+            }
+        } else {
+            (SecretKeyBytes::generate(), false)
+        };
+
+        let subkeys = derive_vault_subkeys(&master_key, "ecclesiamail-vault-v1")
+            .map_err(|e| format!("HKDF vault subkey derivation failed: {e}"))?;
+        Ok(Self {
+            master_key,
+            subkeys,
+            enclave_backed,
+        })
+    }
+
+    /// Generates a fresh checksummed [`VaultRecoveryKey`], wraps the active 256-bit master key
+    /// with Argon2id + XChaCha20-Poly1305 into `<vault_dir>/enclave/recovery.wrap`, and returns
+    /// the formatted `EMRK-...` string for offline backup.
+    ///
+    /// # Errors
+    /// Returns an error if key wrapping fails, the enclave directory cannot be created, or
+    /// atomically writing `recovery.wrap` fails.
+    pub fn generate_and_persist_recovery_key(&self, vault_dir: &Path) -> Result<String, String> {
+        let rk = generate_recovery_key();
+        let params = if cfg!(debug_assertions) {
+            Argon2Params::LOW_MEMORY
+        } else {
+            Argon2Params::STANDARD
+        };
+        let wrapped = wrap_master_key_with_recovery(&self.master_key, &rk, params)
+            .map_err(|e| format!("wrap master key with recovery key failed: {e}"))?;
+        let enclave_dir = vault_dir.join("enclave");
+        fs::create_dir_all(&enclave_dir)
+            .map_err(|e| format!("create enclave recovery dir failed: {e}"))?;
+        let tmp = unique_sibling_tmp(&enclave_dir, RECOVERY_WRAP_FILENAME);
+        let target = enclave_dir.join(RECOVERY_WRAP_FILENAME);
+        let write_result = (|| -> Result<(), String> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("open temp recovery wrap failed: {e}"))?;
+            f.write_all(&wrapped)
+                .map_err(|e| format!("write temp recovery wrap failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync temp recovery wrap failed: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(rk.as_str().to_owned())
+    }
+
+    /// Unwraps and re-seals the vault master key from `<vault_dir>/enclave/recovery.wrap` using
+    /// a user-supplied `EMRK-...` [`VaultRecoveryKey`].
+    ///
+    /// # Errors
+    /// Returns an error if `recovery_key` fails validation, `recovery.wrap` cannot be read or
+    /// unwrapped, sealing into the OS enclave fails, or HKDF subkey derivation fails.
+    pub fn restore_from_recovery_key(
+        vault_dir: &Path,
+        recovery_key: &str,
+        use_os_enclave: bool,
+    ) -> Result<Self, String> {
+        let parsed = VaultRecoveryKey::parse(recovery_key)
+            .map_err(|e| format!("invalid recovery key: {e}"))?;
+        let wrapped = fs::read(vault_dir.join("enclave").join(RECOVERY_WRAP_FILENAME))
+            .map_err(|e| format!("read recovery wrap envelope failed: {e}"))?;
+        let master_key = unwrap_master_key_with_recovery(&wrapped, &parsed)
+            .map_err(|e| format!("unwrap master key failed: {e}"))?;
+        if use_os_enclave {
+            let ks = KeyStore::open(vault_dir.join("enclave"))
+                .map_err(|e| format!("open enclave failed: {e}"))?;
+            ks.store_master_key(MASTER_KEY_NAME, &master_key)
+                .map_err(|e| format!("seal restored master key failed: {e}"))?;
+        }
+        let subkeys = derive_vault_subkeys(&master_key, "ecclesiamail-vault-v1")
+            .map_err(|e| format!("derive subkeys failed: {e}"))?;
+        Ok(Self {
+            master_key,
+            subkeys,
+            enclave_backed: use_os_enclave,
+        })
+    }
+}
+
+/// Validates a checksummed `EMRK-...` recovery key string using [`VaultRecoveryKey::parse`].
+#[must_use]
+pub fn verify_recovery_key_format(formatted: &str) -> bool {
+    VaultRecoveryKey::verify_check_digits(formatted)
+}
+
+/// Scrubs and removes any orphaned ephemeral files left under `<vault_dir>/blobs/ephemeral.noindex`
+/// after an unexpected power loss or forced termination.
+pub fn scrub_orphaned_ephemeral_files(vault_dir: &Path) -> usize {
+    let dir = vault_dir.join("blobs").join("ephemeral.noindex");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path) {
+            let mut left = meta.len();
+            if left > 0
+                && let Ok(mut f) = OpenOptions::new().write(true).open(&path)
+            {
+                let chunk_len = usize::try_from(left.min(65_536)).unwrap_or(65_536);
+                let zeros = vec![0u8; chunk_len];
+                while left > 0 {
+                    let n = usize::try_from(left.min(zeros.len() as u64)).unwrap_or(zeros.len());
+                    if f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    left -= n as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Appends one PII-redacted diagnostic event line to `<support_dir>/logs/diagnostics.log`
+/// (rotating cleanly when exceeding 512 KiB).
+pub fn append_redacted_diagnostic(support_dir: &Path, event: &str) {
+    let log_dir = support_dir.join("logs");
+    if fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    let path = log_dir.join("diagnostics.log");
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > 512 * 1024
+    {
+        let _ = fs::remove_file(&path);
+    }
+    let safe = redact_email_addresses(event);
+    let ts = chrono::Utc::now().to_rfc3339();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts}] {safe}");
+    }
+}
+
+/// Redacts email-shaped tokens (`user@domain`) before writing local diagnostic logs.
+#[must_use]
+pub fn redact_email_addresses(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|token| {
+            if token.contains('@') && token.len() > 3 {
+                "[REDACTED_ADDR]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+        let s: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let d: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Valid null-terminated UTF-16 paths for crash-safe atomic replacement.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(s.as_ptr()),
+                PCWSTR(d.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| format!("atomic replace failed: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).map_err(|e| format!("atomic rename failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_key_roundtrips_and_rejects_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let keys = VaultKeyMaterial::open_or_create(dir.path(), false).expect("open keys");
+        let encoded = keys
+            .generate_and_persist_recovery_key(dir.path())
+            .expect("wrap recovery key");
+        assert!(encoded.starts_with("EMRK-"));
+        assert!(verify_recovery_key_format(&encoded));
+
+        let restored = VaultKeyMaterial::restore_from_recovery_key(dir.path(), &encoded, false)
+            .expect("restore master key");
+        assert_eq!(restored.master_key, keys.master_key);
+
+        let mut tampered = encoded.clone();
+        tampered.pop();
+        tampered.push(if encoded.ends_with('A') { 'B' } else { 'A' });
+        assert!(!verify_recovery_key_format(&tampered));
+        assert!(VaultKeyMaterial::restore_from_recovery_key(dir.path(), &tampered, false).is_err());
+    }
+
+    #[test]
+    fn settings_toml_roundtrips_cleanly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = AppSettings {
+            theme_id: "warm_linen".to_owned(),
+            language: "ar".to_owned(),
+            cues_enabled: true,
+            list_pane_width: 410.0,
+            reading_pane_layout: "bottom".to_owned(),
+            list_density: "compact".to_owned(),
+            focus_mode: true,
+            welcome_dismissed: true,
+            custom_folders: vec!["Projects".to_owned(), "Travel".to_owned()],
+            signature_text: "Best,\nAlex".to_owned(),
+            vacation_responder_enabled: true,
+            vacation_responder_message: "Away until Monday.".to_owned(),
+            recovery_key_backed_up: true,
+            notifications_enabled: false,
+            quiet_hours_enabled: true,
+            quiet_hours_vip_only: true,
+            app_icon: AppIconStyle::BarnSwallow,
+            ui_icon_pack: UiIconPack::KubaiLine,
+            sync_shell_icon_shortcuts: false,
+            ..Default::default()
+        };
+        settings
+            .custom_shortcuts
+            .insert("archive".to_owned(), "shift+e".to_owned());
+        settings
+            .snoozed_threads
+            .insert("thread-welcome".to_owned(), "Tomorrow (9:00 AM)".to_owned());
+        settings.save_to_dir(dir.path()).expect("save settings");
+
+        let loaded = AppSettings::load_from_dir(dir.path());
+        assert_eq!(loaded.theme_id, "warm_linen");
+        assert_eq!(loaded.language, "ar");
+        assert!(loaded.cues_enabled);
+        assert!((loaded.list_pane_width - 410.0).abs() < f32::EPSILON);
+        assert_eq!(loaded.reading_pane_layout, "bottom");
+        assert_eq!(loaded.list_density, "compact");
+        assert!(loaded.focus_mode);
+        assert!(loaded.welcome_dismissed);
+        assert_eq!(loaded.custom_folders, vec!["Projects", "Travel"]);
+        assert_eq!(
+            loaded
+                .snoozed_threads
+                .get("thread-welcome")
+                .map(String::as_str),
+            Some("Tomorrow (9:00 AM)")
+        );
+        assert_eq!(loaded.signature_text, "Best,\nAlex");
+        assert!(loaded.vacation_responder_enabled);
+        assert_eq!(loaded.vacation_responder_message, "Away until Monday.");
+        assert!(loaded.recovery_key_backed_up);
+        assert!(!loaded.notifications_enabled);
+        assert!(loaded.quiet_hours_enabled);
+        assert!(loaded.quiet_hours_vip_only);
+        assert_eq!(loaded.app_icon, AppIconStyle::BarnSwallow);
+        assert_eq!(loaded.ui_icon_pack, UiIconPack::KubaiLine);
+        assert!(!loaded.sync_shell_icon_shortcuts);
+        assert_eq!(
+            loaded.custom_shortcuts.get("archive").map(String::as_str),
+            Some("shift+e")
+        );
+    }
+
+    #[test]
+    fn vault_key_material_debug_is_redacted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let keys = VaultKeyMaterial::open_or_create(dir.path(), false).expect("open keys");
+        let debug_str = format!("{keys:?}");
+        assert!(debug_str.contains("VaultKeyMaterial"));
+        assert!(debug_str.contains("enclave_backed"));
+        assert!(debug_str.contains(".."));
+    }
+}

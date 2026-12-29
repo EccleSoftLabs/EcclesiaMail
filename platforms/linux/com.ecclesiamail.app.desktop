@@ -1,0 +1,32 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=EcclesiaMail
+GenericName=Email, Calendar, and Contacts
+Comment=Sovereign local-first email, calendar, and contacts workspace
+Exec=ecclesiamail %u
+TryExec=ecclesiamail
+Icon=com.ecclesiamail.app
+Terminal=false
+Categories=Network;Email;Calendar;ContactManagement;Office;
+Keywords=email;mail;imap;jmap;smtp;calendar;contacts;openpgp;privacy;
+MimeType=x-scheme-handler/mailto;message/rfc822;application/mbox;text/calendar;
+StartupNotify=true
+StartupWMClass=com.ecclesiamail.app
+Actions=compose;calendar;contacts;settings;
+
+[Desktop Action compose]
+Name=Compose New Message
+Exec=ecclesiamail mailto:
+
+[Desktop Action calendar]
+Name=Open Calendar
+Exec=ecclesiamail --view calendar
+
+[Desktop Action contacts]
+Name=Open Contacts
+Exec=ecclesiamail --view contacts
+
+[Desktop Action settings]
+Name=Open Settings
+Exec=ecclesiamail --view settings

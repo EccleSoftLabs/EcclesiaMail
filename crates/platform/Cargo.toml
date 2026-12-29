@@ -1,0 +1,26 @@
+[package]
+name = "ecclesiamail-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "OS process sandboxing, mailto/filetype associations, native print spooling, and window icon integration"
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesiamail-core.workspace = true
+flate2.workspace = true
+log.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

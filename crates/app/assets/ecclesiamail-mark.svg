@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="EcclesiaMail">
+  <defs>
+    <linearGradient id="em-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#283044"/>
+      <stop offset="40%" stop-color="#191E2D"/>
+      <stop offset="100%" stop-color="#0A0C14"/>
+    </linearGradient>
+    <radialGradient id="em-glow" cx="50%" cy="8%" r="68%">
+      <stop offset="0%" stop-color="#92A8E3" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#92A8E3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="em-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A0B4E0"/>
+      <stop offset="22%" stop-color="#5B698C"/>
+      <stop offset="76%" stop-color="#38425A"/>
+      <stop offset="100%" stop-color="#806B49"/>
+    </linearGradient>
+    <linearGradient id="em-paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F7F1E5"/>
+      <stop offset="100%" stop-color="#E1D4BC"/>
+    </linearGradient>
+    <linearGradient id="em-flap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFEFA"/>
+      <stop offset="100%" stop-color="#ECDFC8"/>
+    </linearGradient>
+    <radialGradient id="em-gold" cx="34%" cy="24%" r="74%">
+      <stop offset="0%" stop-color="#FFF3C4"/>
+      <stop offset="30%" stop-color="#F2B84B"/>
+      <stop offset="70%" stop-color="#C57919"/>
+      <stop offset="100%" stop-color="#733D07"/>
+    </radialGradient>
+    <radialGradient id="em-indigo" cx="36%" cy="28%" r="74%">
+      <stop offset="0%" stop-color="#4863B4"/>
+      <stop offset="50%" stop-color="#1D2A57"/>
+      <stop offset="100%" stop-color="#0B1128"/>
+    </radialGradient>
+    <clipPath id="em-env">
+      <rect x="23.5" y="36.0" width="81.0" height="56.0" rx="7.6"/>
+    </clipPath>
+  </defs>
+
+  <path d="M46.428,6.000 L81.572,6.000 C96.865,6.000 101.902,6.000 107.559,8.883 A26.448,26.448 0 0 1 119.117,20.441 C122.000,26.098 122.000,31.135 122.000,46.428 L122.000,81.572 C122.000,96.865 122.000,101.902 119.117,107.559 A26.448,26.448 0 0 1 107.559,119.117 C101.902,122.000 96.865,122.000 81.572,122.000 L46.428,122.000 C31.135,122.000 26.098,122.000 20.441,119.117 A26.448,26.448 0 0 1 8.883,107.559 C6.000,101.902 6.000,96.865 6.000,81.572 L6.000,46.428 C6.000,31.135 6.000,26.098 8.883,20.441 A26.448,26.448 0 0 1 20.441,8.883 C26.098,6.000 31.135,6.000 46.428,6.000 Z" fill="url(#em-bg)"/>
+  <path d="M46.428,6.000 L81.572,6.000 C96.865,6.000 101.902,6.000 107.559,8.883 A26.448,26.448 0 0 1 119.117,20.441 C122.000,26.098 122.000,31.135 122.000,46.428 L122.000,81.572 C122.000,96.865 122.000,101.902 119.117,107.559 A26.448,26.448 0 0 1 107.559,119.117 C101.902,122.000 96.865,122.000 81.572,122.000 L46.428,122.000 C31.135,122.000 26.098,122.000 20.441,119.117 A26.448,26.448 0 0 1 8.883,107.559 C6.000,101.902 6.000,96.865 6.000,81.572 L6.000,46.428 C6.000,31.135 6.000,26.098 8.883,20.441 A26.448,26.448 0 0 1 20.441,8.883 C26.098,6.000 31.135,6.000 46.428,6.000 Z" fill="url(#em-glow)"/>
+  <path d="M46.097,7.200 L81.903,7.200 C96.617,7.200 101.463,7.200 106.906,9.973 A25.446,25.446 0 0 1 118.027,21.094 C120.800,26.537 120.800,31.383 120.800,46.097 L120.800,81.903 C120.800,96.617 120.800,101.463 118.027,106.906 A25.446,25.446 0 0 1 106.906,118.027 C101.463,120.800 96.617,120.800 81.903,120.800 L46.097,120.800 C31.383,120.800 26.537,120.800 21.094,118.027 A25.446,25.446 0 0 1 9.973,106.906 C7.200,101.463 7.200,96.617 7.200,81.903 L7.200,46.097 C7.200,31.383 7.200,26.537 9.973,21.094 A25.446,25.446 0 0 1 21.094,9.973 C26.537,7.200 31.383,7.200 46.097,7.200 Z" fill="none" stroke="url(#em-rim)" stroke-width="1.8"/>
+  <path d="M46.428,6.000 L81.572,6.000 C96.865,6.000 101.902,6.000 107.559,8.883 A26.448,26.448 0 0 1 119.117,20.441 C122.000,26.098 122.000,31.135 122.000,46.428 L122.000,81.572 C122.000,96.865 122.000,101.902 119.117,107.559 A26.448,26.448 0 0 1 107.559,119.117 C101.902,122.000 96.865,122.000 81.572,122.000 L46.428,122.000 C31.135,122.000 26.098,122.000 20.441,119.117 A26.448,26.448 0 0 1 8.883,107.559 C6.000,101.902 6.000,96.865 6.000,81.572 L6.000,46.428 C6.000,31.135 6.000,26.098 8.883,20.441 A26.448,26.448 0 0 1 20.441,8.883 C26.098,6.000 31.135,6.000 46.428,6.000 Z" fill="none" stroke="#07090F" stroke-width="0.95" opacity="0.72"/>
+
+  <rect x="23.5" y="38.4" width="81.0" height="56.0" rx="7.6" fill="#04060C" opacity="0.50"/>
+  <g clip-path="url(#em-env)">
+    <rect x="23.5" y="36.0" width="81.0" height="56.0" fill="url(#em-paper)"/>
+    <polygon points="23.5,92.0 57.5,64.0 70.5,64.0 104.5,92.0" fill="#E4D6BE"/>
+    <path d="M22.5,93.0 L57.5,64.0 L70.5,64.0 L105.5,93.0"
+          fill="none" stroke="#B7A384" stroke-width="1.45" stroke-linejoin="round"/>
+    <path d="M22.5,35.0 L105.5,35.0 L68.8,66.9 Q64.0,71.1 59.2,66.9 Z" transform="translate(0, 2.0)" fill="#2D2012" opacity="0.22"/>
+    <path d="M22.5,35.0 L105.5,35.0 L68.8,66.9 Q64.0,71.1 59.2,66.9 Z" fill="url(#em-flap)"/>
+    <path d="M22.5,35.0 L59.2,66.9 Q64.0,71.1 68.8,66.9 L105.5,35.0" fill="none" stroke="#C5B293" stroke-width="1.35" stroke-linejoin="round"/>
+  </g>
+  <rect x="23.5" y="36.0" width="81.0" height="56.0" rx="7.6" fill="none" stroke="#C7B698" stroke-width="1.0"/>
+
+  <circle cx="64.0" cy="68.39999999999999" r="14.1" fill="#191007" opacity="0.34"/>
+  <circle cx="64.0" cy="66.8" r="13.6" fill="url(#em-gold)" stroke="#663606" stroke-width="1.15"/>
+  <circle cx="64.0" cy="66.8" r="11.799999999999999" fill="none" stroke="#FFF4C8" stroke-width="0.9" opacity="0.72"/>
+  <circle cx="64.0" cy="66.8" r="7.6" fill="url(#em-indigo)" stroke="#7F490D" stroke-width="0.95"/>
+  <ellipse cx="62.80" cy="63.50" rx="4.1" ry="1.8" transform="rotate(-14 62.80 63.50)" fill="#FFFFFF" opacity="0.44"/>
+  <path d="M64.00,61.83 Q65.45,65.78 69.40,67.23 Q65.45,68.68 64.00,72.63 Q62.55,68.68 58.60,67.23 Q62.55,65.78 64.00,61.83 Z" fill="#050814" opacity="0.58"/>
+  <polygon points="64.00,66.80 58.60,66.80 62.29,65.09" fill="#FFFDF2"/>
+  <polygon points="64.00,66.80 62.29,65.09 64.00,61.40" fill="#FFF9DE"/>
+  <polygon points="64.00,66.80 64.00,61.40 65.71,65.09" fill="#FFE6A0"/>
+  <polygon points="64.00,66.80 62.29,68.51 58.60,66.80" fill="#F5CB70"/>
+  <polygon points="64.00,66.80 65.71,65.09 69.40,66.80" fill="#E5A53E"/>
+  <polygon points="64.00,66.80 69.40,66.80 65.71,68.51" fill="#C77D1D"/>
+  <polygon points="64.00,66.80 65.71,68.51 64.00,72.20" fill="#B56B14"/>
+  <polygon points="64.00,66.80 64.00,72.20 62.29,68.51" fill="#DC9B35"/>
+  <circle cx="64.00" cy="66.80" r="0.61" fill="#FFFDF5" opacity="0.65"/>
+</svg>

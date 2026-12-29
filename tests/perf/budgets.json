@@ -1,0 +1,28 @@
+{
+  "$comment": "EcclesiaMail performance and size budgets. A regression worse than regression_tolerance_percent over a recorded baseline fails verification. Times in milliseconds, memory and installer sizes in megabytes.",
+  "regression_tolerance_percent": 10,
+  "budgets": {
+    "cold_start_to_usable_window_ms": {
+      "budget": 300
+    },
+    "ui_thread_stall_max_ms": {
+      "budget": 50
+    },
+    "ui_mutation_db_commit_ms": {
+      "budget": 5,
+      "ceiling": 50
+    },
+    "encrypted_search_1m_messages_ms": {
+      "budget": 15
+    },
+    "live_ram_search_ms": {
+      "budget": 1
+    },
+    "idle_memory_one_account_mb": {
+      "budget": 60
+    },
+    "core_installer_mb": {
+      "budget": 20
+    }
+  }
+}

@@ -1,0 +1,62 @@
+# Windows build, formatting, dependency audit, test suite, and MSI validation workflow.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: fmt, deny, and hygiene audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - run: cargo xtask audit
+
+  x64:
+    uses: ./.github/workflows/build.yml
+    with:
+      name: windows-x64
+      runner: windows-latest
+      target: x86_64-pc-windows-msvc
+      test: true
+      clippy: true
+
+  msi:
+    name: release msi and test-msi (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-x64
+      - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
+      - run: cargo xtask dist --release 0
+      - run: cargo xtask test-msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-installer
+          path: dist/*.msi
+          retention-days: 14
+
+  arm64:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build.yml
+    with:
+      name: windows-arm64
+      runner: windows-11-arm
+      target: aarch64-pc-windows-msvc
+      test: true

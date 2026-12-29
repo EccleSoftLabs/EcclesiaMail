@@ -1,0 +1,39 @@
+[package]
+name = "ecclesiamail-protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Universal bridgeless email protocol adapters and 5-tier zero-config auto-discovery for EcclesiaMail"
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = { workspace = true }
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+chrono = { workspace = true }
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
+hickory-resolver = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+num-bigint = { workspace = true }
+quick-xml = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+url = { workspace = true }
+webpki-roots = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }

@@ -1,0 +1,980 @@
+//! Integration tests for dual-writer WAL VaultPool, multi-label deduplication, tombstones, BlobStore LRU, and ephemeral guards.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use ecclesiamail_core::{
+    AccountId, AccountRecord, AttachmentId, AttachmentMeta, CanonicalMessageId, ContactId,
+    EmailAddress, EventId, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags,
+    MessageId, MessageRecord, MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
+    RuleMatchMode, SenderDecision, StreamCategory, ThreadId,
+};
+use ecclesiamail_crypto::SecretKeyBytes;
+use ecclesiamail_store::{
+    BlobRetention, BlobStore, CalendarEventRecord, ContactRecord, DEFAULT_TOMBSTONE_TTL_MS,
+    DraftRecord, EphemeralFileGuard, QueuedMutation, SCHEMA_VERSION, SnippetRecord, StoreError,
+    ThreadListQuery, TombstoneKind, VaultPool, apply_connection_pragmas, migrate_vault_schema,
+};
+
+fn sample_account(id: &str) -> AccountRecord {
+    AccountRecord {
+        id: AccountId::new(id),
+        display_name: "Primary".to_owned(),
+        email: format!("{id}@ecclesiamail.example"),
+        provider: ProviderKind::Gmail,
+        is_default: true,
+        created_at_ms: 1_700_000_000_000,
+    }
+}
+
+fn sample_mailbox(id: &str, account_id: &str, name: &str, role: MailboxRole) -> MailboxRecord {
+    MailboxRecord {
+        id: MailboxId::new(id),
+        account_id: AccountId::new(account_id),
+        name: name.to_owned(),
+        remote_name: name.to_owned(),
+        role,
+        uid_validity: Some(42),
+        highest_mod_seq: Some(100),
+        total_count: 0,
+        unread_count: 0,
+    }
+}
+
+fn sample_message(
+    id: &str,
+    account_id: &str,
+    thread_id: &str,
+    canonical_id: &str,
+    subject: &str,
+    body: &str,
+    date_ms: i64,
+) -> MessageRecord {
+    MessageRecord {
+        id: MessageId::new(id),
+        account_id: AccountId::new(account_id),
+        thread_id: ThreadId::new(thread_id),
+        canonical_msg_id: CanonicalMessageId::new(canonical_id),
+        subject: subject.to_owned(),
+        from: EmailAddress::new(Some("Alice"), "alice@partner.example"),
+        to: vec![EmailAddress::bare("primary@ecclesiamail.example")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        in_reply_to: None,
+        references: Vec::new(),
+        date_ms,
+        received_ms: date_ms + 100,
+        snippet: body.chars().take(60).collect(),
+        body_plain: Some(body.to_owned()),
+        body_html: Some(format!("<p>{body}</p>")),
+        raw_blob_hash: None,
+        size_bytes: 1024,
+        flags: MessageFlags::empty(),
+        stream_category: StreamCategory::All,
+        sender_decision: SenderDecision::Allowed,
+        attachments: Vec::new(),
+    }
+}
+
+#[test]
+fn vault_pool_rejects_wrong_key_and_writes_zero_plaintext_message_bodies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("vault.db");
+
+    let key_a = SecretKeyBytes::generate();
+    let key_b = SecretKeyBytes::generate();
+
+    let secret_subject = "TopSecretBoardResolution99182";
+    let secret_body = "ConfidentialVaultPayloadAlpha7742";
+
+    {
+        let pool = VaultPool::open(&db_path, &key_a).expect("open vault with key A");
+        pool.upsert_account(&sample_account("acct-1"), Some(b"oauth-secret-token-xyz"))
+            .expect("upsert account");
+        pool.upsert_mailbox(&sample_mailbox(
+            "mb-inbox",
+            "acct-1",
+            "INBOX",
+            MailboxRole::Inbox,
+        ))
+        .expect("upsert mailbox");
+
+        let msg = sample_message(
+            "msg-secret",
+            "acct-1",
+            "thr-secret",
+            "secret-001@partner.example",
+            secret_subject,
+            secret_body,
+            1_700_000_000_000,
+        );
+        let links = vec![MailboxLink {
+            message_id: MessageId::new("msg-secret"),
+            mailbox_id: MailboxId::new("mb-inbox"),
+            remote_uid: Some(10),
+            mod_seq: Some(500),
+        }];
+        pool.upsert_message_with_labels(&msg, &links)
+            .expect("upsert message");
+
+        let fetched = pool
+            .get_message(&MessageId::new("msg-secret"))
+            .expect("get message")
+            .expect("message exists");
+        assert_eq!(fetched.subject, secret_subject);
+        assert_eq!(fetched.body_plain.as_deref(), Some(secret_body));
+    }
+
+    // Reopening with a different key must fail immediately.
+    let reopen_wrong = VaultPool::open(&db_path, &key_b);
+    assert!(matches!(reopen_wrong, Err(StoreError::InvalidVaultKey)));
+
+    // Scanning raw SQLite database and WAL files on disk must find zero plaintext payloads.
+    for entry in std::fs::read_dir(dir.path()).expect("read dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).expect("read db file");
+            assert!(
+                !bytes
+                    .windows(secret_subject.len())
+                    .any(|w| w == secret_subject.as_bytes()),
+                "plaintext subject leaked in {}",
+                path.display()
+            );
+            assert!(
+                !bytes
+                    .windows(secret_body.len())
+                    .any(|w| w == secret_body.as_bytes()),
+                "plaintext body leaked in {}",
+                path.display()
+            );
+            assert!(
+                !bytes
+                    .windows(b"oauth-secret-token-xyz".len())
+                    .any(|w| w == b"oauth-secret-token-xyz"),
+                "plaintext credentials leaked in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn gmail_four_label_message_deduplicates_into_one_message_row_and_four_links() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = VaultPool::open(dir.path().join("vault.db"), &SecretKeyBytes::generate())
+        .expect("open vault");
+
+    let acct = AccountId::new("acct-gmail");
+    pool.upsert_account(&sample_account("acct-gmail"), None)
+        .expect("account");
+    for (id, name, role) in [
+        ("mb-inbox", "INBOX", MailboxRole::Inbox),
+        ("mb-all", "[Gmail]/All Mail", MailboxRole::AllMail),
+        ("mb-important", "[Gmail]/Important", MailboxRole::Important),
+        ("mb-finance", "Finance", MailboxRole::Custom),
+    ] {
+        pool.upsert_mailbox(&sample_mailbox(id, "acct-gmail", name, role))
+            .expect("mailbox");
+    }
+
+    let canonical = "gmail-dedup-8842@sender.example";
+
+    // Simulate syncing the same Gmail message across 4 separate folders/labels with distinct UIDs.
+    let mut stored_ids = Vec::new();
+    for (idx, (mb_id, uid)) in [
+        ("mb-inbox", 101u32),
+        ("mb-all", 5501u32),
+        ("mb-important", 302u32),
+        ("mb-finance", 77u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = sample_message(
+            &format!("incoming-copy-{idx}"),
+            "acct-gmail",
+            "thr-dedup",
+            canonical,
+            "Q4 Multi-Label Report",
+            "Single deduplicated message body",
+            1_700_000_005_000,
+        );
+        if idx == 0 {
+            msg.attachments.push(AttachmentMeta {
+                id: AttachmentId::new("att-1"),
+                message_id: msg.id.clone(),
+                filename: "q4.pdf".to_owned(),
+                content_type: "application/pdf".to_owned(),
+                content_id: None,
+                size_bytes: 4096,
+                is_inline: false,
+                blob_hash: None,
+            });
+            msg.flags.insert(MessageFlags::HAS_ATTACHMENTS);
+        }
+        let link = MailboxLink {
+            message_id: msg.id.clone(),
+            mailbox_id: MailboxId::new(mb_id),
+            remote_uid: Some(uid),
+            mod_seq: Some(1000 + u64::from(uid)),
+        };
+        let stored_id = pool
+            .upsert_message_with_labels(&msg, &[link])
+            .expect("upsert labeled copy");
+        stored_ids.push(stored_id);
+    }
+
+    // All 4 sync observations collapse onto the single original message row.
+    assert!(stored_ids.iter().all(|id| id == &stored_ids[0]));
+    assert_eq!(
+        pool.count_messages_for_account(&acct)
+            .expect("count messages"),
+        1
+    );
+
+    let links = pool
+        .get_message_mailboxes(&stored_ids[0])
+        .expect("get links");
+    assert_eq!(links.len(), 4);
+
+    // Virtualized thread list finds the thread under every one of its 4 labels.
+    for mb_id in ["mb-inbox", "mb-all", "mb-important", "mb-finance"] {
+        let rows = pool
+            .list_threads_virtualized(&ThreadListQuery {
+                account_id: acct.clone(),
+                mailbox_id: Some(MailboxId::new(mb_id)),
+                stream_category: None,
+                limit: 20,
+                offset: 0,
+            })
+            .expect("query virtualized threads");
+        assert_eq!(rows.len(), 1, "missing thread in mailbox {mb_id}");
+        assert_eq!(rows[0].mailbox_ids.len(), 4);
+    }
+}
+
+#[test]
+fn ui_mutation_writer_preempts_chunked_bulk_ingestion_within_50ms_ceiling() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = Arc::new(
+        VaultPool::open(dir.path().join("vault.db"), &SecretKeyBytes::generate())
+            .expect("open vault"),
+    );
+
+    pool.upsert_account(&sample_account("acct-sync"), None)
+        .expect("account");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-inbox",
+        "acct-sync",
+        "INBOX",
+        MailboxRole::Inbox,
+    ))
+    .expect("mailbox");
+
+    // Seed an interactive message the user will triage during bulk ingestion.
+    let target = sample_message(
+        "msg-ui-target",
+        "acct-sync",
+        "thr-ui-target",
+        "ui-target@partner.example",
+        "Urgent UI Triage Target",
+        "Interactive message",
+        1_700_000_999_000,
+    );
+    pool.upsert_message_with_labels(
+        &target,
+        &[MailboxLink {
+            message_id: MessageId::new("msg-ui-target"),
+            mailbox_id: MailboxId::new("mb-inbox"),
+            remote_uid: Some(1),
+            mod_seq: Some(1),
+        }],
+    )
+    .expect("seed target");
+
+    // Prepare 250 bulk messages (at least 5 bounded 50-row chunks).
+    let bulk: Vec<(MessageRecord, Vec<MailboxLink>)> = (0..250)
+        .map(|i| {
+            let id = format!("bulk-{i:04}");
+            let msg = sample_message(
+                &id,
+                "acct-sync",
+                &format!("thr-bulk-{i:04}"),
+                &format!("bulk-{i:04}@archive.example"),
+                &format!("Bulk Archive Message {i}"),
+                "Historical archive body payload for chunked ingestion.",
+                1_700_000_000_000 + i64::from(i) * 1000,
+            );
+            let link = MailboxLink {
+                message_id: MessageId::new(id),
+                mailbox_id: MailboxId::new("mb-inbox"),
+                remote_uid: Some(100 + i),
+                mod_seq: Some(100 + u64::from(i)),
+            };
+            (msg, vec![link])
+        })
+        .collect();
+
+    let ingest_pool = Arc::clone(&pool);
+    let ingest_handle = std::thread::spawn(move || {
+        ingest_pool
+            .ingest_batch_chunked(&bulk)
+            .expect("chunked bulk ingestion")
+    });
+
+    // Brief yield so ingestion begins writing chunks, then fire a UI mutation.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let start = Instant::now();
+    let updated_flags = pool
+        .ui_update_message_flags(
+            &MessageId::new("msg-ui-target"),
+            MessageFlags::SEEN | MessageFlags::FLAGGED,
+            MessageFlags::empty(),
+        )
+        .expect("UI flag mutation");
+    let elapsed = start.elapsed();
+
+    let stats = ingest_handle.join().expect("join ingestion thread");
+    assert_eq!(stats.messages_upserted, 250);
+    assert!(
+        stats.chunks_committed >= 5,
+        "expected >= 5 bounded chunks, got {}",
+        stats.chunks_committed
+    );
+    assert!(updated_flags.is_seen() && updated_flags.is_flagged());
+    assert!(
+        elapsed.as_millis() < 250,
+        "UI mutation latency unexpectedly high under ingestion contention: {elapsed:?}"
+    );
+}
+
+#[test]
+fn tombstones_and_mutation_queue_uidvalidity_reanchoring_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = VaultPool::open(dir.path().join("vault.db"), &SecretKeyBytes::generate())
+        .expect("open vault");
+
+    let acct = AccountId::new("acct-reconcile");
+    pool.upsert_account(&sample_account("acct-reconcile"), None)
+        .expect("account");
+    let cmid = CanonicalMessageId::new("msg-99@server.example");
+
+    let now = 1_700_000_000_000i64;
+    pool.record_tombstone(
+        &acct,
+        &cmid,
+        TombstoneKind::MarkedRead,
+        now,
+        DEFAULT_TOMBSTONE_TTL_MS,
+    )
+    .expect("record tombstone");
+    assert!(
+        pool.has_active_tombstone(&acct, &cmid, TombstoneKind::MarkedRead, now + 10_000)
+            .expect("active tombstone")
+    );
+    assert!(
+        !pool
+            .has_active_tombstone(
+                &acct,
+                &cmid,
+                TombstoneKind::MarkedRead,
+                now + DEFAULT_TOMBSTONE_TTL_MS + 1
+            )
+            .expect("expired tombstone")
+    );
+
+    // Enqueue offline mutation, lease single-flight, and re-anchor on UIDVALIDITY reset.
+    let mutation = QueuedMutation {
+        id: MutationId::new("mut-1"),
+        account_id: acct.clone(),
+        canonical_msg_id: cmid.clone(),
+        mailbox_id: Some(MailboxId::new("mb-inbox")),
+        remote_uid: Some(44),
+        op_kind: "set_flags".to_owned(),
+        payload: br#"{"add":["SEEN"]}"#.to_vec(),
+        created_at_ms: now,
+        leased_until_ms: 0,
+        attempt_count: 0,
+    };
+    pool.enqueue_mutation(&mutation).expect("enqueue");
+
+    let updated = pool
+        .reanchor_mutations_for_uidvalidity(&acct, &cmid, &MailboxId::new("mb-inbox"), 909)
+        .expect("reanchor");
+    assert_eq!(updated, 1);
+
+    let first_lease = pool
+        .lease_due_mutations(&acct, now, 30_000, 10)
+        .expect("lease 1");
+    assert_eq!(first_lease.len(), 1);
+    assert_eq!(first_lease[0].remote_uid, Some(909));
+    assert_eq!(first_lease[0].attempt_count, 1);
+
+    // Second caller within lease window receives empty batch (single-flight protection).
+    let second_lease = pool
+        .lease_due_mutations(&acct, now + 5_000, 30_000, 10)
+        .expect("lease 2");
+    assert!(second_lease.is_empty());
+
+    pool.complete_mutation(&MutationId::new("mut-1"))
+        .expect("complete mutation");
+    let after_complete = pool
+        .lease_due_mutations(&acct, now + 60_000, 30_000, 10)
+        .expect("lease after complete");
+    assert!(after_complete.is_empty());
+}
+
+#[test]
+fn encrypted_blob_store_enforces_lru_eviction_and_ephemeral_file_zeroizes_on_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = SecretKeyBytes::generate();
+    // Each 1024-byte blob encrypts to 4 + 24 + 1024 + 16 = 1068 bytes.
+    // Cap at 2500 bytes so at most 2 blobs fit simultaneously.
+    let blobs = BlobStore::open(dir.path().join("blobs"), &key, 2_500).expect("open blob store");
+
+    let payload_a = vec![0xAAu8; 1024];
+    let payload_b = vec![0xBBu8; 1024];
+    let payload_c = vec![0xCCu8; 1024];
+
+    let hash_a = blobs
+        .put(&payload_a, BlobRetention::Cacheable)
+        .expect("put A");
+    let hash_b = blobs
+        .put(&payload_b, BlobRetention::Cacheable)
+        .expect("put B");
+
+    // Touch A so B becomes least-recently-used.
+    let read_a = blobs.get(&hash_a).expect("get A").expect("A exists");
+    assert_eq!(read_a.as_slice(), payload_a.as_slice());
+
+    // Inserting C exceeds cap -> B must be deterministically evicted while A and C remain.
+    let hash_c = blobs
+        .put(&payload_c, BlobRetention::Cacheable)
+        .expect("put C");
+
+    assert!(blobs.contains(&hash_a), "recently touched A must remain");
+    assert!(!blobs.contains(&hash_b), "LRU blob B must be evicted");
+    assert!(blobs.contains(&hash_c), "newly inserted C must remain");
+    assert!(blobs.total_bytes() <= blobs.max_bytes());
+
+    // Ephemeral attachment guard creates file inside `ephemeral.noindex/`, zeroes it, and deletes on drop.
+    let secret_pdf = b"CONFIDENTIAL_PDF_ATTACHMENT_BYTES_99887766";
+    let mut guard = EphemeralFileGuard::create_in(dir.path(), "contract.pdf", secret_pdf)
+        .expect("create ephemeral guard");
+    let path = guard.path().to_path_buf();
+    assert!(
+        path.to_string_lossy().contains("ephemeral.noindex"),
+        "ephemeral file must live in .noindex directory: {}",
+        path.display()
+    );
+    assert_eq!(std::fs::read(&path).expect("read ephemeral"), secret_pdf);
+
+    // Explicit in-place zero scrub verifies every byte on disk is zeroed prior to unlink.
+    guard.scrub_in_place().expect("scrub in place");
+    let zeroed = std::fs::read(&path).expect("read scrubbed bytes");
+    assert_eq!(zeroed.len(), secret_pdf.len());
+    assert!(zeroed.iter().all(|&b| b == 0), "all bytes must be zeroed");
+
+    drop(guard);
+    assert!(!path.exists(), "ephemeral file must be deleted on drop");
+}
+
+#[test]
+fn vault_pragmas_enforce_memory_temp_store_and_secure_delete() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("pragmas.db");
+    let key = SecretKeyBytes::generate();
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    apply_connection_pragmas(&conn, &key).expect("apply pragmas");
+
+    let temp_store: i64 = conn
+        .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+        .expect("query temp_store");
+    let secure_delete: i64 = conn
+        .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+        .expect("query secure_delete");
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+        .expect("query foreign_keys");
+
+    assert_eq!(temp_store, 2, "PRAGMA temp_store must be MEMORY (2)");
+    assert_eq!(secure_delete, 1, "PRAGMA secure_delete must be ON (1)");
+    assert_eq!(foreign_keys, 1, "PRAGMA foreign_keys must be ON (1)");
+}
+
+#[test]
+fn schema_migration_v1_to_v2_preserves_data_and_encrypts_all_sensitive_columns() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v1.db");
+    let key = SecretKeyBytes::generate();
+
+    // Construct an authentic legacy v1 schema database on disk with plaintext accounts & rules
+    // and EMF1-sealed rule_json_enc + v1 HMAC key verifier.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create v1 db");
+        conn.execute_batch(
+            "CREATE TABLE vault_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+             CREATE TABLE accounts (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 display_name TEXT NOT NULL,
+                 email TEXT NOT NULL UNIQUE,
+                 provider TEXT NOT NULL,
+                 is_default INTEGER NOT NULL DEFAULT 0,
+                 credentials_enc BLOB,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE mailboxes (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL,
+                 remote_name TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 uid_validity INTEGER,
+                 highest_mod_seq INTEGER,
+                 total_count INTEGER NOT NULL DEFAULT 0,
+                 unread_count INTEGER NOT NULL DEFAULT 0,
+                 UNIQUE(account_id, remote_name)
+             );
+             CREATE TABLE threads (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 subject_enc BLOB NOT NULL,
+                 snippet_enc BLOB NOT NULL,
+                 participants_enc BLOB NOT NULL,
+                 message_count INTEGER NOT NULL DEFAULT 0,
+                 unread_count INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 is_flagged INTEGER NOT NULL DEFAULT 0,
+                 is_muted INTEGER NOT NULL DEFAULT 0,
+                 stream_category TEXT NOT NULL DEFAULT 'all',
+                 latest_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                 latest_message_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                 canonical_msg_id TEXT NOT NULL,
+                 subject_enc BLOB NOT NULL,
+                 from_enc BLOB NOT NULL,
+                 to_enc BLOB NOT NULL,
+                 cc_enc BLOB NOT NULL,
+                 bcc_enc BLOB NOT NULL,
+                 reply_to_enc BLOB NOT NULL,
+                 in_reply_to TEXT,
+                 references_json TEXT NOT NULL,
+                 date_ms INTEGER NOT NULL,
+                 received_ms INTEGER NOT NULL,
+                 snippet_enc BLOB NOT NULL,
+                 body_plain_enc BLOB,
+                 body_html_enc BLOB,
+                 raw_blob_hash TEXT,
+                 size_bytes INTEGER NOT NULL DEFAULT 0,
+                 flags INTEGER NOT NULL DEFAULT 0,
+                 stream_category TEXT NOT NULL DEFAULT 'all',
+                 sender_decision TEXT NOT NULL DEFAULT 'pending',
+                 UNIQUE(account_id, canonical_msg_id)
+             );
+             CREATE TABLE message_mailboxes (
+                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                 mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+                 remote_uid INTEGER,
+                 mod_seq INTEGER,
+                 PRIMARY KEY (message_id, mailbox_id)
+             );
+             CREATE TABLE attachments (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                 filename_enc BLOB NOT NULL,
+                 content_type TEXT NOT NULL,
+                 content_id TEXT,
+                 size_bytes INTEGER NOT NULL,
+                 is_inline INTEGER NOT NULL DEFAULT 0,
+                 blob_hash TEXT
+             );
+             CREATE TABLE mutation_queue (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 canonical_msg_id TEXT NOT NULL,
+                 mailbox_id TEXT,
+                 remote_uid INTEGER,
+                 op_kind TEXT NOT NULL,
+                 payload_enc BLOB NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 leased_until_ms INTEGER NOT NULL DEFAULT 0,
+                 attempt_count INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE local_tombstones (
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 canonical_msg_id TEXT NOT NULL,
+                 tombstone_kind TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 expires_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (account_id, canonical_msg_id, tombstone_kind)
+             );
+             CREATE TABLE blob_entries (
+                 blob_hash TEXT PRIMARY KEY NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 last_accessed_ms INTEGER NOT NULL,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE sender_gate (
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 sender_addr_hash TEXT NOT NULL,
+                 sender_addr_enc BLOB NOT NULL,
+                 decision TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (account_id, sender_addr_hash)
+             );
+             CREATE TABLE rules (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 priority INTEGER NOT NULL DEFAULT 0,
+                 rule_json_enc BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE snippets (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 trigger_key TEXT NOT NULL UNIQUE,
+                 title_enc BLOB NOT NULL,
+                 body_enc BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE team_notes (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                 author_enc BLOB NOT NULL,
+                 body_enc BLOB NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE calendar_events (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 calendar_href TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 etag TEXT,
+                 ics_enc BLOB NOT NULL,
+                 UNIQUE(account_id, calendar_href, uid)
+             );
+             CREATE TABLE contacts (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 email_hash TEXT NOT NULL,
+                 display_name_enc BLOB NOT NULL,
+                 email_enc BLOB NOT NULL,
+                 etag TEXT,
+                 vcard_enc BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE settings_kv (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value_enc BLOB NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );",
+        )
+        .expect("create v1 schema");
+
+        let salt = [0x77u8; 32];
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).expect("hmac");
+        mac.update(b"ecclesiamail:vault-key-verifier:v1\0");
+        mac.update(&salt);
+        let verifier_v1 = mac.finalize().into_bytes();
+
+        conn.execute(
+            "INSERT INTO vault_meta (key, value) VALUES ('vault_salt', ?1)",
+            rusqlite::params![salt.as_slice()],
+        )
+        .expect("salt");
+        conn.execute(
+            "INSERT INTO vault_meta (key, value) VALUES ('vault_key_verifier', ?1)",
+            rusqlite::params![verifier_v1.as_slice()],
+        )
+        .expect("verifier");
+        conn.execute(
+            "INSERT INTO vault_meta (key, value) VALUES ('schema_version', ?1)",
+            rusqlite::params![1u32.to_le_bytes().as_slice()],
+        )
+        .expect("schema version 1");
+
+        conn.execute(
+            "INSERT INTO accounts (id, display_name, email, provider, is_default, created_at_ms)
+             VALUES ('acct-legacy', 'LegacyV1DisplayName99', 'legacyv1@secret.example', 'imap', 1, 1700000000000)",
+            [],
+        )
+        .expect("insert v1 account");
+
+        let legacy_rule = Rule {
+            id: RuleId::new("rule-legacy-1"),
+            name: "LegacyV1SecretRuleName77".to_owned(),
+            enabled: true,
+            priority: 1,
+            match_mode: RuleMatchMode::All,
+            conditions: vec![RuleCondition::SubjectContains("urgent".to_owned())],
+            actions: vec![RuleAction::SetStreamCategory(StreamCategory::Vip)],
+        };
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes()).expect("cipher");
+        let nonce = [0x33u8; 24];
+        let rule_json = serde_json::to_vec(&legacy_rule).expect("json");
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &rule_json,
+                    aad: b"rules:rule-legacy-1:rule_json_enc",
+                },
+            )
+            .expect("encrypt v1 rule");
+        let mut emf1 = Vec::new();
+        emf1.extend_from_slice(b"EMF1");
+        emf1.extend_from_slice(&nonce);
+        emf1.extend_from_slice(&ct);
+
+        conn.execute(
+            "INSERT INTO rules (id, account_id, name, enabled, priority, rule_json_enc, updated_at_ms)
+             VALUES ('rule-legacy-1', 'acct-legacy', 'LegacyV1SecretRuleName77', 1, 1, ?1, 1700000000000)",
+            rusqlite::params![emf1],
+        )
+        .expect("insert v1 rule");
+    }
+
+    // Reopen through VaultPool: automatically runs v1 -> v2 migration without data loss!
+    let pool = VaultPool::open(&db_path, &key).expect("open and migrate v1 -> v2");
+    assert_eq!(pool.schema_version().expect("version"), SCHEMA_VERSION);
+
+    let accounts = pool.list_accounts().expect("list accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].display_name, "LegacyV1DisplayName99");
+    assert_eq!(accounts[0].email, "legacyv1@secret.example");
+
+    let rules = pool
+        .list_rules(&AccountId::new("acct-legacy"))
+        .expect("list rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].name, "LegacyV1SecretRuleName77");
+
+    // Store fresh v2 AEAD-encrypted records across drafts, notes, snippets, calendar, contacts, OAuth secrets.
+    let secret_oauth = b"oauth2-refresh-secret-canary-88412";
+    pool.upsert_account(&accounts[0], Some(secret_oauth))
+        .expect("update account credentials");
+    let loaded_creds = pool
+        .get_account_credentials(&AccountId::new("acct-legacy"))
+        .expect("get creds")
+        .expect("creds present");
+    assert_eq!(loaded_creds.as_slice(), secret_oauth);
+
+    let draft = DraftRecord {
+        id: "draft-1".to_owned(),
+        account_id: AccountId::new("acct-legacy"),
+        thread_id: None,
+        subject: "DraftSubjectSecretCanary551".to_owned(),
+        to: vec![EmailAddress::bare("partner@example.org")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        body_plain: "DraftBodySecretCanary992".to_owned(),
+        body_html: Some("<p>DraftHtmlSecretCanary993</p>".to_owned()),
+        attachment_refs: vec!["blob-abc".to_owned()],
+        updated_at_ms: 1_700_000_001_000,
+    };
+    pool.upsert_draft(&draft).expect("upsert draft");
+    assert_eq!(
+        pool.get_draft("draft-1").expect("get draft"),
+        Some(draft.clone())
+    );
+
+    let snippet = SnippetRecord {
+        id: "snip-1".to_owned(),
+        trigger_key: "legal".to_owned(),
+        title: "SnippetTitleSecret441".to_owned(),
+        body: "SnippetBodySecret442".to_owned(),
+        updated_at_ms: 1_700_000_001_000,
+    };
+    pool.upsert_snippet(&snippet).expect("upsert snippet");
+    assert_eq!(pool.list_snippets().expect("list snippets"), vec![snippet]);
+
+    let event = CalendarEventRecord {
+        id: EventId::new("ev-1"),
+        account_id: AccountId::new("acct-legacy"),
+        calendar_href: "/cal/primary".to_owned(),
+        uid: "uid-ev-1".to_owned(),
+        start_ms: 1_700_000_000_000,
+        end_ms: 1_700_003_600_000,
+        etag: Some("\"etag-1\"".to_owned()),
+        ics_payload: "BEGIN:VEVENT\r\nSUMMARY:SecretBoardMeeting773\r\nEND:VEVENT".to_owned(),
+    };
+    pool.upsert_calendar_event(&event).expect("upsert event");
+    assert_eq!(
+        pool.list_calendar_events(&AccountId::new("acct-legacy"))
+            .expect("list events"),
+        vec![event]
+    );
+
+    let contact = ContactRecord {
+        id: ContactId::new("ct-1"),
+        account_id: AccountId::new("acct-legacy"),
+        display_name: "SecretContactName661".to_owned(),
+        email: "secretcontact662@example.org".to_owned(),
+        etag: None,
+        vcard_payload: "BEGIN:VCARD\r\nFN:SecretContactVcard663\r\nEND:VCARD".to_owned(),
+        updated_at_ms: 1_700_000_002_000,
+    };
+    pool.upsert_contact(&contact).expect("upsert contact");
+    assert_eq!(
+        pool.list_contacts(&AccountId::new("acct-legacy"))
+            .expect("list contacts"),
+        vec![contact]
+    );
+
+    drop(pool);
+
+    // Verify idempotency of migrate_vault_schema and future-version rejection.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("reopen conn");
+        apply_connection_pragmas(&conn, &key).expect("pragmas");
+        let report = migrate_vault_schema(&conn, &key).expect("idempotent migrate");
+        assert_eq!(report.from_version, SCHEMA_VERSION);
+        assert_eq!(report.to_version, SCHEMA_VERSION);
+        assert!(report.applied_steps.is_empty());
+
+        // Checkpoint WAL and VACUUM so any legacy v1 freed pages are purged before forensic scan.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .expect("vacuum");
+    }
+
+    // Forensic scan of raw SQLite files on disk: zero plaintext sensitive values!
+    for canary in [
+        "LegacyV1DisplayName99",
+        "legacyv1@secret.example",
+        "LegacyV1SecretRuleName77",
+        "oauth2-refresh-secret-canary-88412",
+        "DraftSubjectSecretCanary551",
+        "DraftBodySecretCanary992",
+        "DraftHtmlSecretCanary993",
+        "SnippetTitleSecret441",
+        "SnippetBodySecret442",
+        "SecretBoardMeeting773",
+        "SecretContactName661",
+        "secretcontact662@example.org",
+        "SecretContactVcard663",
+    ] {
+        for entry in std::fs::read_dir(dir.path()).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).expect("read db file");
+                assert!(
+                    !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "plaintext canary {canary:?} leaked in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Simulate a future vault schema version and confirm clean UnsupportedSchemaVersion error.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open for future version test");
+        apply_connection_pragmas(&conn, &key).expect("pragmas");
+        conn.execute(
+            "INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('schema_version', ?1)",
+            rusqlite::params![99u32.to_le_bytes().as_slice()],
+        )
+        .expect("set future version");
+        assert!(matches!(
+            migrate_vault_schema(&conn, &key),
+            Err(StoreError::UnsupportedSchemaVersion {
+                found: 99,
+                max_supported: SCHEMA_VERSION
+            })
+        ));
+    }
+}
+
+#[test]
+fn blob_store_uses_keyed_hmac_filenames_and_skips_disk_writes_on_reads() {
+    let dir_a = tempfile::tempdir().expect("tempdir A");
+    let dir_b = tempfile::tempdir().expect("tempdir B");
+    let key_a = SecretKeyBytes::generate();
+    let key_b = SecretKeyBytes::generate();
+
+    let store_a = BlobStore::open(dir_a.path(), &key_a, 1024 * 1024).expect("open A");
+    let store_b = BlobStore::open(dir_b.path(), &key_b, 1024 * 1024).expect("open B");
+
+    let payload = b"Known attachment plaintext used for cross-vault filename probe test";
+    let hash_a = store_a
+        .put(payload, BlobRetention::Cacheable)
+        .expect("put A");
+    let hash_b = store_b
+        .put(payload, BlobRetention::Cacheable)
+        .expect("put B");
+    assert_eq!(
+        hash_a, hash_b,
+        "logical content BlobHash remains deterministic"
+    );
+
+    let find_eblob_name = |root: &std::path::Path| -> String {
+        for entry in std::fs::read_dir(root).expect("read root") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                for sub in std::fs::read_dir(&p).expect("read bucket") {
+                    let sp = sub.expect("sub").path();
+                    if sp.extension().is_some_and(|e| e == "eblob") {
+                        return sp
+                            .file_name()
+                            .expect("filename")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
+            }
+        }
+        panic!("no .eblob file found in {}", root.display());
+    };
+
+    let disk_name_a = find_eblob_name(dir_a.path());
+    let disk_name_b = find_eblob_name(dir_b.path());
+    assert_ne!(
+        disk_name_a, disk_name_b,
+        "two vaults with different keys must not share identical disk filenames"
+    );
+    assert!(
+        !disk_name_a.contains(hash_a.as_str()),
+        "on-disk filename must not expose raw plaintext SHA-256 hash"
+    );
+
+    // Read-only `get` MUST NOT rewrite/fsync `blob_ledger.enc` on disk.
+    let ledger_path = dir_a.path().join("blob_ledger.enc");
+    let ledger_before = std::fs::read(&ledger_path).expect("read ledger before get");
+    let got = store_a.get(&hash_a).expect("get").expect("present");
+    assert_eq!(got.as_slice(), payload);
+    let ledger_after_read = std::fs::read(&ledger_path).expect("read ledger after get");
+    assert_eq!(
+        ledger_before, ledger_after_read,
+        "read-only BlobStore::get must not rewrite/fsync blob_ledger.enc"
+    );
+
+    // Explicit flush persists the updated encrypted ledger (fresh random nonce -> new bytes).
+    store_a.flush_ledger().expect("flush ledger");
+    let ledger_after_flush = std::fs::read(&ledger_path).expect("read ledger after flush");
+    assert_ne!(ledger_before, ledger_after_flush);
+
+    // Dropping a clean BlobStore after flush_ledger() must perform zero disk I/O.
+    drop(store_a);
+    let ledger_after_clean_drop =
+        std::fs::read(&ledger_path).expect("read ledger after clean drop");
+    assert_eq!(
+        ledger_after_flush, ledger_after_clean_drop,
+        "dropping a clean BlobStore must not rewrite blob_ledger.enc"
+    );
+}

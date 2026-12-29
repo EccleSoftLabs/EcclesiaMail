@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Strictly scopes FileProvider to ephemeral decrypted attachment previews in cacheDir; vault storage is never exposed. -->
+<paths>
+    <cache-path
+        name="ephemeral_attachments"
+        path="ephemeral_attachments/" />
+</paths>

@@ -1,0 +1,157 @@
+//! Headless integration tests for the Native Composer (`/snippet` expansion, pre-flight RFC 5322
+//! missing-attachment warning, Undo-Send recall), Standalone Settings Window navigation across
+//! tabs, Onboarding discovery, Calendar `.ics` RSVP + `/meet`, Contact Dossier, Team Notes, and
+//! Visual Rules Builder.
+
+use std::time::Duration;
+
+use nsh_core::geometry::{px, size};
+use nsh_core::platform::{Languages, Locale};
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+
+fn start_desktop() -> Headless {
+    let mut config = EngineConfig::new(ecclesiamail_app::root());
+    config.viewport = size(px(1280.0), px(800.0));
+    let locale = Locale::parse("en").expect("valid locale");
+    config.environment.locale = locale;
+    config.environment.locale_settings.languages = Languages::one(locale);
+    Headless::start(config).expect("headless engine starts")
+}
+
+#[test]
+fn composer_snippet_expansion_linter_warning_and_undo_send_recall() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("EcclesiaMail")?;
+
+    // Open composer from titlebar.
+    app.press("id:titlebar-compose-btn")?;
+    app.wait_for("New Message")?;
+
+    // Type recipient & body mentioning an attachment to trigger Pre-Flight RFC 5322 Linter warning.
+    app.type_text("id:composer-to-input", "ada@example.org")?;
+    app.wait_for("Send as a protected link")?;
+    app.type_text("id:composer-subject-input", "Quarterly review")?;
+    app.type_text("id:composer-body-input", "Please find attached the report.")?;
+    app.wait_for("Body mentions an attachment, but none is attached.")?;
+
+    // Open `/` slash commands and expand `/snippet` with `{{recipient}}` variable substitution.
+    app.press("id:composer-slash-toggle")?;
+    app.wait_for("Slash commands")?;
+    app.press("id:slash-cmd-snippet")?;
+    let body_text = app
+        .screen()
+        .input_text("id:composer-body-input")?
+        .unwrap_or_default();
+    assert!(
+        body_text.contains("Hi ada, following up"),
+        "expected /snippet recipient expansion, got: {body_text}"
+    );
+
+    // Send with 10s Undo-Send window, then recall cleanly back into composer.
+    app.press("id:composer-send-btn")?;
+    app.wait_for("Recall (u)")?;
+    app.press("id:undo-send-recall-btn")?;
+    app.wait_for("New Message")?;
+    Ok(())
+}
+
+#[test]
+fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("EcclesiaMail")?;
+
+    app.press("id:titlebar-settings-btn")?;
+    app.wait_for("Pick a look. You can change it any time.")?;
+    assert!(app.screen().shows("Application icon"));
+    assert!(app.screen().shows("Carrier Dove"));
+    assert!(app.screen().shows("Barn Swallow"));
+    assert!(app.screen().shows("Active"));
+    app.press("id:app-icon-tile-02")?;
+    assert!(app.screen().shows("Active"));
+    app.press("id:app-icon-tile-01")?;
+    assert!(app.screen().shows("Interface icons"));
+    assert!(app.screen().shows("Kubai Line"));
+    assert!(app.screen().shows("Kubai Duotone"));
+    assert!(app.screen().shows("Kubai Layered"));
+    app.press("id:ui-icon-pack-tile-kubai_line")?;
+    app.press("id:ui-icon-pack-tile-kubai_duotone")?;
+    app.press("id:ui-icon-pack-tile-kubai_layered")?;
+    app.press("id:ui-icon-pack-tile-classic")?;
+    assert!(app.screen().shows("Layout and density"));
+
+    // Add-ons tab reports friendly message while PACKS_VERIFYING_KEY is None.
+    app.press("Add-ons")?;
+    app.wait_for("Add-ons aren't available in this version yet.")?;
+
+    // Import and Export tab runs real lossless .mbox export via ecclesiamail_cli.
+    app.press("Import and Export")?;
+    app.press("Export mail to .mbox")?;
+    app.wait_for("text:/^Exported [0-9]+ messages cleanly\\.$/")?;
+
+    // Smart Features tab defaults strictly to offline.
+    app.press("Smart Features")?;
+    app.wait_for("text:/Offline/")?;
+
+    // Sound and Haptics tab shows default-silent subtle sound and haptic cues.
+    app.press("Sound and Haptics")?;
+    app.wait_for("Subtle sound and haptic cues")?;
+    Ok(())
+}
+
+#[test]
+fn lazy_calendar_dossier_team_notes_and_rules_views_operate() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("EcclesiaMail")?;
+
+    // Calendar Agenda + one-click .ics RSVP + /meet Availability Booking Link.
+    app.press("id:rail-calendar-btn")?;
+    app.wait_for("EcclesiaMail Q1 Security and Design Review")?;
+    app.press("id:rsvp-accept-btn")?;
+    app.wait_for("RSVP: ACCEPTED")?;
+    app.press("id:calendar-generate-meet-btn")?;
+    app.wait_for("Availability Booking Links (/meet)")?;
+
+    // Contact Dossier view.
+    app.press("id:rail-contacts-btn")?;
+    app.wait_for("Contact Dossier")?;
+    app.wait_for("Shared attachments")?;
+
+    // Team Notes & Live Shared Drafting with "Internal Only - Never Sent" indicator.
+    app.press("id:rail-team-notes-btn")?;
+    app.wait_for("Internal Only - Never Sent")?;
+    app.type_text("id:team-note-input", "Private review checklist for team")?;
+    app.press("id:add-team-note-btn")?;
+    app.wait_for("Private review checklist for team")?;
+
+    // Rules view.
+    app.press("id:rail-rules-btn")?;
+    app.wait_for("Automatic local filters applied in priority order.")?;
+    app.type_text("id:rule-name-input", "Invoices")?;
+    app.type_text("id:rule-match-input", "billing.example.org")?;
+    app.press("id:rule-add-btn")?;
+    app.wait_for("Invoices")?;
+
+    // New daily-driver views: Reading List, Attachments, Subscriptions, and Shortcuts Help.
+    app.press("id:rail-reading-list-btn")?;
+    app.wait_for("Newsletters and long-form reading, away from your main inbox.")?;
+    app.press("id:rail-attachments-btn")?;
+    app.wait_for("Every file across your mail, searchable by name.")?;
+    app.press("id:rail-unsubscribe-btn")?;
+    app.wait_for(
+        "Review newsletters in one place and unsubscribe or move them to your Reading List.",
+    )?;
+
+    // Onboarding 3-step discovery wizard (Proton plain-language verification button).
+    app.press("id:rail-add-account-btn")?;
+    app.wait_for("Welcome to EcclesiaMail")?;
+    app.type_text("id:onboarding-email-input", "alice@proton.me")?;
+    app.press("Auto-discover settings")?;
+    app.wait_for("Verify it's you on Proton's website")?;
+    app.press("Close")?;
+    app.wait_for_gone(
+        "Verify it's you on Proton's website",
+        Duration::from_secs(2),
+    )?;
+    Ok(())
+}

@@ -1,0 +1,1136 @@
+//! Strongly typed identifiers and domain models for EcclesiaMail.
+
+use std::fmt;
+use std::ops::{BitAnd, BitOr, BitOrAssign};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Error returned when parsing a domain enum from a string representation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid {kind} value: {value}")]
+pub struct ParseEnumError {
+    /// Name of the domain enum being parsed.
+    pub kind: &'static str,
+    /// The unrecognized input string.
+    pub value: String,
+}
+
+macro_rules! define_string_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Creates a new identifier from any string-like value.
+            #[must_use]
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            /// Borrows the underlying identifier string.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            /// Consumes the identifier and returns the inner `String`.
+            #[must_use]
+            pub fn into_inner(self) -> String {
+                self.0
+            }
+
+            /// Returns `true` if the underlying identifier string is empty.
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+    };
+}
+
+define_string_id!(
+    /// Unique identifier for a configured mail account.
+    AccountId
+);
+
+define_string_id!(
+    /// Unique identifier for a mailbox or label within an account.
+    MailboxId
+);
+
+define_string_id!(
+    /// Deterministic identifier for a conversation thread cluster.
+    ThreadId
+);
+
+define_string_id!(
+    /// Local primary-key identifier for a stored message record.
+    MessageId
+);
+
+define_string_id!(
+    /// Canonical RFC 5322 `Message-ID` (angle brackets stripped) or deterministic `synth:<sha256>` fallback.
+    CanonicalMessageId
+);
+
+define_string_id!(
+    /// Unique identifier for a message attachment record.
+    AttachmentId
+);
+
+define_string_id!(
+    /// Unique identifier for a local automation rule.
+    RuleId
+);
+
+define_string_id!(
+    /// Unique identifier for a contact record.
+    ContactId
+);
+
+define_string_id!(
+    /// Unique identifier for a calendar event record.
+    EventId
+);
+
+define_string_id!(
+    /// Unique identifier for a queued offline mutation.
+    MutationId
+);
+
+define_string_id!(
+    /// Lowercase hexadecimal SHA-256 content hash identifying an encrypted blob.
+    BlobHash
+);
+
+/// Well-known semantic role of a mailbox or label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxRole {
+    /// Primary incoming mail folder.
+    Inbox,
+    /// Outgoing sent mail folder.
+    Sent,
+    /// Unsent draft messages.
+    Drafts,
+    /// Long-term archived mail.
+    Archive,
+    /// Deleted messages pending purge.
+    Trash,
+    /// Junk and spam messages.
+    Spam,
+    /// Unified all-mail virtual or server folder.
+    AllMail,
+    /// Starred or flagged virtual folder.
+    Starred,
+    /// Important or priority label.
+    Important,
+    /// Local outbox awaiting dispatch or undo expiry.
+    Outbox,
+    /// Temporarily snoozed messages.
+    Snoozed,
+    /// User-defined folder or label.
+    Custom,
+}
+
+impl MailboxRole {
+    /// Returns the canonical lowercase snake_case storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+            Self::Drafts => "drafts",
+            Self::Archive => "archive",
+            Self::Trash => "trash",
+            Self::Spam => "spam",
+            Self::AllMail => "all_mail",
+            Self::Starred => "starred",
+            Self::Important => "important",
+            Self::Outbox => "outbox",
+            Self::Snoozed => "snoozed",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl fmt::Display for MailboxRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MailboxRole {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "inbox" => Ok(Self::Inbox),
+            "sent" => Ok(Self::Sent),
+            "drafts" => Ok(Self::Drafts),
+            "archive" => Ok(Self::Archive),
+            "trash" => Ok(Self::Trash),
+            "spam" => Ok(Self::Spam),
+            "all_mail" => Ok(Self::AllMail),
+            "starred" => Ok(Self::Starred),
+            "important" => Ok(Self::Important),
+            "outbox" => Ok(Self::Outbox),
+            "snoozed" => Ok(Self::Snoozed),
+            "custom" => Ok(Self::Custom),
+            _ => Err(ParseEnumError {
+                kind: "MailboxRole",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Bitflag set representing message status and capability flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(transparent)]
+#[serde(transparent)]
+pub struct MessageFlags(u32);
+
+impl MessageFlags {
+    /// Message has been read (`\Seen`).
+    pub const SEEN: Self = Self(1 << 0);
+    /// Message has been replied to (`\Answered`).
+    pub const ANSWERED: Self = Self(1 << 1);
+    /// Message is starred or flagged (`\Flagged`).
+    pub const FLAGGED: Self = Self(1 << 2);
+    /// Message is marked for deletion (`\Deleted`).
+    pub const DELETED: Self = Self(1 << 3);
+    /// Message is an unsent draft (`\Draft`).
+    pub const DRAFT: Self = Self(1 << 4);
+    /// Message has been forwarded (`$Forwarded`).
+    pub const FORWARDED: Self = Self(1 << 5);
+    /// Conversation thread is muted locally.
+    pub const MUTED: Self = Self(1 << 6);
+    /// Message is currently snoozed.
+    pub const SNOOZED: Self = Self(1 << 7);
+    /// Message is pinned to the top of its view.
+    pub const PINNED: Self = Self(1 << 8);
+    /// Message carries one or more non-inline attachments.
+    pub const HAS_ATTACHMENTS: Self = Self(1 << 9);
+    /// Message payload was end-to-end encrypted.
+    pub const ENCRYPTED: Self = Self(1 << 10);
+    /// Message carries a cryptographic signature.
+    pub const SIGNED: Self = Self(1 << 11);
+
+    /// Mask of all defined flag bits.
+    const ALL_MASK: u32 = (1 << 12) - 1;
+
+    /// Returns an empty flag set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Returns the raw bit representation.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Constructs flags from raw bits, truncating any undefined bits.
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    /// Returns `true` if no flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `self` with all bits from `other` cleared.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Inserts all flags in `other` into `self`.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Removes all flags in `other` from `self`.
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    /// Returns `true` if `SEEN` is set.
+    #[must_use]
+    pub const fn is_seen(self) -> bool {
+        self.contains(Self::SEEN)
+    }
+
+    /// Returns `true` if `FLAGGED` is set.
+    #[must_use]
+    pub const fn is_flagged(self) -> bool {
+        self.contains(Self::FLAGGED)
+    }
+
+    /// Returns `true` if `DELETED` is set.
+    #[must_use]
+    pub const fn is_deleted(self) -> bool {
+        self.contains(Self::DELETED)
+    }
+
+    /// Returns `true` if `DRAFT` is set.
+    #[must_use]
+    pub const fn is_draft(self) -> bool {
+        self.contains(Self::DRAFT)
+    }
+
+    /// Returns `true` if `ANSWERED` is set.
+    #[must_use]
+    pub const fn is_answered(self) -> bool {
+        self.contains(Self::ANSWERED)
+    }
+}
+
+impl BitOr for MessageFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for MessageFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.insert(rhs);
+    }
+}
+
+impl BitAnd for MessageFlags {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// High-level triage stream classification for Stream Tabs.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCategory {
+    /// Unified inbox stream containing all allowed mail.
+    #[default]
+    All,
+    /// Priority messages from starred or VIP contacts.
+    Vip,
+    /// Messages awaiting a user reply.
+    NeedsReply,
+    /// Bulk newsletters and subscriptions.
+    Newsletters,
+    /// Order confirmations, invoices, tickets, and receipts.
+    Receipts,
+    /// Shared mailbox and team collaboration threads.
+    Team,
+    /// Long-form reading stream for curated digests.
+    ReadingStream,
+    /// First-contact messages waiting at the Sender Gate.
+    Screener,
+}
+
+impl StreamCategory {
+    /// Returns the canonical lowercase snake_case storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Vip => "vip",
+            Self::NeedsReply => "needs_reply",
+            Self::Newsletters => "newsletters",
+            Self::Receipts => "receipts",
+            Self::Team => "team",
+            Self::ReadingStream => "reading_stream",
+            Self::Screener => "screener",
+        }
+    }
+}
+
+impl fmt::Display for StreamCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for StreamCategory {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(Self::All),
+            "vip" => Ok(Self::Vip),
+            "needs_reply" => Ok(Self::NeedsReply),
+            "newsletters" => Ok(Self::Newsletters),
+            "receipts" => Ok(Self::Receipts),
+            "team" => Ok(Self::Team),
+            "reading_stream" => Ok(Self::ReadingStream),
+            "screener" => Ok(Self::Screener),
+            _ => Err(ParseEnumError {
+                kind: "StreamCategory",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Mail transport protocol family for an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Standard IMAP4rev1 / IMAP4rev2 with SMTP submission.
+    Imap,
+    /// JMAP (RFC 8620 / 8621).
+    Jmap,
+    /// Gmail REST API v1.
+    Gmail,
+    /// Microsoft Graph Mail API.
+    MicrosoftGraph,
+    /// Microsoft Exchange Web Services (SOAP).
+    ExchangeEws,
+    /// Microsoft Exchange ActiveSync (WBXML).
+    ExchangeEas,
+    /// POP3 (RFC 1939) with SMTP submission.
+    Pop3,
+    /// In-process bridgeless Proton Mail REST transport.
+    ProtonDirect,
+    /// Sandboxed signed Aster transport pack.
+    AsterPack,
+    /// Partner-gated sandboxed Tuta transport pack.
+    TutaPack,
+    /// Local archive-only account without remote sync.
+    LocalOnly,
+}
+
+impl ProviderKind {
+    /// Returns the canonical lowercase snake_case storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Imap => "imap",
+            Self::Jmap => "jmap",
+            Self::Gmail => "gmail",
+            Self::MicrosoftGraph => "microsoft_graph",
+            Self::ExchangeEws => "exchange_ews",
+            Self::ExchangeEas => "exchange_eas",
+            Self::Pop3 => "pop3",
+            Self::ProtonDirect => "proton_direct",
+            Self::AsterPack => "aster_pack",
+            Self::TutaPack => "tuta_pack",
+            Self::LocalOnly => "local_only",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "imap" => Ok(Self::Imap),
+            "jmap" => Ok(Self::Jmap),
+            "gmail" => Ok(Self::Gmail),
+            "microsoft_graph" => Ok(Self::MicrosoftGraph),
+            "exchange_ews" => Ok(Self::ExchangeEws),
+            "exchange_eas" => Ok(Self::ExchangeEas),
+            "pop3" => Ok(Self::Pop3),
+            "proton_direct" => Ok(Self::ProtonDirect),
+            "aster_pack" => Ok(Self::AsterPack),
+            "tuta_pack" => Ok(Self::TutaPack),
+            "local_only" => Ok(Self::LocalOnly),
+            _ => Err(ParseEnumError {
+                kind: "ProviderKind",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// First-contact Sender Gate routing decision for a sender address.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderDecision {
+    /// Sender has not yet been screened by the user.
+    #[default]
+    Pending,
+    /// Sender is approved for the primary inbox.
+    Allowed,
+    /// Sender is blocked and kept out of the inbox.
+    Blocked,
+    /// Sender is routed into the reading stream feed.
+    Feed,
+}
+
+impl SenderDecision {
+    /// Returns the canonical lowercase snake_case storage string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Allowed => "allowed",
+            Self::Blocked => "blocked",
+            Self::Feed => "feed",
+        }
+    }
+}
+
+impl fmt::Display for SenderDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SenderDecision {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "allowed" => Ok(Self::Allowed),
+            "blocked" => Ok(Self::Blocked),
+            "feed" => Ok(Self::Feed),
+            _ => Err(ParseEnumError {
+                kind: "SenderDecision",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Structured RFC 5322 email mailbox address with optional display name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EmailAddress {
+    /// Optional human-readable display name.
+    pub display_name: Option<String>,
+    /// Bare `local@domain` email address.
+    pub address: String,
+}
+
+impl EmailAddress {
+    /// Creates an [`EmailAddress`] with an optional display name.
+    #[must_use]
+    pub fn new(display_name: Option<impl Into<String>>, address: impl Into<String>) -> Self {
+        Self {
+            display_name: display_name.map(Into::into),
+            address: address.into(),
+        }
+    }
+
+    /// Creates an [`EmailAddress`] with no display name.
+    #[must_use]
+    pub fn bare(address: impl Into<String>) -> Self {
+        Self {
+            display_name: None,
+            address: address.into(),
+        }
+    }
+
+    /// Returns the trimmed lowercase bare email address for deduplication and matching.
+    #[must_use]
+    pub fn normalized_address(&self) -> String {
+        self.address.trim().to_ascii_lowercase()
+    }
+
+    /// Extracts the local-part before the `@` separator, if present and non-empty.
+    #[must_use]
+    pub fn local_part(&self) -> Option<&str> {
+        let trimmed = self.address.trim();
+        let (local, domain) = trimmed.split_once('@')?;
+        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+            return None;
+        }
+        Some(local)
+    }
+
+    /// Extracts the domain part after the `@` separator, if present and non-empty.
+    #[must_use]
+    pub fn domain(&self) -> Option<&str> {
+        let trimmed = self.address.trim();
+        let (local, domain) = trimmed.split_once('@')?;
+        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+            return None;
+        }
+        Some(domain)
+    }
+
+    /// Formats the address for RFC 5322 headers (`"Name" <addr>` or `<addr>`).
+    #[must_use]
+    pub fn format_rfc5322(&self) -> String {
+        let addr = self.address.trim();
+        match &self.display_name {
+            Some(name) if !name.trim().is_empty() => {
+                let escaped = name.trim().replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\" <{addr}>")
+            }
+            _ => format!("<{addr}>"),
+        }
+    }
+}
+
+impl fmt::Display for EmailAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_rfc5322())
+    }
+}
+
+/// Configured mail account metadata stored in the local vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    /// Primary account identifier.
+    pub id: AccountId,
+    /// User-visible account label.
+    pub display_name: String,
+    /// Primary email address of the account.
+    pub email: String,
+    /// Mail protocol family.
+    pub provider: ProviderKind,
+    /// Whether this account is the default sending account.
+    pub is_default: bool,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Mailbox or server label metadata belonging to an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxRecord {
+    /// Primary mailbox identifier.
+    pub id: MailboxId,
+    /// Owning account identifier.
+    pub account_id: AccountId,
+    /// Display name of the folder or label.
+    pub name: String,
+    /// Remote server path or label identifier.
+    pub remote_name: String,
+    /// Semantic role of the mailbox.
+    pub role: MailboxRole,
+    /// Last observed IMAP `UIDVALIDITY`, if applicable.
+    pub uid_validity: Option<u32>,
+    /// Last observed highest `MODSEQ` or sync watermark, if applicable.
+    pub highest_mod_seq: Option<u64>,
+    /// Total message count in this mailbox.
+    pub total_count: u32,
+    /// Unread message count in this mailbox.
+    pub unread_count: u32,
+}
+
+/// Association between a message and one mailbox/label with per-folder server metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxLink {
+    /// Local message identifier.
+    pub message_id: MessageId,
+    /// Local mailbox or label identifier.
+    pub mailbox_id: MailboxId,
+    /// Remote per-mailbox UID (such as IMAP UID), if known.
+    pub remote_uid: Option<u32>,
+    /// Remote modification sequence number (RFC 7162 `MODSEQ`), if known.
+    pub mod_seq: Option<u64>,
+}
+
+/// Metadata describing an email attachment or inline MIME part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    /// Unique attachment identifier.
+    pub id: AttachmentId,
+    /// Owning message identifier.
+    pub message_id: MessageId,
+    /// Sanitized attachment filename.
+    pub filename: String,
+    /// MIME media type (for example `application/pdf`).
+    pub content_type: String,
+    /// Optional MIME `Content-ID` for `cid:` inline parts.
+    pub content_id: Option<String>,
+    /// Uncompressed size in bytes.
+    pub size_bytes: u64,
+    /// Whether the part is rendered inline inside HTML rather than as a file attachment.
+    pub is_inline: bool,
+    /// Content hash in `BlobStore` once hydrated, if available.
+    pub blob_hash: Option<BlobHash>,
+}
+
+/// Full local record of a single email message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRecord {
+    /// Unique local message identifier.
+    pub id: MessageId,
+    /// Owning account identifier.
+    pub account_id: AccountId,
+    /// Assigned conversation thread identifier.
+    pub thread_id: ThreadId,
+    /// Canonical RFC 5322 `Message-ID` or deterministic `synth:<sha256>`.
+    pub canonical_msg_id: CanonicalMessageId,
+    /// Decoded message subject line.
+    pub subject: String,
+    /// Sender mailbox address.
+    pub from: EmailAddress,
+    /// Primary recipients.
+    pub to: Vec<EmailAddress>,
+    /// Carbon-copy recipients.
+    pub cc: Vec<EmailAddress>,
+    /// Blind carbon-copy recipients (populated for drafts and sent mail only).
+    pub bcc: Vec<EmailAddress>,
+    /// Optional `Reply-To` addresses.
+    pub reply_to: Vec<EmailAddress>,
+    /// Optional `In-Reply-To` header value.
+    pub in_reply_to: Option<String>,
+    /// Ordered `References` header identifiers.
+    pub references: Vec<String>,
+    /// Message `Date` header in Unix milliseconds.
+    pub date_ms: i64,
+    /// Local reception timestamp in Unix milliseconds.
+    pub received_ms: i64,
+    /// Short preview snippet for thread list rows.
+    pub snippet: String,
+    /// Optional hydrated plain-text body.
+    pub body_plain: Option<String>,
+    /// Optional hydrated HTML body.
+    pub body_html: Option<String>,
+    /// Optional `BlobHash` of the raw RFC 5322 source.
+    pub raw_blob_hash: Option<BlobHash>,
+    /// Approximate RFC 822 message size in bytes.
+    pub size_bytes: u64,
+    /// Current status and capability flags.
+    pub flags: MessageFlags,
+    /// Assigned triage stream category.
+    pub stream_category: StreamCategory,
+    /// Current Sender Gate decision for the message sender.
+    pub sender_decision: SenderDecision,
+    /// Attachment metadata list.
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+/// Compact summary row representing one thread in a virtualized thread list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    /// Stable conversation thread identifier.
+    pub thread_id: ThreadId,
+    /// Owning account identifier.
+    pub account_id: AccountId,
+    /// Display subject of the thread.
+    pub subject: String,
+    /// Preview snippet from the newest non-deleted message.
+    pub snippet: String,
+    /// Distinct participants ordered by recency.
+    pub participants: Vec<EmailAddress>,
+    /// Total message count in the thread.
+    pub message_count: u32,
+    /// Count of unread messages in the thread.
+    pub unread_count: u32,
+    /// Whether any message in the thread has non-inline attachments.
+    pub has_attachments: bool,
+    /// Whether any message in the thread is flagged.
+    pub is_flagged: bool,
+    /// Whether the thread is muted.
+    pub is_muted: bool,
+    /// Triage stream classification of the thread.
+    pub stream_category: StreamCategory,
+    /// Timestamp of the newest message in Unix milliseconds.
+    pub latest_timestamp_ms: i64,
+    /// Identifier of the newest message in the thread.
+    pub latest_message_id: MessageId,
+    /// All mailbox/label IDs linked to messages in this thread.
+    pub mailbox_ids: Vec<MailboxId>,
+}
+
+/// Total number of selectable v4 bird application icons.
+pub const ICON_VARIANT_COUNT: usize = 5;
+
+/// Selectable v4 application icon variants embedded as Windows PE `RT_GROUP_ICON` resources.
+///
+/// Resource IDs preserve the existing filetype icons (`2` = `.eml`, `3` = `.mbox`, `4` = `.ics`)
+/// without collision:
+/// - `RT_GROUP_ICON 1`: [`Self::CarrierDove`] (default brand icon)
+/// - `RT_GROUP_ICON 11`: [`Self::BarnSwallow`]
+/// - `RT_GROUP_ICON 12`: [`Self::PeaceDove`]
+/// - `RT_GROUP_ICON 13`: [`Self::EasternBluebird`]
+/// - `RT_GROUP_ICON 14`: [`Self::GoldenOriole`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppIconStyle {
+    /// Default icon (`RT_GROUP_ICON 1`): Carrier Dove on obsidian with gold bevel.
+    #[default]
+    CarrierDove,
+    /// `RT_GROUP_ICON 11`: Barn Swallow carrying a sealed envelope on cobalt glass.
+    BarnSwallow,
+    /// `RT_GROUP_ICON 12`: Peace Dove with olive sprig on emerald & antique brass.
+    PeaceDove,
+    /// `RT_GROUP_ICON 13`: Eastern Bluebird on warm porcelain chamfer.
+    EasternBluebird,
+    /// `RT_GROUP_ICON 14`: Golden Oriole on deep slate bezel.
+    GoldenOriole,
+}
+
+impl AppIconStyle {
+    /// All 5 selectable v4 application icons in Settings display order.
+    pub const ALL: [Self; ICON_VARIANT_COUNT] = [
+        Self::CarrierDove,
+        Self::BarnSwallow,
+        Self::PeaceDove,
+        Self::EasternBluebird,
+        Self::GoldenOriole,
+    ];
+
+    /// Zero-based index into [`Self::ALL`] (`0..5`).
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        match self {
+            Self::CarrierDove => 0,
+            Self::BarnSwallow => 1,
+            Self::PeaceDove => 2,
+            Self::EasternBluebird => 3,
+            Self::GoldenOriole => 4,
+        }
+    }
+
+    /// Stable two-digit slot identifier (`"01"` through `"05"`).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "01",
+            Self::BarnSwallow => "02",
+            Self::PeaceDove => "03",
+            Self::EasternBluebird => "04",
+            Self::GoldenOriole => "05",
+        }
+    }
+
+    /// Canonical kebab-case storage string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "carrier-dove",
+            Self::BarnSwallow => "barn-swallow",
+            Self::PeaceDove => "peace-dove",
+            Self::EasternBluebird => "eastern-bluebird",
+            Self::GoldenOriole => "golden-oriole",
+        }
+    }
+
+    /// Parses a slot id (`"01"`..`"05"`) or kebab/snake slug into an [`AppIconStyle`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "01" | "1" | "carrier-dove" | "carrier_dove" => Some(Self::CarrierDove),
+            "02" | "2" | "barn-swallow" | "barn_swallow" => Some(Self::BarnSwallow),
+            "03" | "3" | "peace-dove" | "peace_dove" => Some(Self::PeaceDove),
+            "04" | "4" | "eastern-bluebird" | "eastern_bluebird" | "bluebird" => {
+                Some(Self::EasternBluebird)
+            }
+            "05" | "5" | "golden-oriole" | "golden_oriole" => Some(Self::GoldenOriole),
+            _ => None,
+        }
+    }
+
+    /// Stable asset file stem matching `platforms/windows/app_icons/<stem>.ico` and preview PNGs.
+    #[must_use]
+    pub const fn file_stem(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "app-icon-01-carrier-dove",
+            Self::BarnSwallow => "app-icon-02-barn-swallow",
+            Self::PeaceDove => "app-icon-03-peace-dove",
+            Self::EasternBluebird => "app-icon-04-eastern-bluebird",
+            Self::GoldenOriole => "app-icon-05-golden-oriole",
+        }
+    }
+
+    /// Full human-readable display name (used for accessibility labels and diagnostics).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "Carrier Dove (Default)",
+            Self::BarnSwallow => "Barn Swallow",
+            Self::PeaceDove => "Peace Dove",
+            Self::EasternBluebird => "Eastern Bluebird",
+            Self::GoldenOriole => "Golden Oriole",
+        }
+    }
+
+    /// Concise picker tile label.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "Carrier Dove",
+            Self::BarnSwallow => "Barn Swallow",
+            Self::PeaceDove => "Peace Dove",
+            Self::EasternBluebird => "Bluebird",
+            Self::GoldenOriole => "Golden Oriole",
+        }
+    }
+
+    /// Localization key for the full accessible name in `app/locales/*.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "icon.carrier_dove",
+            Self::BarnSwallow => "icon.barn_swallow",
+            Self::PeaceDove => "icon.peace_dove",
+            Self::EasternBluebird => "icon.eastern_bluebird",
+            Self::GoldenOriole => "icon.golden_oriole",
+        }
+    }
+
+    /// Localization key for the compact Settings picker tile label in `app/locales/*.json`.
+    #[must_use]
+    pub const fn short_label_key(self) -> &'static str {
+        match self {
+            Self::CarrierDove => "icon.short_carrier_dove",
+            Self::BarnSwallow => "icon.short_barn_swallow",
+            Self::PeaceDove => "icon.short_peace_dove",
+            Self::EasternBluebird => "icon.short_eastern_bluebird",
+            Self::GoldenOriole => "icon.short_golden_oriole",
+        }
+    }
+
+    /// Embedded Windows PE `RT_GROUP_ICON` ordinal synchronized with `crates/app/build.rs`.
+    ///
+    /// Uses `1` for the default Carrier Dove icon and `11..=14` for optional variants so
+    /// filetype icon ordinals `2` (`.eml`), `3` (`.mbox`), and `4` (`.ics`) stay untouched.
+    #[must_use]
+    pub const fn resource_id(self) -> u16 {
+        match self {
+            Self::CarrierDove => 1,
+            Self::BarnSwallow => 11,
+            Self::PeaceDove => 12,
+            Self::EasternBluebird => 13,
+            Self::GoldenOriole => 14,
+        }
+    }
+
+    /// Decodes an embedded Windows PE `RT_GROUP_ICON` ordinal back to an [`AppIconStyle`].
+    #[must_use]
+    pub const fn from_resource_id(res_id: u16) -> Option<Self> {
+        match res_id {
+            1 => Some(Self::CarrierDove),
+            11 => Some(Self::BarnSwallow),
+            12 => Some(Self::PeaceDove),
+            13 => Some(Self::EasternBluebird),
+            14 => Some(Self::GoldenOriole),
+            _ => None,
+        }
+    }
+
+    /// Windows shell shortcut icon index (`0` for default resource 1, negative ordinal otherwise).
+    #[must_use]
+    pub const fn shortcut_icon_index(self) -> i32 {
+        let id = self.resource_id();
+        if id == 1 { 0 } else { -(id as i32) }
+    }
+}
+
+impl fmt::Display for AppIconStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AppIconStyle {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_id(s).ok_or_else(|| ParseEnumError {
+            kind: "AppIconStyle",
+            value: s.to_owned(),
+        })
+    }
+}
+
+/// Selectable interface icon style rendered across toolbars, navigation, composer, and dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiIconPack {
+    /// Built-in EcclesiaMail 1.5px geometric vector icons (default).
+    #[default]
+    Classic,
+    /// Animated Kubai Line vector icons with 1.5px strokes and hover motion.
+    KubaiLine,
+    /// Animated Kubai Duotone two-tone vector icons with hover motion.
+    KubaiDuotone,
+    /// Animated Kubai Layered vector icons with hover motion.
+    KubaiLayered,
+}
+
+impl UiIconPack {
+    /// All selectable interface icon packs in Settings display order.
+    pub const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::KubaiLine,
+        Self::KubaiDuotone,
+        Self::KubaiLayered,
+    ];
+
+    /// Stable persisted identifier stored in `settings.toml`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::KubaiLine => "kubai_line",
+            Self::KubaiDuotone => "kubai_duotone",
+            Self::KubaiLayered => "kubai_layered",
+        }
+    }
+
+    /// Canonical snake_case name matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.id()
+    }
+
+    /// Parses a persisted id or friendly slug into a [`UiIconPack`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" | "default" | "ecclesia" => Some(Self::Classic),
+            "kubai_line" | "kubai-line" | "kubai" | "line" => Some(Self::KubaiLine),
+            "kubai_duotone" | "kubai-duotone" | "duotone" => Some(Self::KubaiDuotone),
+            "kubai_layered" | "kubai-layered" | "layered" => Some(Self::KubaiLayered),
+            _ => None,
+        }
+    }
+
+    /// Localization key for the icon pack name in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Classic => "settings.ui_icon_pack_classic",
+            Self::KubaiLine => "settings.ui_icon_pack_kubai_line",
+            Self::KubaiDuotone => "settings.ui_icon_pack_kubai_duotone",
+            Self::KubaiLayered => "settings.ui_icon_pack_kubai_layered",
+        }
+    }
+
+    /// Localization key for the concise subtitle in Settings.
+    #[must_use]
+    pub const fn desc_key(self) -> &'static str {
+        match self {
+            Self::Classic => "settings.ui_icon_pack_classic_desc",
+            Self::KubaiLine => "settings.ui_icon_pack_kubai_line_desc",
+            Self::KubaiDuotone => "settings.ui_icon_pack_kubai_duotone_desc",
+            Self::KubaiLayered => "settings.ui_icon_pack_kubai_layered_desc",
+        }
+    }
+}
+
+impl fmt::Display for UiIconPack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UiIconPack {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_id(s).ok_or_else(|| ParseEnumError {
+            kind: "UiIconPack",
+            value: s.to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod app_icon_style_tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn ui_icon_pack_invariants_and_roundtrips() {
+        assert_eq!(UiIconPack::default(), UiIconPack::Classic);
+        assert_eq!(UiIconPack::ALL.len(), 4);
+        let mut seen = HashSet::new();
+        for pack in UiIconPack::ALL {
+            assert!(seen.insert(pack.id()));
+            assert_eq!(UiIconPack::from_id(pack.id()), Some(pack));
+            assert_eq!(pack.to_string().parse::<UiIconPack>().ok(), Some(pack));
+        }
+        assert_eq!(UiIconPack::from_id("kubai"), Some(UiIconPack::KubaiLine));
+        assert_eq!(UiIconPack::from_id("unknown-pack"), None);
+    }
+
+    #[test]
+    fn app_icon_style_invariants_and_roundtrips() {
+        assert_eq!(AppIconStyle::default(), AppIconStyle::CarrierDove);
+        assert_eq!(AppIconStyle::ALL.len(), ICON_VARIANT_COUNT);
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_res = HashSet::new();
+        let mut seen_stems = HashSet::new();
+
+        for (expected_slot, style) in AppIconStyle::ALL.into_iter().enumerate() {
+            assert_eq!(style.slot_index(), expected_slot);
+            assert!(seen_ids.insert(style.id()));
+            assert!(seen_res.insert(style.resource_id()));
+            assert!(seen_stems.insert(style.file_stem()));
+            assert!(!matches!(style.resource_id(), 2..=4));
+            assert_eq!(
+                AppIconStyle::from_resource_id(style.resource_id()),
+                Some(style)
+            );
+            assert_eq!(AppIconStyle::from_id(style.id()), Some(style));
+            assert_eq!(style.as_str().parse::<AppIconStyle>().ok(), Some(style));
+            if style == AppIconStyle::CarrierDove {
+                assert_eq!(style.resource_id(), 1);
+                assert_eq!(style.shortcut_icon_index(), 0);
+            } else {
+                assert_eq!(style.shortcut_icon_index(), -i32::from(style.resource_id()));
+            }
+        }
+        assert_eq!(AppIconStyle::from_resource_id(2), None);
+        assert_eq!(AppIconStyle::from_resource_id(99), None);
+    }
+}

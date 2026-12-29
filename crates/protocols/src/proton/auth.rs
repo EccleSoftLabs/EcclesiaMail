@@ -1,0 +1,539 @@
+//! Proton `/auth/v4/info`, `/auth/v4`, `/auth/v4/2fa` (TOTP), entitlement checks,
+//! honest `x-pm-appversion` headers, and visible HTTP `9001` Human Verification handoff.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::srp::{
+    PinnedModulusKey, compute_srp_proofs, compute_srp_proofs_with_keys, verify_server_proof,
+};
+use super::{
+    DEFAULT_PROTON_API_BASE, PROTON_APP_VERSION, PROTON_CODE_ENTITLEMENT_REQUIRED,
+    PROTON_CODE_HUMAN_VERIFICATION, ProtonError, ProtonResult,
+};
+
+/// Official Proton visible Human Verification base URL.
+pub const PROTON_VERIFY_BASE_URL: &str = "https://verify.proton.me";
+
+/// Response payload from `POST /auth/v4/info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtonAuthInfo {
+    /// PGP-clearsigned 2048-bit SRP modulus.
+    pub modulus: String,
+    /// Server-generated SRP ephemeral `B` (base64).
+    pub server_ephemeral: String,
+    /// SRP protocol version (`4`).
+    pub version: u32,
+    /// Base64 password salt.
+    pub salt: String,
+    /// Server SRP login session correlation token.
+    pub srp_session: String,
+}
+
+/// Authenticated Proton session returned by `POST /auth/v4` (and updated after `/auth/v4/2fa`).
+#[derive(Clone)]
+pub struct ProtonSession {
+    /// Session UID sent in `x-pm-uid`.
+    pub uid: String,
+    /// Bearer access token (zeroized on drop).
+    pub access_token: Zeroizing<String>,
+    /// Refresh token (zeroized on drop).
+    pub refresh_token: Zeroizing<String>,
+    /// Granted session scopes (e.g., `"full"`, `"mail"`, `"locked"`).
+    pub scopes: Vec<String>,
+    /// Whether TOTP 2FA verification is still pending.
+    pub two_factor_pending: bool,
+    /// Server SRP proof returned alongside session tokens.
+    pub server_proof: String,
+}
+
+impl std::fmt::Debug for ProtonSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonSession")
+            .field("uid", &self.uid)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("scopes", &self.scopes)
+            .field("two_factor_pending", &self.two_factor_pending)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validates that an `x-pm-appversion` header value is honest and never spoofs Proton's web client.
+///
+/// # Errors
+/// Returns [`ProtonError::AuthenticationFailed`] if the header is empty or spoofs `web-mail`.
+pub fn validate_honest_app_version(app_version: &str) -> ProtonResult<()> {
+    let lower = app_version.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("web-mail") || lower.contains("web-mail@") {
+        return Err(ProtonError::AuthenticationFailed(
+            "honest x-pm-appversion required; spoofing web-mail headers is forbidden".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforces Proton's paid-plan entitlement boundary for third-party / bridgeless clients.
+///
+/// Proton's `User.Subscribed` bitmask has bit `0` (`0x01`) set for paid Mail plans.
+/// Free-tier accounts (`subscribed_bitmask == 0`) receive a clear [`ProtonError::EntitlementRequired`].
+///
+/// # Errors
+/// Returns [`ProtonError::EntitlementRequired`] when `subscribed_bitmask & 0x01 == 0`.
+pub fn check_mail_entitlement(subscribed_bitmask: u32) -> ProtonResult<()> {
+    if (subscribed_bitmask & 0x01) == 0 {
+        return Err(ProtonError::EntitlementRequired {
+            message: "Direct Proton Mail client access requires a paid Proton Mail plan (Mail Plus, Unlimited, or Business)."
+                .to_owned(),
+            required_plan: "Proton Mail Plus or higher".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Inspects a raw Proton JSON API response body for error codes (`9001`, `86005`, auth failures).
+///
+/// On code `9001`, returns [`ProtonError::HumanVerificationRequired`] carrying the official
+/// visible verification URL and token so the UI can present it directly to the user without
+/// ever attempting to bypass or auto-solve a CAPTCHA.
+///
+/// # Errors
+/// Returns the typed [`ProtonError`] when `Code != 1000` (or malformed JSON).
+pub fn inspect_proton_response_code(json_str: &str) -> ProtonResult<Value> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|err| ProtonError::Parse(format!("proton json: {err}")))?;
+    let raw_code = root["Code"].as_u64().unwrap_or(1000);
+    let code = u32::try_from(raw_code)
+        .map_err(|_| ProtonError::Parse(format!("proton api Code out of u32 range: {raw_code}")))?;
+    if code == 1000 {
+        return Ok(root);
+    }
+    let message = root["Error"]
+        .as_str()
+        .unwrap_or("unknown proton api error")
+        .to_owned();
+
+    if code == PROTON_CODE_HUMAN_VERIFICATION {
+        let details = &root["Details"];
+        let verification_token = details["HumanVerificationToken"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let methods: Vec<String> = details["HumanVerificationMethods"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["captcha".to_owned()]);
+        let token_type = methods
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "captcha".to_owned());
+        let methods_param = methods.join(",");
+        let mut parsed = url::Url::parse(PROTON_VERIFY_BASE_URL)
+            .map_err(|err| ProtonError::Parse(format!("invalid proton verify base url: {err}")))?;
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("methods", &methods_param);
+            pairs.append_pair("token", &verification_token);
+            pairs.append_pair("token_type", &token_type);
+        }
+        let verification_url: String = parsed.into();
+        return Err(ProtonError::HumanVerificationRequired {
+            verification_url,
+            token_type,
+            verification_token,
+            methods,
+        });
+    }
+
+    if code == PROTON_CODE_ENTITLEMENT_REQUIRED {
+        return Err(ProtonError::EntitlementRequired {
+            message,
+            required_plan: "Proton Mail Plus or higher".to_owned(),
+        });
+    }
+
+    if code == 8002 || code == 10013 {
+        return Err(ProtonError::AuthenticationFailed(message));
+    }
+
+    Err(ProtonError::ApiError { code, message })
+}
+
+/// Parses a `POST /auth/v4/info` JSON body into [`ProtonAuthInfo`].
+///
+/// # Errors
+/// Returns [`ProtonError`] if the server returned an error code or missing fields.
+pub fn parse_auth_info_response(json_str: &str) -> ProtonResult<ProtonAuthInfo> {
+    let root = inspect_proton_response_code(json_str)?;
+    let raw_version = root["Version"].as_u64().unwrap_or(4);
+    let version = u32::try_from(raw_version).map_err(|_| {
+        ProtonError::Parse(format!(
+            "auth/v4/info Version out of u32 range: {raw_version}"
+        ))
+    })?;
+    Ok(ProtonAuthInfo {
+        modulus: root["Modulus"]
+            .as_str()
+            .ok_or_else(|| ProtonError::Parse("auth/v4/info missing Modulus".to_owned()))?
+            .to_owned(),
+        server_ephemeral: root["ServerEphemeral"]
+            .as_str()
+            .ok_or_else(|| ProtonError::Parse("auth/v4/info missing ServerEphemeral".to_owned()))?
+            .to_owned(),
+        version,
+        salt: root["Salt"]
+            .as_str()
+            .ok_or_else(|| ProtonError::Parse("auth/v4/info missing Salt".to_owned()))?
+            .to_owned(),
+        srp_session: root["SRPSession"]
+            .as_str()
+            .ok_or_else(|| ProtonError::Parse("auth/v4/info missing SRPSession".to_owned()))?
+            .to_owned(),
+    })
+}
+
+/// Parses a `POST /auth/v4` login response and verifies the server's SRP-6a proof.
+///
+/// # Errors
+/// Returns [`ProtonError::ServerProofMismatch`], [`ProtonError::HumanVerificationRequired`],
+/// [`ProtonError::EntitlementRequired`], or [`ProtonError::Parse`].
+pub fn parse_auth_login_response(
+    json_str: &str,
+    expected_server_proof: &str,
+) -> ProtonResult<ProtonSession> {
+    let root = inspect_proton_response_code(json_str)?;
+    let server_proof = root["ServerProof"]
+        .as_str()
+        .ok_or_else(|| ProtonError::Parse("auth/v4 missing ServerProof".to_owned()))?
+        .to_owned();
+    verify_server_proof(&server_proof, expected_server_proof)?;
+
+    let uid = root["UID"]
+        .as_str()
+        .ok_or_else(|| ProtonError::Parse("auth/v4 missing UID".to_owned()))?
+        .to_owned();
+    let access_token = Zeroizing::new(
+        root["AccessToken"]
+            .as_str()
+            .ok_or_else(|| ProtonError::Parse("auth/v4 missing AccessToken".to_owned()))?
+            .to_owned(),
+    );
+    let refresh_token =
+        Zeroizing::new(root["RefreshToken"].as_str().unwrap_or_default().to_owned());
+    let scopes: Vec<String> = root["Scopes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let two_factor_enabled = root["2FA"]["Enabled"].as_u64().unwrap_or(0) != 0;
+    let two_factor_pending =
+        two_factor_enabled && !scopes.iter().any(|s| s == "full" || s == "mail");
+
+    Ok(ProtonSession {
+        uid,
+        access_token,
+        refresh_token,
+        scopes,
+        two_factor_pending,
+        server_proof,
+    })
+}
+
+/// Computes an RFC 6238 6-digit TOTP code using HMAC-SHA1 (30-second time step) for `/auth/v4/2fa`.
+#[must_use]
+pub fn compute_totp_sha1(secret: &[u8], unix_timestamp_secs: u64, time_step_secs: u64) -> String {
+    let step = if time_step_secs == 0 {
+        30
+    } else {
+        time_step_secs
+    };
+    let counter = unix_timestamp_secs / step;
+    let mac = hmac_sha1(secret, &counter.to_be_bytes());
+    let offset = usize::from(mac[19] & 0x0F);
+    let binary = (u32::from(mac[offset] & 0x7F) << 24)
+        | (u32::from(mac[offset + 1]) << 16)
+        | (u32::from(mac[offset + 2]) << 8)
+        | u32::from(mac[offset + 3]);
+    let otp = binary % 1_000_000;
+    format!("{otp:06}")
+}
+
+/// Client handling Proton `/auth/v4/info`, `/auth/v4`, and `/auth/v4/2fa` flows.
+#[derive(Clone)]
+pub struct ProtonAuthClient {
+    api_base_url: String,
+    app_version: String,
+    http: Arc<reqwest::Client>,
+    trusted_modulus_keys: Vec<PinnedModulusKey>,
+}
+
+impl std::fmt::Debug for ProtonAuthClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonAuthClient")
+            .field("api_base_url", &self.api_base_url)
+            .field("app_version", &self.app_version)
+            .field(
+                "trusted_modulus_keys_count",
+                &self.trusted_modulus_keys.len(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProtonAuthClient {
+    /// Creates a new [`ProtonAuthClient`] enforcing honest `x-pm-appversion` identification.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError::AuthenticationFailed`] if `app_version` attempts to spoof `web-mail`,
+    /// or [`ProtonError::Transport`] if HTTP client setup fails.
+    pub fn new(api_base_url: Option<&str>, app_version: Option<&str>) -> ProtonResult<Self> {
+        crate::discovery::ensure_rustls_ring_provider();
+        let ver = app_version.unwrap_or(PROTON_APP_VERSION);
+        validate_honest_app_version(ver)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|err| ProtonError::Transport(format!("proton auth http init: {err}")))?;
+        Ok(Self {
+            api_base_url: api_base_url
+                .unwrap_or(DEFAULT_PROTON_API_BASE)
+                .trim_end_matches('/')
+                .to_owned(),
+            app_version: ver.to_owned(),
+            http: Arc::new(http),
+            trusted_modulus_keys: Vec::new(),
+        })
+    }
+
+    /// Configures pinned OpenPGP public keys used to cryptographically verify server-supplied SRP moduli.
+    #[must_use]
+    pub fn with_trusted_modulus_keys(mut self, keys: Vec<PinnedModulusKey>) -> Self {
+        self.trusted_modulus_keys = keys;
+        self
+    }
+
+    /// Returns the honest `x-pm-appversion` header value used on every request.
+    #[must_use]
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    /// Executes `POST /auth/v4/info` for `username`.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on network, parse, or human verification (`9001`) errors.
+    pub async fn fetch_auth_info(&self, username: &str) -> ProtonResult<ProtonAuthInfo> {
+        let url = format!("{}/auth/v4/info", self.api_base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-pm-appversion", &self.app_version)
+            .json(&json!({ "Username": username }))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4/info: {err}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4/info body: {err}")))?;
+        parse_auth_info_response(&text)
+    }
+
+    /// Performs complete SRP-6a login (`POST /auth/v4/info` -> SRP proof -> `POST /auth/v4`)
+    /// and verifies the returned `ServerProof`.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on SRP failure, server proof mismatch, `9001` Human Verification,
+    /// Free-tier entitlement error, or network error.
+    pub async fn login_srp(
+        &self,
+        username: &str,
+        password: &[u8],
+        human_verification: Option<(&str, &str)>,
+    ) -> ProtonResult<ProtonSession> {
+        let info = self.fetch_auth_info(username).await?;
+        let proofs = if self.trusted_modulus_keys.is_empty() {
+            compute_srp_proofs(password, &info.salt, &info.modulus, &info.server_ephemeral)?
+        } else {
+            compute_srp_proofs_with_keys(
+                password,
+                &info.salt,
+                &info.modulus,
+                &info.server_ephemeral,
+                &self.trusted_modulus_keys,
+            )?
+        };
+
+        let url = format!("{}/auth/v4", self.api_base_url);
+        let mut req = self
+            .http
+            .post(&url)
+            .header("x-pm-appversion", &self.app_version)
+            .json(&json!({
+                "Username": username,
+                "ClientEphemeral": proofs.client_ephemeral,
+                "ClientProof": proofs.client_proof,
+                "SRPSession": info.srp_session
+            }));
+
+        if let Some((token_type, token)) = human_verification {
+            req = req
+                .header("x-pm-human-verification-token-type", token_type)
+                .header("x-pm-human-verification-token", token);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4: {err}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4 body: {err}")))?;
+        parse_auth_login_response(&text, &proofs.expected_server_proof)
+    }
+
+    /// Submits a 6-digit TOTP code to `POST /auth/v4/2fa` for an authenticated session.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] if the code is rejected or transport fails.
+    pub async fn submit_totp(
+        &self,
+        session: &mut ProtonSession,
+        totp_code: &str,
+    ) -> ProtonResult<()> {
+        let url = format!("{}/auth/v4/2fa", self.api_base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-pm-appversion", &self.app_version)
+            .header("x-pm-uid", &session.uid)
+            .bearer_auth(session.access_token.as_str())
+            .json(&json!({ "TwoFactorCode": totp_code.trim() }))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4/2fa: {err}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4/2fa body: {err}")))?;
+        let root = inspect_proton_response_code(&text)?;
+        if let Some(scopes) = root["Scopes"].as_array() {
+            session.scopes = scopes
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+        }
+        session.two_factor_pending = false;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Rust FIPS 180-4 SHA-1 & RFC 2104 HMAC-SHA1 for RFC 6238 TOTP
+// ---------------------------------------------------------------------------
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5C;
+    }
+
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}

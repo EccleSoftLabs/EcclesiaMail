@@ -1,0 +1,9 @@
+# Vendored sources keep exact bytes across platforms.
+vendor/** -text
+
+# Email, calendar, and fuzz regression fixtures keep exact wire line endings.
+*.eml -text
+*.mbox -text
+*.ics -text
+tests/corpus/** -text
+tests/fuzz/regressions/** -text

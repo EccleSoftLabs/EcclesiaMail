@@ -1,0 +1,1424 @@
+//! Movable standalone Settings OS dialog (`WindowKind::Dialog` non-modal on desktops so Windows
+//! omits the application menu bar and Escape closes cleanly, with a centered modal fallback on
+//! headless/mobile) covering Appearance (16 OKLCH themes with miniature 3-pane previews, High
+//! Contrast, Layout & Density, Focus mode, fonts, zoom, EN/AR), Accounts (connected accounts,
+//! default signature, auto-reply vacation responder), Privacy (remote image loading, notifications
+//! & quiet hours, Recovery Key & backup confirmation, Default Apps), Keyboard Shortcuts (all
+//! commands + live recorder), Add-ons (`.expack` verification), Import & Export (`.mbox`/`.eml`/
+//! `.pst`), Smart Features (Offline default, custom endpoint, Follow-Up Guard), and Sound &
+//! Haptics.
+
+use std::time::Duration;
+
+use ecclesiamail_ai::AiPrivacyMode;
+use ecclesiamail_core::{AppIconStyle, UiIconPack};
+use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
+use ecclesiamail_renderer::ImageFetchPolicy;
+use nsh_base::{SelectItem, theme};
+use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
+use nsh_core::element::desktop::{OpenChange, current_window};
+use nsh_core::file_dialog::FileFilter;
+use nsh_core::keymap::When;
+use nsh_core::prelude::*;
+
+use crate::app_icon::{preview_data_uri, refresh_open_window_icons};
+use crate::i18n::{AppLanguage, current_direction};
+use crate::state::{AppStore, ListDensity, ReadingPaneLayout, toggle_contrast};
+use crate::theme::{Contrast, FAMILIES, ReadingFont, ThemeChoice};
+use crate::triage::keymap::ALL_COMMANDS;
+use crate::ui::{
+    BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
+    dismissible_dialog, icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
+    ui_icon_pack_tile, ui_input, ui_nav_row, ui_section_header, ui_select, ui_separator, ui_switch,
+    ui_tab, ui_tabs, ui_textarea, ui_theme_chip, ui_theme_family_preview,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Appearance,
+    Accounts,
+    Privacy,
+    Shortcuts,
+    Packs,
+    Portability,
+    Intelligence,
+    Feedback,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Accounts,
+        Self::Privacy,
+        Self::Shortcuts,
+        Self::Packs,
+        Self::Portability,
+        Self::Intelligence,
+        Self::Feedback,
+    ];
+
+    const fn label_key(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings.appearance",
+            Self::Accounts => "settings.accounts",
+            Self::Privacy => "settings.privacy",
+            Self::Shortcuts => "settings.shortcuts",
+            Self::Packs => "settings.packs",
+            Self::Portability => "settings.portability",
+            Self::Intelligence => "settings.intelligence",
+            Self::Feedback => "settings.feedback",
+        }
+    }
+
+    const fn search_keywords(self) -> &'static str {
+        match self {
+            Self::Appearance => {
+                "icon icons kubai line duotone layered animated bird dove swallow bluebird oriole badge theme color contrast dark light language arabic font zoom scale layout density focus pane"
+            }
+            Self::Accounts => {
+                "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
+            }
+            Self::Privacy => {
+                "ohttp relay image shield sender gate recovery key backup default apps mailto notifications quiet hours vip"
+            }
+            Self::Shortcuts => "keyboard keymap shortcut binding record hotkeys",
+            Self::Packs => "expack signed ed25519 transport verify plugin add-ons",
+            Self::Portability => "mbox eml pst import export archive backup",
+            Self::Intelligence => "ai air-gapped offline byok slm followup guard local model smart",
+            Self::Feedback => "sound audio haptic tactile studio cues mechanical",
+        }
+    }
+
+    const fn icon(self) -> UiIcon {
+        match self {
+            Self::Appearance => UiIcon::Sun,
+            Self::Accounts => UiIcon::Users,
+            Self::Privacy => UiIcon::ShieldCheck,
+            Self::Shortcuts => UiIcon::Command,
+            Self::Packs => UiIcon::Key,
+            Self::Portability => UiIcon::Download,
+            Self::Intelligence => UiIcon::Sparkles,
+            Self::Feedback => UiIcon::Sliders,
+        }
+    }
+}
+
+/// Hosts Settings in a dedicated non-modal OS dialog window on desktop platforms (eliminating
+/// duplicate app menu bars and inline close controls) or a centered modal fallback on
+/// headless/mobile surfaces.
+pub fn settings_window_host(store: AppStore) -> impl IntoElement {
+    let close = move || {
+        store.shortcut_recording.set(false);
+        store.recording_command_id.set(None);
+        store.settings_open.set(false);
+    };
+
+    if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
+        let parent_id = current_window().id().to_owned();
+
+        nsh_core::element::desktop::window()
+            .id("settings")
+            .kind(WindowKind::Dialog)
+            .modal(false)
+            .parent(parent_id)
+            .title(t!("settings.title"))
+            .default_size(size(px(760.0), px(540.0)))
+            .default_position(WindowPosition::ParentCenter)
+            .attributes(move || {
+                let mut attrs = WindowAttributes::default();
+                attrs.resizable = Some(true);
+                attrs.movable = Some(true);
+                attrs.min_size = Some(Some(size(px(620.0), px(440.0))));
+                attrs.close_on_escape = Some(!store.shortcut_recording.get());
+                attrs
+            })
+            .on_open_change(move |ev: &OpenChange| {
+                if !ev.open {
+                    close();
+                }
+            })
+            .content(move || {
+                provide_context(store);
+                refresh_open_window_icons();
+                effect(move || {
+                    if current_window().state().is_some() {
+                        refresh_open_window_icons();
+                    }
+                });
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(move || theme().background)
+                    .direction(current_direction)
+                    .child(settings_content(store, close, false))
+            })
+            .into_element()
+    } else {
+        dismissible_dialog(
+            t!("settings.title"),
+            DialogPlacement::Centered { top: px(32.0) },
+            close,
+            dialog_card(
+                view()
+                    .w(px(760.0))
+                    .h(px(540.0))
+                    .min_h(px(0.0))
+                    .child(settings_content(store, close, true)),
+            ),
+        )
+    }
+}
+
+fn settings_content(
+    store: AppStore,
+    close: impl Fn() + Copy + 'static,
+    show_inline_close: bool,
+) -> View {
+    let active_tab = signal(SettingsTab::Appearance);
+    let filter = signal(String::new());
+    let detail_scroll = element_ref();
+
+    effect(move || {
+        let _ = active_tab.get();
+        detail_scroll.scroll_to(point(px(0.0), px(0.0)), false);
+    });
+
+    // Live filter selects the first matching tab when the current tab no longer matches.
+    let visible_tabs = computed(move || {
+        let needle = filter.get().trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return SettingsTab::ALL.to_vec();
+        }
+        SettingsTab::ALL
+            .iter()
+            .copied()
+            .filter(|tab| {
+                t!(tab.label_key()).to_ascii_lowercase().contains(&needle)
+                    || tab.search_keywords().contains(&needle)
+            })
+            .collect::<Vec<_>>()
+    });
+
+    effect(move || {
+        let tabs = visible_tabs.get();
+        if let Some(&first) = tabs.first()
+            && !tabs.contains(&active_tab.get_untracked())
+        {
+            active_tab.set(first);
+        }
+    });
+
+    let always_opts = KeyOptions {
+        when: When::Always,
+        ..KeyOptions::default()
+    };
+
+    // Escape cancels shortcut recording if active; otherwise closes Settings cleanly.
+    on_key_with("escape", always_opts, move |_| {
+        if store.shortcut_recording.get_untracked() {
+            store.shortcut_recording.set(false);
+            store.recording_command_id.set(None);
+        } else {
+            close();
+        }
+    });
+
+    // Capture a recorded shortcut keystroke whenever `store.shortcut_recording` is active.
+    for candidate in [
+        "mod+shift+a",
+        "mod+shift+e",
+        "mod+shift+k",
+        "mod+shift+p",
+        "shift+e",
+        "shift+s",
+        "g",
+        "m",
+        "v",
+        "y",
+    ] {
+        on_key_with(candidate, always_opts, move |_| {
+            if store.shortcut_recording.get_untracked()
+                && let Some(cmd_id) = store.recording_command_id.get_untracked()
+            {
+                store.set_custom_shortcut(cmd_id.as_ref(), candidate);
+                store.shortcut_recording.set(false);
+                store.recording_command_id.set(None);
+            }
+        });
+    }
+
+    view()
+        .test_id("settings-window")
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_row()
+        .bg(move || theme().background)
+        .child(
+            view()
+                .w(px(216.0))
+                .h_full()
+                .min_h(px(0.0))
+                .p_3()
+                .gap_2()
+                .bg(move || theme().sidebar)
+                .border_e(px(1.0))
+                .border_e_color(move || theme().sidebar_border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(move || t!("settings.title"))
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().sidebar_foreground),
+                        )
+                        .children(show_inline_close.then(|| {
+                            ui_icon_button(
+                                UiIcon::Close,
+                                move || Some(SharedString::from(t!("viewport.close"))),
+                                ControlSize::Sm,
+                                || false,
+                                close,
+                            )
+                        })),
+                )
+                .child(
+                    ui_input(
+                        filter,
+                        move || SharedString::from(t!("settings.search_placeholder")),
+                        ControlSize::Sm,
+                    )
+                    .test_id("settings-search-input"),
+                )
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(view().gap_1().child(each(
+                            visible_tabs,
+                            |tab| tab.label_key().to_owned(),
+                            move |tab_sig, _| {
+                                let tab = tab_sig.get_untracked();
+                                ui_nav_row(
+                                    tab.icon(),
+                                    move || SharedString::from(t!(tab.label_key())),
+                                    move || active_tab.get() == tab,
+                                    || None,
+                                    move || {
+                                        store.shortcut_recording.set(false);
+                                        store.recording_command_id.set(None);
+                                        active_tab.set(tab);
+                                    },
+                                )
+                            },
+                        ))),
+                ),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .element_ref(&detail_scroll)
+                .child(
+                    view()
+                        .p_6()
+                        .max_w(px(640.0))
+                        .gap_4()
+                        .child(dynamic(move || match active_tab.get() {
+                            SettingsTab::Appearance => appearance_tab(store).into_element(),
+                            SettingsTab::Accounts => accounts_tab(store).into_element(),
+                            SettingsTab::Privacy => privacy_tab(store).into_element(),
+                            SettingsTab::Shortcuts => shortcuts_tab(store).into_element(),
+                            SettingsTab::Packs => packs_tab(store).into_element(),
+                            SettingsTab::Portability => portability_tab(store).into_element(),
+                            SettingsTab::Intelligence => intelligence_tab(store).into_element(),
+                            SettingsTab::Feedback => feedback_tab(store).into_element(),
+                        })),
+                ),
+        )
+}
+
+fn appearance_tab(store: AppStore) -> View {
+    let font_items: Vec<SelectItem> = ReadingFont::ALL
+        .iter()
+        .map(|f| SelectItem::new(f.id(), f.display_name()))
+        .collect();
+    let lang_items: Vec<SelectItem> = AppLanguage::ALL
+        .iter()
+        .map(|l| SelectItem::new(l.tag(), l.native_label()))
+        .collect();
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.appearance"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .gap_0p5()
+                                .child(
+                                    text(move || t!("settings.app_icon_title"))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(
+                                    text(move || t!("settings.app_icon_hint"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(move || t!("settings.app_icon_sync_shortcuts"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    ui_switch(
+                                        move || store.sync_shell_icon_shortcuts.get(),
+                                        move || {
+                                            Some(SharedString::from(t!(
+                                                "settings.app_icon_sync_shortcuts"
+                                            )))
+                                        },
+                                        move |on: &bool| store.set_sync_shell_icon_shortcuts(*on),
+                                    )
+                                    .test_id("app-icon-sync-shortcuts-switch"),
+                                ),
+                        ),
+                )
+                .child(view().flex_row().flex_wrap().gap_3().children(
+                    AppIconStyle::ALL.into_iter().map(move |style| {
+                        ui_app_icon_tile(
+                            preview_data_uri(style),
+                            move || SharedString::from(t!(style.short_label_key())),
+                            move || Some(SharedString::from(t!(style.label_key()))),
+                            move || SharedString::from(t!("settings.app_icon_active")),
+                            move || store.app_icon.get() == style,
+                            move || store.set_app_icon(style),
+                        )
+                        .test_id(&format!("app-icon-tile-{}", style.id()))
+                    }),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    view()
+                        .gap_0p5()
+                        .child(
+                            text(move || t!("settings.ui_icon_pack_title"))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            text(move || t!("settings.ui_icon_pack_hint"))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(view().flex_row().flex_wrap().gap_3().children(
+                    UiIconPack::ALL.into_iter().map(move |pack| {
+                        ui_icon_pack_tile(
+                            pack,
+                            move || SharedString::from(t!(pack.label_key())),
+                            move || SharedString::from(t!(pack.desc_key())),
+                            move || Some(SharedString::from(t!(pack.label_key()))),
+                            move || SharedString::from(t!("settings.app_icon_active")),
+                            move || store.ui_icon_pack.get() == pack,
+                            move || store.set_ui_icon_pack(pack),
+                        )
+                        .test_id(&format!("ui-icon-pack-tile-{}", pack.id()))
+                    }),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.theme"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || t!("settings.theme_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(FAMILIES.iter().map(|family| {
+                            ui_theme_chip(
+                                move || SharedString::from(t!(family.name_key)),
+                                move || store.theme_choice.get().family.id == family.id,
+                                ui_theme_family_preview(family, move || {
+                                    store.theme_choice.get().contrast
+                                }),
+                                move || {
+                                    let now = store.theme_choice.get_untracked();
+                                    store.set_theme_choice(ThemeChoice {
+                                        family,
+                                        appearance: family
+                                            .preferred_appearance
+                                            .unwrap_or(now.appearance),
+                                        ..now
+                                    });
+                                },
+                            )
+                        })),
+                ),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.layout_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.reading_pane_label")),
+                    move || SharedString::from(t!("settings.layout_title")),
+                    ui_tabs()
+                        .child(ui_tab(
+                            move || SharedString::from(t!("settings.reading_pane_right")),
+                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Right,
+                            move || store.set_reading_pane_layout(ReadingPaneLayout::Right),
+                        ))
+                        .child(ui_tab(
+                            move || SharedString::from(t!("settings.reading_pane_bottom")),
+                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Bottom,
+                            move || store.set_reading_pane_layout(ReadingPaneLayout::Bottom),
+                        ))
+                        .child(ui_tab(
+                            move || SharedString::from(t!("settings.reading_pane_hidden")),
+                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Hidden,
+                            move || store.set_reading_pane_layout(ReadingPaneLayout::Hidden),
+                        )),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.density_label")),
+                    move || SharedString::from(t!("settings.layout_title")),
+                    ui_tabs()
+                        .child(ui_tab(
+                            move || SharedString::from(t!("settings.density_comfortable")),
+                            move || store.list_density.get() == ListDensity::Comfortable,
+                            move || store.set_list_density(ListDensity::Comfortable),
+                        ))
+                        .child(ui_tab(
+                            move || SharedString::from(t!("settings.density_compact")),
+                            move || store.list_density.get() == ListDensity::Compact,
+                            move || store.set_list_density(ListDensity::Compact),
+                        )),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("viewport.focus_mode")),
+                    move || SharedString::from(t!("nav.collapse_sidebar")),
+                    ui_switch(
+                        move || store.focus_mode.get(),
+                        move || Some(SharedString::from(t!("viewport.focus_mode"))),
+                        move |on: &bool| {
+                            if *on != store.focus_mode.get_untracked() {
+                                store.toggle_focus_mode();
+                            }
+                        },
+                    ),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.high_contrast")),
+                    move || SharedString::from(t!("settings.high_contrast_hint")),
+                    ui_switch(
+                        move || store.theme_choice.get().contrast == Contrast::High,
+                        move || Some(SharedString::from(t!("settings.high_contrast"))),
+                        move |_: &bool| {
+                            let next = toggle_contrast(store.theme_choice.get_untracked());
+                            store.set_theme_choice(next);
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.language")),
+                    move || SharedString::from(t!("settings.language_hint")),
+                    ui_select(
+                        lang_items,
+                        move || Some(SharedString::from(store.language.get().tag())),
+                        move || SharedString::from(store.language.get().native_label()),
+                        move || Some(SharedString::from(t!("settings.language"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(tag) = next {
+                                store.set_language(AppLanguage::from_tag(tag.as_ref()));
+                            }
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.reading_font")),
+                    move || SharedString::from(t!("viewport.mode_editorial")),
+                    ui_select(
+                        font_items,
+                        move || Some(SharedString::from(store.reading_font.get().id())),
+                        move || SharedString::from(store.reading_font.get().display_name()),
+                        move || Some(SharedString::from(t!("settings.reading_font"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_reading_font(ReadingFont::from_id(id.as_ref()));
+                            }
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(move || {
+                                t!(
+                                    "settings.ui_zoom",
+                                    percent =
+                                        ((store.ui_zoom.get() * 100.0).round() as i32).to_string()
+                                )
+                            })
+                            .text_sm()
+                            .tabular_nums()
+                            .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_1()
+                                .child(ui_icon_button(
+                                    UiIcon::Minus,
+                                    move || {
+                                        Some(SharedString::from(t!("viewport.font_size_decrease")))
+                                    },
+                                    ControlSize::Sm,
+                                    || false,
+                                    move || store.set_ui_zoom(store.ui_zoom.get_untracked() - 0.1),
+                                ))
+                                .child(ui_icon_button(
+                                    UiIcon::Plus,
+                                    move || {
+                                        Some(SharedString::from(t!("viewport.font_size_increase")))
+                                    },
+                                    ControlSize::Sm,
+                                    || false,
+                                    move || store.set_ui_zoom(store.ui_zoom.get_untracked() + 0.1),
+                                )),
+                        ),
+                ),
+        )
+}
+
+fn accounts_tab(store: AppStore) -> View {
+    let signature_draft = signal(store.custom_signature_text.get_untracked());
+    let vacation_draft = signal(store.vacation_responder_message.get_untracked());
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.accounts"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.accounts_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(each(
+                    store.accounts,
+                    |a| a.id.as_str().to_owned(),
+                    move |acc, _| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .py_1()
+                            .child(
+                                view()
+                                    .child(
+                                        text(move || acc.get().display_name)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().card_foreground),
+                                    )
+                                    .child(
+                                        text(move || acc.get().email)
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(ui_badge(
+                                move || acc.get().provider.as_str(),
+                                BadgeTone::Neutral,
+                                Some(UiIcon::Lock),
+                            ))
+                    },
+                ))
+                .child(ui_button(
+                    move || SharedString::from(t!("onboarding.add_account")),
+                    ButtonVariant::Primary,
+                    ControlSize::Sm,
+                    Some(UiIcon::Plus),
+                    move || store.open_onboarding(),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.signature_custom"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    ui_textarea(
+                        signature_draft,
+                        move || SharedString::from(t!("composer.signature_default")),
+                        72.0,
+                    )
+                    .test_id("settings-signature-input"),
+                )
+                .child(
+                    view().flex_row().justify_end().child(
+                        ui_button(
+                            "Save",
+                            ButtonVariant::Secondary,
+                            ControlSize::Sm,
+                            Some(UiIcon::Save),
+                            move || {
+                                store.save_custom_signature(&signature_draft.get_untracked());
+                                store.cues.play(CueKind::Commit);
+                            },
+                        )
+                        .test_id("settings-signature-save-btn"),
+                    ),
+                ),
+        )
+        .child(
+            ui_card()
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.vacation_title")),
+                    move || SharedString::from(t!("settings.vacation_enabled")),
+                    ui_switch(
+                        move || store.vacation_responder_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.vacation_title"))),
+                        move |on: &bool| {
+                            store.save_vacation_responder(*on, &vacation_draft.get_untracked());
+                            store.cues.play(CueKind::Toggle);
+                        },
+                    ),
+                ))
+                .child(
+                    ui_textarea(
+                        vacation_draft,
+                        move || SharedString::from(t!("settings.vacation_placeholder")),
+                        72.0,
+                    )
+                    .test_id("settings-vacation-input"),
+                )
+                .child(
+                    view().flex_row().justify_end().child(
+                        ui_button(
+                            "Save",
+                            ButtonVariant::Secondary,
+                            ControlSize::Sm,
+                            Some(UiIcon::Save),
+                            move || {
+                                store.save_vacation_responder(
+                                    store.vacation_responder_enabled.get_untracked(),
+                                    &vacation_draft.get_untracked(),
+                                );
+                                store.cues.play(CueKind::Commit);
+                            },
+                        )
+                        .test_id("settings-vacation-save-btn"),
+                    ),
+                ),
+        )
+}
+
+fn privacy_tab(store: AppStore) -> View {
+    let reveal_recovery = signal(false);
+    let cached_recovery_key = signal(None::<String>);
+    let ensure_recovery_key = move || -> Option<String> {
+        if let Some(existing) = cached_recovery_key.get_untracked() {
+            return Some(existing);
+        }
+        let generated = store.export_recovery_key()?;
+        cached_recovery_key.set(Some(generated.clone()));
+        Some(generated)
+    };
+    let policy_items = vec![
+        SelectItem::new("block_all", t!("settings.ohttp_block")),
+        SelectItem::new("ask_blind", t!("settings.ohttp_ask")),
+        SelectItem::new("precache", t!("settings.ohttp_precache")),
+    ];
+
+    effect(move || {
+        let relay = store.ohttp_relay_url.get();
+        store.update_and_persist_settings(|s| s.ohttp_relay_url = relay);
+    });
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.privacy"))
+        }))
+        .child(
+            ui_card()
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.ohttp_policy")),
+                    move || SharedString::from(t!("shield.title")),
+                    ui_select(
+                        policy_items,
+                        move || {
+                            Some(SharedString::from(match store.ohttp_policy.get() {
+                                ImageFetchPolicy::BlockAll => "block_all",
+                                ImageFetchPolicy::AskViaBlindRelay => "ask_blind",
+                                ImageFetchPolicy::DecoupledBlindPreCache => "precache",
+                            }))
+                        },
+                        move || {
+                            SharedString::from(match store.ohttp_policy.get() {
+                                ImageFetchPolicy::BlockAll => t!("settings.ohttp_block"),
+                                ImageFetchPolicy::AskViaBlindRelay => t!("settings.ohttp_ask"),
+                                ImageFetchPolicy::DecoupledBlindPreCache => {
+                                    t!("settings.ohttp_precache")
+                                }
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.ohttp_policy"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let policy = match id.as_ref() {
+                                    "block_all" => ImageFetchPolicy::BlockAll,
+                                    "precache" => ImageFetchPolicy::DecoupledBlindPreCache,
+                                    _ => ImageFetchPolicy::AskViaBlindRelay,
+                                };
+                                store.set_ohttp_policy(policy);
+                            }
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(
+                    view()
+                        .gap_1()
+                        .child(
+                            text(move || t!("settings.ohttp_relay_label"))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(ui_input(
+                            store.ohttp_relay_url,
+                            move || SharedString::from(t!("settings.ohttp_relay_placeholder")),
+                            ControlSize::Sm,
+                        )),
+                )
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.sender_gate_enabled")),
+                    move || SharedString::from(t!("sender_gate.subtitle")),
+                    ui_switch(
+                        move || store.sender_gate_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.sender_gate_enabled"))),
+                        move |v: &bool| {
+                            store.sender_gate_enabled.set(*v);
+                            store.update_and_persist_settings(|s| s.sender_gate_enabled = *v);
+                        },
+                    ),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.notifications_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.notifications_enabled")),
+                    move || SharedString::from(t!("settings.notifications_title")),
+                    ui_switch(
+                        move || store.notifications_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.notifications_enabled"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                *on,
+                                store.quiet_hours_enabled.get_untracked(),
+                                store.quiet_hours_vip_only.get_untracked(),
+                            );
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
+                    move || SharedString::from(t!("settings.notifications_title")),
+                    ui_switch(
+                        move || store.quiet_hours_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.quiet_hours_enabled"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                store.notifications_enabled.get_untracked(),
+                                *on,
+                                store.quiet_hours_vip_only.get_untracked(),
+                            );
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_vip_only")),
+                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
+                    ui_switch(
+                        move || store.quiet_hours_vip_only.get(),
+                        move || Some(SharedString::from(t!("settings.quiet_hours_vip_only"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                store.notifications_enabled.get_untracked(),
+                                store.quiet_hours_enabled.get_untracked(),
+                                *on,
+                            );
+                        },
+                    ),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.recovery_key_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || t!("settings.recovery_key_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            ui_button(
+                                move || {
+                                    SharedString::from(if reveal_recovery.get() {
+                                        t!("settings.recovery_key_hide")
+                                    } else {
+                                        t!("settings.recovery_key_reveal")
+                                    })
+                                },
+                                ButtonVariant::Outline,
+                                ControlSize::Sm,
+                                Some(UiIcon::Key),
+                                move || {
+                                    let next = !reveal_recovery.get_untracked();
+                                    if next {
+                                        let _ = ensure_recovery_key();
+                                    }
+                                    reveal_recovery.set(next);
+                                },
+                            )
+                            .test_id("recovery-key-reveal-btn"),
+                        )
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.recovery_key_copy")),
+                            ButtonVariant::Secondary,
+                            ControlSize::Sm,
+                            Some(UiIcon::Copy),
+                            move || {
+                                if let Some(key) = ensure_recovery_key() {
+                                    spawn(async move {
+                                        let _ = set_clipboard_text(key).await;
+                                    });
+                                    store
+                                        .toasts
+                                        .push(t!("url_hover.copied"), Duration::from_secs(3));
+                                }
+                            },
+                        ))
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("settings.backup_mark_saved")),
+                                ButtonVariant::Outline,
+                                ControlSize::Sm,
+                                Some(UiIcon::Check),
+                                move || store.mark_recovery_key_backed_up(),
+                            )
+                            .test_id("recovery-key-saved-btn"),
+                        ),
+                )
+                .child(when(reveal_recovery, move || {
+                    text(move || cached_recovery_key.get().unwrap_or_default())
+                        .test_id("recovery-key-value")
+                        .selectable(true)
+                        .font_family("JetBrains Mono, Consolas, monospace")
+                        .text_xs()
+                        .text_color(move || theme().primary)
+                })),
+        )
+        .child(
+            ui_card().child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(ui_button(
+                        move || SharedString::from(t!("settings.default_apps_register")),
+                        ButtonVariant::Secondary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Check),
+                        move || {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = ecclesiamail_platform::associations::register_current_user(
+                                    &exe,
+                                );
+                                ecclesiamail_platform::associations::notify_shell_associations();
+                            }
+                        },
+                    ))
+                    .child(ui_button(
+                        move || SharedString::from(t!("settings.default_apps_open")),
+                        ButtonVariant::Outline,
+                        ControlSize::Sm,
+                        Some(UiIcon::ExternalLink),
+                        move || {
+                            let _ = ecclesiamail_platform::associations::open_default_apps();
+                        },
+                    )),
+            ),
+        )
+}
+
+fn shortcuts_tab(store: AppStore) -> View {
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.shortcuts"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(move || t!("settings.shortcuts_hint"))
+                                .flex_1()
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.shortcuts_reset")),
+                            ButtonVariant::Ghost,
+                            ControlSize::Sm,
+                            Some(UiIcon::Undo),
+                            move || store.reset_custom_shortcuts(),
+                        )),
+                )
+                .child(ui_separator())
+                .children(ALL_COMMANDS.iter().map(|&cmd| {
+                    let cmd_id = SharedString::from(cmd.id());
+                    let cmd_id_check = cmd_id.clone();
+                    let cmd_id_press = cmd_id;
+                    let is_recording_this = computed(move || {
+                        store.shortcut_recording.get()
+                            && store
+                                .recording_command_id
+                                .with(|opt| opt.as_ref() == Some(&cmd_id_check))
+                    });
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .py_1()
+                        .gap_2()
+                        .child(
+                            text(move || t!(cmd.label_key()))
+                                .flex_1()
+                                .text_sm()
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(ui_button(
+                            move || {
+                                if is_recording_this.get() {
+                                    SharedString::from(t!("settings.shortcuts_listening"))
+                                } else {
+                                    let sc = cmd.display_shortcut(store);
+                                    if sc.is_empty() {
+                                        SharedString::from(t!("settings.shortcuts_record"))
+                                    } else {
+                                        SharedString::from(sc)
+                                    }
+                                }
+                            },
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            None,
+                            move || {
+                                if is_recording_this.get_untracked() {
+                                    store.shortcut_recording.set(false);
+                                    store.recording_command_id.set(None);
+                                } else {
+                                    store.recording_command_id.set(Some(cmd_id_press.clone()));
+                                    store.shortcut_recording.set(true);
+                                }
+                            },
+                        ))
+                })),
+        )
+}
+
+fn packs_tab(store: AppStore) -> View {
+    let key_present = PACKS_VERIFYING_KEY.is_some();
+    let verify_result = signal(None::<SharedString>);
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.packs"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.packs_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(UiIcon::Key, 16.0, move || theme().primary))
+                                .child(ui_badge(
+                                    move || {
+                                        SharedString::from(if key_present {
+                                            t!("settings.packs_verified_badge")
+                                        } else {
+                                            t!("settings.packs_key_missing_badge")
+                                        })
+                                    },
+                                    if key_present {
+                                        BadgeTone::Success
+                                    } else {
+                                        BadgeTone::Warning
+                                    },
+                                    Some(UiIcon::ShieldAlert),
+                                )),
+                        )
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.packs_verify_file")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::FolderOpen),
+                            move || {
+                                spawn(async move {
+                                    if let Ok(Some(path)) = file_dialog()
+                                        .filter(FileFilter::new("EcclesiaMail Pack", ["expack"]))
+                                        .open_file()
+                                        .await
+                                        && let Ok(bytes) = std::fs::read(&path)
+                                    {
+                                        let verifier = PackVerifier::new(PACKS_VERIFYING_KEY);
+                                        match verifier.verify_expack(&bytes) {
+                                            Ok(pack) => {
+                                                verify_result.set(Some(SharedString::from(
+                                                    format!(
+                                                        "{} v{}",
+                                                        pack.manifest.id, pack.manifest.version
+                                                    ),
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                verify_result
+                                                    .set(Some(SharedString::from(err.to_string())));
+                                            }
+                                        }
+                                        store.cues.play(CueKind::Commit);
+                                    }
+                                });
+                            },
+                        )),
+                )
+                .child(
+                    text(move || t!("settings.packs_key_unavailable"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(when(
+                    move || verify_result.with(Option::is_some),
+                    move || {
+                        text(move || verify_result.get().unwrap_or_default())
+                            .text_xs()
+                            .text_color(move || theme().foreground)
+                    },
+                )),
+        )
+}
+
+fn portability_tab(store: AppStore) -> View {
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.portability"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.portability_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.export_mbox")),
+                            ButtonVariant::Primary,
+                            ControlSize::Sm,
+                            Some(UiIcon::Upload),
+                            move || {
+                                let _ = store.export_vault_mbox();
+                            },
+                        ))
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.import_mbox")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::Download),
+                            move || {
+                                spawn(async move {
+                                    if let Ok(paths) = file_dialog()
+                                        .filter(FileFilter::new("Email Archives", ["mbox", "eml"]))
+                                        .open_files()
+                                        .await
+                                    {
+                                        for path in paths {
+                                            let ext = path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .map(str::to_ascii_lowercase);
+                                            if ext.as_deref() == Some("eml") {
+                                                let _ = store.import_eml_file(&path);
+                                            } else {
+                                                let _ = store.import_mbox_file(&path);
+                                            }
+                                        }
+                                    }
+                                });
+                            },
+                        ))
+                        .child(ui_button(
+                            move || SharedString::from(t!("settings.import_pst")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::Download),
+                            move || {
+                                spawn(async move {
+                                    if let Ok(paths) = file_dialog()
+                                        .filter(FileFilter::new("PST Archive", ["pst"]))
+                                        .open_files()
+                                        .await
+                                    {
+                                        for path in paths {
+                                            let _ = store.import_pst_file(&path);
+                                        }
+                                    }
+                                });
+                            },
+                        )),
+                )
+                .child(when(
+                    move || store.last_export_summary.with(Option::is_some),
+                    move || {
+                        ui_badge(
+                            move || store.last_export_summary.get().unwrap_or_default(),
+                            BadgeTone::Success,
+                            Some(UiIcon::Check),
+                        )
+                    },
+                )),
+        )
+}
+
+fn intelligence_tab(store: AppStore) -> View {
+    let byok_api_key = signal(String::new());
+
+    effect(move || {
+        let ep = store.byok_endpoint.get();
+        store.update_and_persist_settings(|s| s.byok_endpoint = ep);
+    });
+
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.intelligence"))
+        }))
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.intelligence_hint"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(setting_row(
+                    move || {
+                        SharedString::from(match store.ai_privacy_mode.get() {
+                            AiPrivacyMode::AirGapped => t!("settings.ai_mode_airgapped"),
+                            _ => t!("settings.ai_mode_byok"),
+                        })
+                    },
+                    move || SharedString::from(t!("settings.intelligence_hint")),
+                    ui_switch(
+                        move || store.ai_privacy_mode.get() != AiPrivacyMode::AirGapped,
+                        move || Some(SharedString::from(t!("settings.ai_mode_byok"))),
+                        move |on: &bool| {
+                            let mode = if *on {
+                                AiPrivacyMode::ByokWithExplicitConsent
+                            } else {
+                                AiPrivacyMode::AirGapped
+                            };
+                            store.ai_privacy_mode.set(mode);
+                            store.update_and_persist_settings(|s| s.ai_privacy_mode = mode);
+                        },
+                    ),
+                ))
+                .child(when(
+                    move || store.ai_privacy_mode.get() != AiPrivacyMode::AirGapped,
+                    move || {
+                        view()
+                            .gap_2()
+                            .child(
+                                text(move || t!("settings.ai_byok_endpoint"))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(ui_input(
+                                store.byok_endpoint,
+                                move || SharedString::from("http://127.0.0.1:11434"),
+                                ControlSize::Sm,
+                            ))
+                            .child(
+                                text(move || t!("settings.ai_byok_key"))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(ui_input(
+                                byok_api_key,
+                                move || SharedString::from(t!("settings.ai_byok_key")),
+                                ControlSize::Sm,
+                            ))
+                    },
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.ai_followup_guard")),
+                    move || SharedString::from(t!("settings.ai_slm_pack")),
+                    ui_switch(
+                        move || store.followup_guard_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.ai_followup_guard"))),
+                        move |v: &bool| {
+                            store.followup_guard_enabled.set(*v);
+                            store.update_and_persist_settings(|s| s.followup_guard_enabled = *v);
+                        },
+                    ),
+                )),
+        )
+}
+
+fn feedback_tab(store: AppStore) -> View {
+    view()
+        .gap_4()
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.feedback"))
+        }))
+        .child(ui_card().child(setting_row(
+            move || SharedString::from(t!("settings.studio_cues")),
+            move || SharedString::from(t!("settings.studio_cues_hint")),
+            ui_switch(
+                move || store.cues.enabled.get(),
+                move || Some(SharedString::from(t!("settings.studio_cues"))),
+                move |on: &bool| store.set_cues_enabled(*on),
+            ),
+        )))
+}
+
+fn setting_row(
+    title: impl IntoReactive<SharedString>,
+    subtitle: impl IntoReactive<SharedString>,
+    control: impl IntoElement,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(title)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(subtitle)
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(control)
+}

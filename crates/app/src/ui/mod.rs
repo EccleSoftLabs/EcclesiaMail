@@ -1,0 +1,37 @@
+//! EcclesiaMail reusable pure-Rust UI design system layer.
+//!
+//! All feature screens compose strictly from this module (`controls`, `overlays`, `list_dialog`,
+//! `icons`, `glass`, `motion`, `feedback`) and never restyle raw `nsh_base` controls or embed
+//! literal hex colors.
+
+pub mod controls;
+pub mod feedback;
+pub mod glass;
+pub mod icons;
+pub mod list_dialog;
+pub mod motion;
+pub mod overlays;
+
+pub use controls::{
+    BadgeTone, ButtonVariant, ControlSize, ui_app_icon_tile, ui_avatar, ui_avatar_tinted, ui_badge,
+    ui_badge_reactive, ui_button, ui_card, ui_email_cta_button, ui_empty_state, ui_icon_button,
+    ui_icon_pack_tile, ui_inline_link, ui_input, ui_input_spellcheck, ui_mini_theme_preview,
+    ui_nav_row, ui_section_header, ui_select, ui_separator, ui_switch, ui_tab, ui_tabs,
+    ui_textarea, ui_theme_chip, ui_theme_family_preview, ui_unread_dot,
+};
+pub use feedback::{CueKind, StudioCues};
+pub use glass::{floating_popup_style, opaque_canvas, shell_rail_surface};
+pub use icons::{UiIcon, brand_mark, dynamic_icon, icon, icon_in_pack};
+pub use list_dialog::{
+    BACKDROP_TEST_ID, DialogPlacement, PALETTE_TOP_OFFSET, PALETTE_WIDTH, dialog_card,
+    dismissible_dialog, list_dialog_lazy, style_command,
+};
+pub use motion::{
+    BASE_MS, FAST_MS, ICON_PRESS_SCALE, INSTANT_MS, PRESS_SCALE, SLOW_MS,
+    animate_structural_layout, structural_spring, with_press_motion, with_row_motion,
+};
+pub use nsh_ui;
+pub use overlays::{
+    ToastController, ToastItem, ui_context_menu, ui_hover_card, ui_menu, ui_menu_item,
+    ui_menu_separator, ui_popover, ui_sheet, ui_submenu, ui_tooltip,
+};

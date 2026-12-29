@@ -1,0 +1,51 @@
+[package]
+name = "ecclesiamail-packs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Signed .expack verification, OS-sandboxed IPC framing, and standalone out-of-process pack transports"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ecclesiamail-pack-aster"
+path = "src/bin/ecclesiamail_pack_aster.rs"
+
+[[bin]]
+name = "ecclesiamail-pack-tuta"
+path = "src/bin/ecclesiamail_pack_tuta.rs"
+
+[[bin]]
+name = "ecclesiamail-pack-arti"
+path = "src/bin/ecclesiamail_pack_arti.rs"
+
+[dependencies]
+ecclesiamail-platform.workspace = true
+
+aes.workspace = true
+argon2.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+ctr.workspace = true
+ed25519-dalek.workspace = true
+fips203.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

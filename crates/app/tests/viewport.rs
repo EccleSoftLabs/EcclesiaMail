@@ -1,0 +1,96 @@
+//! Headless integration tests for the Pure-Rust Dual-Mode Email Viewport (Mode A `NativeGrid` <->
+//! Mode B `EditorialReader`), `d`-key surface toggle, UTS #39 Punycode homograph warning banner,
+//! Privacy Shield OHTTP blind image loading, anchored URL safety hover pill + phishing
+//! confirmation interstitial, RFC 8058 One-Click Unsubscribe, and `Ctrl+U` Raw Source Inspector.
+
+use std::time::Duration;
+
+use nsh_core::geometry::{px, size};
+use nsh_core::platform::{Languages, Locale};
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+
+fn start_desktop() -> Headless {
+    let mut config = EngineConfig::new(ecclesiamail_app::root());
+    config.viewport = size(px(1280.0), px(800.0));
+    let locale = Locale::parse("en").expect("valid locale");
+    config.environment.locale = locale;
+    config.environment.locale_settings.languages = Languages::one(locale);
+    Headless::start(config).expect("headless engine starts")
+}
+
+#[test]
+fn mode_a_to_mode_b_editorial_and_ohttp_blind_image_load() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("Welcome to EcclesiaMail")?;
+
+    // Verify stacked conversation view (3 messages) and quiet Privacy Shield summary.
+    assert!(app.screen().shows("3 messages in conversation"));
+    assert!(app.screen().shows("Protected - Blocked 2 trackers"));
+
+    // Expanding Privacy details reveals SPF/DKIM/DMARC/BIMI verdicts and plain-language explainer.
+    app.press("id:privacy-shield-toggle-btn")?;
+    app.wait_for("SPF: Pass")?;
+    assert!(app.screen().shows("How this works"));
+
+    // One-click private image load flips held images to loaded.
+    app.press("id:ohttp-load-images-btn")?;
+    app.wait_for("Images loaded privately")?;
+
+    // Switch to Mode B Editorial Reader (`680pt` `text_view`) with Newsreader font selector.
+    app.press("Editorial Reader")?;
+    app.wait_for("Newsreader")?;
+    app.wait_for("Text size: 16pt")?;
+
+    // Distinct font-size buttons adjust scale cleanly.
+    app.press("id:editorial-font-increase-btn")?;
+    app.wait_for("Text size: 18pt")?;
+    app.press("id:editorial-font-decrease-btn")?;
+    app.wait_for("Text size: 16pt")?;
+
+    // Switch back to Mode A Structured View.
+    app.press("Structured View")?;
+    app.wait_for("SPF: Pass")?;
+
+    // Inspect raw message source & authentication headers (`Ctrl+U` button).
+    app.press("id:viewport-raw-source-btn")?;
+    app.wait_for("Show original")?;
+    app.wait_for("text:/Authentication-Results:/")?;
+    app.press("Close")?;
+    app.wait_for_gone("text:/Authentication-Results:/", Duration::from_secs(2))?;
+
+    // Send an inline quick reply right from the reading pane.
+    app.type_text("id:inline-reply-input", "Looks great, thank you!")?;
+    app.press("id:inline-reply-send-btn")?;
+    app.wait_for("4 messages in conversation")?;
+    Ok(())
+}
+
+#[test]
+fn surface_toggle_homograph_banner_url_pill_and_phishing_interstitial() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("Welcome to EcclesiaMail")?;
+
+    // Toggle per-message surface between Dark canvas and Light canvas (`d` / button).
+    assert!(app.screen().shows("Dark canvas"));
+    app.press("id:surface-toggle-btn")?;
+    app.wait_for("Light canvas")?;
+
+    // Newsletter exposes RFC 8058 One-Click Unsubscribe button.
+    app.press("Designing calm long-form email typography at 680pt")?;
+    app.wait_for("One-Click Unsubscribe")?;
+
+    // Select the lookalike Punycode alert thread and verify UTS #39 Homograph Warning Banner.
+    app.press("Action needed: verify lookalike domain alert")?;
+    app.wait_for("Potential lookalike domain detected: xn--pypal-4ve.com")?;
+
+    // Inspect the lookalike URL to populate the anchored URL safety hover pill.
+    app.press("text:https://paypal.com/verify")?;
+    app.wait_for("Lookalike domain warning")?;
+    assert!(app.screen().shows("https://xn--pypal-4ve.com/verify"));
+
+    // Pressing "Open link" on a lookalike domain MUST trigger the high-friction phishing modal!
+    app.press("id:url-hover-open-btn")?;
+    app.wait_for("Confirm opening suspicious link")?;
+    Ok(())
+}

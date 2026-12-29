@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.ecclesiamail.app</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>EcclesiaMail</name>
+  <summary>Sovereign local-first email, calendar, and contacts workspace</summary>
+  <developer id="com.ecclesoftlabs">
+    <name>EccleSoft Labs</name>
+  </developer>
+  <description>
+    <p>
+      EcclesiaMail is a fast, local-first native email, calendar, and contacts workspace written
+      entirely in Rust with native OS views and zero embedded WebViews.
+    </p>
+    <p>
+      Your device remains the single source of truth with full-vault encryption at rest,
+      Oblivious HTTP tracking-shield image fetching, universal protocol support (JMAP, IMAP4rev2,
+      SMTP, POP3, CalDAV, CardDAV, and direct encrypted providers), and lossless .mbox/.eml export.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/EccleSoftLabs/EcclesiaMail</url>
+  <url type="bugtracker">https://github.com/EccleSoftLabs/EcclesiaMail/issues</url>
+  <url type="vcs-browser">https://github.com/EccleSoftLabs/EcclesiaMail</url>
+  <launchable type="desktop-id">com.ecclesiamail.app.desktop</launchable>
+  <provides>
+    <binary>ecclesiamail</binary>
+    <mediatype>x-scheme-handler/mailto</mediatype>
+    <mediatype>message/rfc822</mediatype>
+    <mediatype>application/mbox</mediatype>
+    <mediatype>text/calendar</mediatype>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>Email</category>
+    <category>Calendar</category>
+    <category>Office</category>
+  </categories>
+  <keywords>
+    <keyword>email</keyword>
+    <keyword>mail</keyword>
+    <keyword>jmap</keyword>
+    <keyword>imap</keyword>
+    <keyword>calendar</keyword>
+    <keyword>contacts</keyword>
+    <keyword>privacy</keyword>
+  </keywords>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+  <supports>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-22">
+      <description>
+        <p>Initial release of EcclesiaMail native desktop workspace.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,11 @@
+# Studio Charcoal: low-glare graphite surfaces accented with warm amber studio highlights.
+hue = 82
+chroma = 0.14
+tint = 0.35
+
+[dark]
+background = "oklch(0.185 0.005 82)"
+card = "oklch(0.220 0.006 82)"
+popover = "oklch(0.240 0.006 82)"
+sidebar = "oklch(0.175 0.005 82)"
+canvas = "oklch(0.165 0.004 82)"

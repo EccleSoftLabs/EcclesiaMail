@@ -1,0 +1,706 @@
+//! Rapid Triage controls: Stream Tabs (*All*, *VIP*, *Needs Reply*, *Newsletters*, *Receipts*,
+//! *Team*) with smooth fading overflow + quick menu, live encrypted search + filter chips + recent
+//! searches, contextual multi-select bulk action bar, compact triage toolbar (with Snooze, Move
+//! to, Spam/Not spam, and singular/plural counts), and the first-contact **Sender Gate** view.
+
+pub mod keymap;
+pub mod palette;
+pub mod thread_list;
+
+use ecclesiamail_core::{MailboxRole, SenderDecision, StreamCategory};
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use nsh_core::{FadingEdge, ScrollbarSetting};
+
+use crate::state::{AppStore, ReadingPaneLayout};
+use crate::triage::keymap::{CommandAction, execute_command};
+use crate::triage::thread_list::thread_list_view;
+use crate::ui::{
+    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button, ui_card,
+    ui_empty_state, ui_icon_button, ui_input, ui_menu, ui_menu_item, ui_separator, ui_tab, ui_tabs,
+    ui_tooltip,
+};
+
+/// Ordered Stream Tabs displayed across the thread-list header.
+const STREAMS: [(StreamCategory, &str); 6] = [
+    (StreamCategory::All, "stream.all"),
+    (StreamCategory::Vip, "stream.vip"),
+    (StreamCategory::NeedsReply, "stream.needs_reply"),
+    (StreamCategory::Newsletters, "stream.newsletters"),
+    (StreamCategory::Receipts, "stream.receipts"),
+    (StreamCategory::Team, "stream.team"),
+];
+
+/// Renders the middle triage pane containing the encrypted search box, fast filter chips, Stream
+/// Tabs strip with overflow menu, contextual bulk action bar, compact triage action toolbar, and
+/// 120Hz virtualized thread list.
+pub fn triage_column(store: AppStore, search_ref: ElementRef) -> impl IntoElement {
+    let initial_mount = stored(true);
+    effect(move || {
+        let _ = store.search_query.get();
+        let _ = store.active_stream.get();
+        let _ = store.active_mailbox.get();
+        let _ = store.active_account_id.get();
+        let _ = store.search_filter_unread.get();
+        let _ = store.search_filter_has_attachment.get();
+        let _ = store.active_custom_folder.get();
+        if initial_mount.with(|first| {
+            let was = *first;
+            *first = false;
+            was
+        }) {
+            return;
+        }
+        store.reload_threads();
+    });
+
+    let is_side_by_side = computed(move || {
+        store.window_width.get() >= 900.0
+            && store.reading_pane_layout.get() == ReadingPaneLayout::Right
+    });
+    let is_bottom_split = computed(move || {
+        store.window_width.get() >= 900.0
+            && store.reading_pane_layout.get() == ReadingPaneLayout::Bottom
+    });
+
+    view()
+        .test_id("triage-column")
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .h_full()
+        .w(move || -> Length {
+            if is_side_by_side.get() {
+                px(store.list_pane_width.get().clamp(260.0, 520.0)).into()
+            } else {
+                relative(1.0).into()
+            }
+        })
+        .style_when(is_side_by_side, |s| {
+            s.flex_shrink(0.0)
+                .min_w(px(260.0))
+                .max_w(px(520.0))
+                .border_e(px(1.0))
+                .border_e_color(move || theme().border)
+        })
+        .style_when(move || !is_side_by_side.get(), |s| s.flex_1().w_full())
+        .style_when(is_bottom_split, |s| {
+            s.border_b_1().border_color(move || theme().border)
+        })
+        .bg(move || theme().background)
+        .child(
+            view()
+                .p_3()
+                .gap_2()
+                .min_w(px(0.0))
+                .child(search_bar_row(store, search_ref))
+                .child(filter_chips_strip(store))
+                .child(when(
+                    move || store.compiled_nl_query.with(Option::is_some),
+                    move || {
+                        ui_badge(
+                            move || {
+                                let q = store.compiled_nl_query.get().unwrap_or_default();
+                                SharedString::from(t!("triage.nl_compiled", query = q.as_ref()))
+                            },
+                            BadgeTone::Encrypted,
+                            Some(UiIcon::Sparkles),
+                        )
+                    },
+                ))
+                .child(stream_tabs_bar(store))
+                .child(when(
+                    move || !store.multi_selected.with(|s| s.is_empty()),
+                    move || bulk_selection_bar(store),
+                ))
+                .child(triage_toolbar_row(store)),
+        )
+        .child(ui_separator())
+        .child(thread_list_view(store))
+        .child(when(
+            move || !store.tip_dismissed.get(),
+            move || {
+                view()
+                    .test_id("coach-tip-bar")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(move || theme().muted.opacity(0.45))
+                    .border_t_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        text(move || t!("triage.coach_tip"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        ui_icon_button(
+                            UiIcon::Close,
+                            move || Some(SharedString::from(t!("triage.dismiss_tip"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || store.dismiss_coach_tip(),
+                        )
+                        .test_id("dismiss-coach-tip-btn"),
+                    )
+            },
+        ))
+}
+
+fn search_bar_row(store: AppStore, search_ref: ElementRef) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_w(px(0.0))
+        .child(
+            ui_input(
+                store.search_query,
+                move || SharedString::from(t!("triage.search_placeholder")),
+                ControlSize::Sm,
+            )
+            .test_id("vault-search-input")
+            .element_ref(&search_ref)
+            .on_submit(move |submitted: &str| {
+                store.record_recent_search(submitted);
+            })
+            .flex_1()
+            .min_w(px(0.0)),
+        )
+        .child(when(
+            move || !store.search_query.with(String::is_empty),
+            move || {
+                ui_icon_button(
+                    UiIcon::Close,
+                    move || Some(SharedString::from(t!("triage.clear_search"))),
+                    ControlSize::Sm,
+                    || false,
+                    move || {
+                        let prev = store.search_query.get_untracked();
+                        if prev.trim().len() >= 2 {
+                            store.record_recent_search(&prev);
+                        }
+                        store.search_query.set(String::new());
+                    },
+                )
+                .test_id("clear-search-btn")
+            },
+        ))
+        .child(ui_icon_button(
+            UiIcon::Command,
+            move || Some(SharedString::from(t!("command.palette"))),
+            ControlSize::Sm,
+            move || store.palette_open.get(),
+            move || store.open_palette(),
+        ))
+}
+
+fn filter_chips_strip(store: AppStore) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .min_w(px(0.0))
+        .child(
+            when(
+                move || store.search_filter_unread.get(),
+                move || {
+                    ui_button(
+                        move || SharedString::from(t!("triage.filter_unread")),
+                        ButtonVariant::Primary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Check),
+                        move || store.search_filter_unread.set(false),
+                    )
+                    .test_id("filter-unread-chip")
+                },
+            )
+            .otherwise(move || {
+                ui_button(
+                    move || SharedString::from(t!("triage.filter_unread")),
+                    ButtonVariant::Outline,
+                    ControlSize::Sm,
+                    Some(UiIcon::Mail),
+                    move || store.search_filter_unread.set(true),
+                )
+                .test_id("filter-unread-chip")
+            }),
+        )
+        .child(
+            when(
+                move || store.search_filter_has_attachment.get(),
+                move || {
+                    ui_button(
+                        move || SharedString::from(t!("triage.filter_attachments")),
+                        ButtonVariant::Primary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Check),
+                        move || store.search_filter_has_attachment.set(false),
+                    )
+                    .test_id("filter-attachments-chip")
+                },
+            )
+            .otherwise(move || {
+                ui_button(
+                    move || SharedString::from(t!("triage.filter_attachments")),
+                    ButtonVariant::Outline,
+                    ControlSize::Sm,
+                    Some(UiIcon::Paperclip),
+                    move || store.search_filter_has_attachment.set(true),
+                )
+                .test_id("filter-attachments-chip")
+            }),
+        )
+        .child(when(
+            move || {
+                store.search_query.with(String::is_empty)
+                    && !store.recent_searches.with(Vec::is_empty)
+            },
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .min_w(px(0.0))
+                    .child(each(
+                        store.recent_searches,
+                        |q| q.to_string(),
+                        move |q_sig, _| {
+                            ui_button(
+                                move || q_sig.get(),
+                                ButtonVariant::Ghost,
+                                ControlSize::Sm,
+                                Some(UiIcon::Clock),
+                                move || {
+                                    store.search_query.set(q_sig.get_untracked().to_string());
+                                },
+                            )
+                        },
+                    ))
+            },
+        ))
+}
+
+fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
+    let more_trigger = view()
+        .test_id("more-streams-btn")
+        .w(px(26.0))
+        .h(px(26.0))
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .label(move || SharedString::from(t!("triage.more_streams")))
+        .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .tooltip(ui_tooltip(move || {
+            SharedString::from(t!("triage.more_streams"))
+        }))
+        .child(icon(UiIcon::MoreHorizontal, 14.0, move || {
+            theme().foreground
+        }));
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(ScrollbarSetting::Hidden)
+                .flex_1()
+                .min_w(px(0.0))
+                .fading_edge_length(move || FadingEdge::both(px(18.0)))
+                .child(ui_tabs().children(STREAMS.iter().map(|&(stream, key)| {
+                    ui_tab(
+                        move || SharedString::from(t!(key)),
+                        move || store.active_stream.get() == stream,
+                        move || store.active_stream.set(stream),
+                    )
+                    .px_2p5()
+                }))),
+        )
+        .child(
+            ui_menu(more_trigger).children(STREAMS.iter().map(|&(stream, key)| {
+                ui_menu_item(
+                    move || SharedString::from(t!(key)),
+                    Some(UiIcon::Tag),
+                    None,
+                    move || store.active_stream.set(stream),
+                )
+            })),
+        )
+}
+
+fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .min_w(px(0.0))
+        .child(
+            text(move || {
+                let count = store.threads.with(Vec::len);
+                if count == 1 {
+                    t!("triage.threads_count_one")
+                } else {
+                    t!("triage.threads_count", count = count.to_string())
+                }
+            })
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.0))
+                .child(
+                    ui_icon_button(
+                        UiIcon::CheckSquare,
+                        move || {
+                            Some(SharedString::from(t!(
+                                "triage.selected_count",
+                                count = store.multi_selected.with(|s| s.len()).to_string()
+                            )))
+                        },
+                        ControlSize::Sm,
+                        move || !store.multi_selected.with(|s| s.is_empty()),
+                        move || store.toggle_multi_select_current(),
+                    )
+                    .test_id("toolbar-select-btn"),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Archive,
+                        move || Some(SharedString::from(t!("command.archive"))),
+                        ControlSize::Sm,
+                        || false,
+                        move || execute_command(store, CommandAction::Archive),
+                    )
+                    .test_id("toolbar-archive-btn"),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Clock,
+                        move || Some(SharedString::from(t!("triage.snooze"))),
+                        ControlSize::Sm,
+                        move || store.snooze_picker_open.get(),
+                        move || execute_command(store, CommandAction::Snooze),
+                    )
+                    .test_id("toolbar-snooze-btn"),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Folder,
+                        move || Some(SharedString::from(t!("triage.move_to"))),
+                        ControlSize::Sm,
+                        move || store.move_to_open.get(),
+                        move || execute_command(store, CommandAction::MoveToFolder),
+                    )
+                    .test_id("toolbar-move-btn"),
+                )
+                .child(
+                    when(
+                        move || store.active_mailbox.get() == MailboxRole::Spam,
+                        move || {
+                            ui_button(
+                                move || SharedString::from(t!("triage.not_spam")),
+                                ButtonVariant::Secondary,
+                                ControlSize::Sm,
+                                Some(UiIcon::ShieldCheck),
+                                move || store.mark_not_spam_selected(),
+                            )
+                            .test_id("toolbar-not-spam-btn")
+                        },
+                    )
+                    .otherwise(move || {
+                        ui_icon_button(
+                            UiIcon::AlertOctagon,
+                            move || Some(SharedString::from(t!("triage.report_spam"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || execute_command(store, CommandAction::ReportSpam),
+                        )
+                        .test_id("toolbar-spam-btn")
+                    }),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Trash,
+                        move || Some(SharedString::from(t!("command.delete"))),
+                        ControlSize::Sm,
+                        || false,
+                        move || execute_command(store, CommandAction::Trash),
+                    )
+                    .test_id("toolbar-trash-btn"),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Undo,
+                        move || Some(SharedString::from(t!("command.undo"))),
+                        ControlSize::Sm,
+                        || false,
+                        move || execute_command(store, CommandAction::Undo),
+                    )
+                    .test_id("toolbar-undo-btn"),
+                )
+                .child(
+                    ui_icon_button(
+                        UiIcon::Refresh,
+                        move || Some(SharedString::from(t!("command.check_mail"))),
+                        ControlSize::Sm,
+                        || false,
+                        move || execute_command(store, CommandAction::CheckMail),
+                    )
+                    .test_id("toolbar-sync-btn"),
+                ),
+        )
+}
+
+fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("bulk-selection-bar")
+        .w_full()
+        .min_w(px(0.0))
+        .px_2p5()
+        .py_1p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_1p5()
+        .rounded(px(6.0))
+        .bg(move || theme().accent)
+        .child(
+            text(move || {
+                t!(
+                    "triage.selected_count",
+                    count = store.multi_selected.with(|s| s.len()).to_string()
+                )
+            })
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .tabular_nums()
+            .text_color(move || theme().accent_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.0))
+                .child(
+                    ui_button(
+                        move || SharedString::from(t!("triage.bulk_archive")),
+                        ButtonVariant::Secondary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Archive),
+                        move || store.move_selected_thread(MailboxRole::Archive),
+                    )
+                    .test_id("bulk-archive-btn"),
+                )
+                .child(
+                    ui_button(
+                        move || SharedString::from(t!("triage.bulk_read")),
+                        ButtonVariant::Outline,
+                        ControlSize::Sm,
+                        Some(UiIcon::MailOpen),
+                        move || store.toggle_read_selected(),
+                    )
+                    .test_id("bulk-read-btn"),
+                )
+                .child(
+                    ui_button(
+                        move || SharedString::from(t!("triage.bulk_trash")),
+                        ButtonVariant::Danger,
+                        ControlSize::Sm,
+                        Some(UiIcon::Trash),
+                        move || store.move_selected_thread(MailboxRole::Trash),
+                    )
+                    .test_id("bulk-trash-btn"),
+                )
+                .child(ui_icon_button(
+                    UiIcon::Close,
+                    move || Some(SharedString::from(t!("triage.clear_selection"))),
+                    ControlSize::Sm,
+                    || false,
+                    move || store.clear_multi_select(),
+                )),
+        )
+}
+
+/// Renders the lazy-loaded **Sender Gate** first-contact screening view wired directly to
+/// [`ecclesiamail_store::VaultPool::set_sender_decision`].
+pub fn sender_gate_view(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("sender-gate-view")
+        .flex_1()
+        .min_w(px(0.0))
+        .bg(move || theme().background)
+        .p_6()
+        .gap_4()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .gap_1()
+                        .min_w(px(0.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .min_w(px(0.0))
+                                .child(icon(UiIcon::Shield, 18.0, move || theme().primary))
+                                .child(
+                                    text(move || t!("sender_gate.title"))
+                                        .role(AccessibilityRole::Header)
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            text(move || t!("sender_gate.subtitle"))
+                                .text_sm()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(ui_badge(
+                    move || {
+                        SharedString::from(t!(
+                            "sender_gate.pending_count",
+                            count = store.sender_gate_queue.with(Vec::len).to_string()
+                        ))
+                    },
+                    BadgeTone::Warning,
+                    Some(UiIcon::ShieldAlert),
+                )),
+        )
+        .child(ui_separator())
+        .child(
+            when(
+                move || store.sender_gate_queue.with(Vec::is_empty),
+                move || {
+                    ui_empty_state(
+                        UiIcon::ShieldCheck,
+                        move || SharedString::from(t!("sender_gate.title")),
+                        move || SharedString::from(t!("sender_gate.empty")),
+                    )
+                },
+            )
+            .otherwise(move || {
+                scroll().flex_1().child(view().gap_3().child(each(
+                    store.sender_gate_queue,
+                    |item| item.email.clone(),
+                    move |item, _| {
+                        let email_allow = item.get_untracked().email;
+                        let email_feed = email_allow.clone();
+                        let email_block = email_allow.clone();
+                        ui_card()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        view()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(move || item.get().display_name)
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().card_foreground),
+                                            )
+                                            .child(
+                                                text(move || item.get().email)
+                                                    .text_xs()
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                text(move || item.get().sample_subject)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(move || item.get().sample_snippet)
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .min_w(px(0.0))
+                                    .child(ui_button(
+                                        move || SharedString::from(t!("sender_gate.allow")),
+                                        ButtonVariant::Primary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::UserCheck),
+                                        move || {
+                                            store.decide_sender_gate(
+                                                &email_allow,
+                                                SenderDecision::Allowed,
+                                            );
+                                        },
+                                    ))
+                                    .child(ui_button(
+                                        move || {
+                                            SharedString::from(t!("sender_gate.reading_stream"))
+                                        },
+                                        ButtonVariant::Secondary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::BookOpen),
+                                        move || {
+                                            store.decide_sender_gate(
+                                                &email_feed,
+                                                SenderDecision::Feed,
+                                            );
+                                        },
+                                    ))
+                                    .child(ui_button(
+                                        move || SharedString::from(t!("sender_gate.block")),
+                                        ButtonVariant::Danger,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::UserX),
+                                        move || {
+                                            store.decide_sender_gate(
+                                                &email_block,
+                                                SenderDecision::Blocked,
+                                            );
+                                        },
+                                    )),
+                            )
+                    },
+                )))
+            }),
+        )
+}

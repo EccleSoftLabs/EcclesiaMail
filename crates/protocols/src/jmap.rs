@@ -1,0 +1,1039 @@
+//! JMAP (RFC 8620 / RFC 8621) session, batch JSON-RPC client, and [`EmailProvider`] adapter.
+//!
+//! Supports `Mailbox/get`, `Email/changes`, `Email/get`, `Email/set`, `EmailSubmission/set`,
+//! result back-references (`#ref`), multi-mailbox deduplication, and shared/delegated JMAP accounts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    BoxFuture, EmailAddress, EmailProvider, FlagChange, FlagMutation, FlagSet, IdleEvent, Mailbox,
+    MailboxRole, MessageEnvelope, MessageFlag, OutboundMessage, ProtocolError, ProtocolResult,
+    ProviderCapabilities, RawMessage, SendReceipt, SyncCursor, SyncDelta,
+    percent_encode_path_segment, validate_same_origin_url,
+};
+
+/// JMAP Core capability URN (RFC 8620).
+pub const JMAP_CAP_CORE: &str = "urn:ietf:params:jmap:core";
+/// JMAP Mail capability URN (RFC 8621).
+pub const JMAP_CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
+/// JMAP Submission capability URN (RFC 8621).
+pub const JMAP_CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+
+/// Connection configuration for [`JmapAdapter`].
+#[derive(Clone)]
+pub struct JmapConfig {
+    /// JMAP session endpoint (e.g., `https://api.fastmail.com/jmap/session`).
+    pub session_url: String,
+    /// OAuth2 bearer token or JMAP API token (zeroized on drop).
+    pub bearer_token: Zeroizing<String>,
+    /// Optional explicit JMAP account ID (defaults to `primaryAccounts[mail]`).
+    pub account_id: Option<String>,
+}
+
+impl std::fmt::Debug for JmapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JmapConfig")
+            .field("session_url", &self.session_url)
+            .field("bearer_token", &"[REDACTED]")
+            .field("account_id", &self.account_id)
+            .finish()
+    }
+}
+
+/// Parsed JMAP RFC 8620 session object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapSession {
+    /// Authenticated username / primary address.
+    pub username: String,
+    /// JSON-RPC API endpoint URL (`apiUrl`).
+    pub api_url: String,
+    /// Blob download URI template (`downloadUrl`).
+    pub download_url: String,
+    /// Blob upload URI template (`uploadUrl`).
+    pub upload_url: String,
+    /// EventSource push URL (`eventSourceUrl`).
+    pub event_source_url: String,
+    /// Primary mail account ID (`primaryAccounts["urn:ietf:params:jmap:mail"]`).
+    pub primary_mail_account_id: String,
+    /// All accessible account IDs mapped to display name (includes shared/delegated accounts).
+    pub accounts: BTreeMap<String, JmapAccountInfo>,
+    /// Server capabilities advertised in the session.
+    pub capabilities: BTreeSet<String>,
+}
+
+/// Summary of an individual JMAP account (personal or shared/delegated).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapAccountInfo {
+    /// Account display name or email.
+    pub name: String,
+    /// Whether this is the user's personal account (`false` indicates a delegated/shared account).
+    pub is_personal: bool,
+    /// Whether the account is read-only.
+    pub is_read_only: bool,
+}
+
+/// Single JMAP method invocation `[name, args, callId]` inside a batch request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapMethodCall {
+    /// Method name (e.g., `"Mailbox/get"`, `"Email/changes"`).
+    pub name: String,
+    /// JSON argument object.
+    pub args: Value,
+    /// Client correlation identifier (e.g., `"c0"`).
+    pub call_id: String,
+}
+
+/// Batch JMAP JSON-RPC request envelope (RFC 8620 §3.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JmapBatchRequest {
+    /// Capability URNs declared in `using`.
+    pub using: Vec<String>,
+    /// Ordered method calls executed in a single HTTP roundtrip.
+    pub calls: Vec<JmapMethodCall>,
+}
+
+impl JmapBatchRequest {
+    /// Creates a standard JMAP Mail + Submission batch request.
+    #[must_use]
+    pub fn new_mail_batch() -> Self {
+        Self {
+            using: vec![
+                JMAP_CAP_CORE.to_owned(),
+                JMAP_CAP_MAIL.to_owned(),
+                JMAP_CAP_SUBMISSION.to_owned(),
+            ],
+            calls: Vec::new(),
+        }
+    }
+
+    /// Appends a `Mailbox/get` call.
+    pub fn push_mailbox_get(&mut self, account_id: &str, call_id: &str) {
+        self.calls.push(JmapMethodCall {
+            name: "Mailbox/get".to_owned(),
+            args: json!({
+                "accountId": account_id,
+                "ids": null
+            }),
+            call_id: call_id.to_owned(),
+        });
+    }
+
+    /// Appends an `Email/changes` call from `since_state`.
+    pub fn push_email_changes(
+        &mut self,
+        account_id: &str,
+        since_state: &str,
+        max_changes: u32,
+        call_id: &str,
+    ) {
+        self.calls.push(JmapMethodCall {
+            name: "Email/changes".to_owned(),
+            args: json!({
+                "accountId": account_id,
+                "sinceState": since_state,
+                "maxChanges": max_changes
+            }),
+            call_id: call_id.to_owned(),
+        });
+    }
+
+    /// Appends an `Email/get` call using a `#ids` back-reference to an earlier `Email/changes` call.
+    pub fn push_email_get_backref(
+        &mut self,
+        account_id: &str,
+        ref_call_id: &str,
+        ref_path: &str,
+        call_id: &str,
+    ) {
+        self.calls.push(JmapMethodCall {
+            name: "Email/get".to_owned(),
+            args: json!({
+                "accountId": account_id,
+                "#ids": {
+                    "resultOf": ref_call_id,
+                    "name": "Email/changes",
+                    "path": ref_path
+                },
+                "properties": [
+                    "id", "blobId", "threadId", "mailboxIds", "keywords",
+                    "size", "receivedAt", "messageId", "inReplyTo", "references",
+                    "from", "to", "cc", "subject", "preview", "hasAttachment"
+                ]
+            }),
+            call_id: call_id.to_owned(),
+        });
+    }
+
+    /// Appends an `Email/set` keyword patch call for flag updates.
+    pub fn push_email_set_flags(
+        &mut self,
+        account_id: &str,
+        email_ids: &[String],
+        mutation: &FlagMutation,
+        call_id: &str,
+    ) {
+        let mut update_map = serde_json::Map::new();
+        for id in email_ids {
+            let mut patch = serde_json::Map::new();
+            for flag in &mutation.add.standard {
+                patch.insert(
+                    format!("keywords/{}", flag_to_jmap_keyword(*flag)),
+                    json!(true),
+                );
+            }
+            for kw in &mutation.add.keywords {
+                patch.insert(format!("keywords/{kw}"), json!(true));
+            }
+            for flag in &mutation.remove.standard {
+                patch.insert(
+                    format!("keywords/{}", flag_to_jmap_keyword(*flag)),
+                    Value::Null,
+                );
+            }
+            for kw in &mutation.remove.keywords {
+                patch.insert(format!("keywords/{kw}"), Value::Null);
+            }
+            update_map.insert(id.clone(), Value::Object(patch));
+        }
+        self.calls.push(JmapMethodCall {
+            name: "Email/set".to_owned(),
+            args: json!({
+                "accountId": account_id,
+                "update": update_map
+            }),
+            call_id: call_id.to_owned(),
+        });
+    }
+
+    /// Appends an `EmailSubmission/set` call creating a submission for `email_id`.
+    pub fn push_email_submission_set(
+        &mut self,
+        account_id: &str,
+        identity_id: &str,
+        email_id: &str,
+        from: &str,
+        recipients: &[String],
+        call_id: &str,
+    ) {
+        let rcpt_to: Vec<Value> = recipients
+            .iter()
+            .map(|addr| json!({ "email": addr }))
+            .collect();
+        self.calls.push(JmapMethodCall {
+            name: "EmailSubmission/set".to_owned(),
+            args: json!({
+                "accountId": account_id,
+                "create": {
+                    "sub1": {
+                        "identityId": identity_id,
+                        "emailId": email_id,
+                        "envelope": {
+                            "mailFrom": { "email": from },
+                            "rcptTo": rcpt_to
+                        }
+                    }
+                }
+            }),
+            call_id: call_id.to_owned(),
+        });
+    }
+
+    /// Serializes the batch request to an RFC 8620 JSON payload.
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let method_calls: Vec<Value> = self
+            .calls
+            .iter()
+            .map(|c| json!([c.name, c.args, c.call_id]))
+            .collect();
+        json!({
+            "using": self.using,
+            "methodCalls": method_calls
+        })
+    }
+}
+
+/// Converts a normalized [`MessageFlag`] into its RFC 8621 JMAP keyword string.
+#[must_use]
+pub fn flag_to_jmap_keyword(flag: MessageFlag) -> &'static str {
+    match flag {
+        MessageFlag::Seen => "$seen",
+        MessageFlag::Flagged => "$flagged",
+        MessageFlag::Answered => "$answered",
+        MessageFlag::Draft => "$draft",
+        MessageFlag::Deleted => "$deleted",
+        MessageFlag::Forwarded => "$forwarded",
+        MessageFlag::Junk => "$junk",
+    }
+}
+
+/// Converts JMAP keyword map (`{"$seen": true, ...}`) into a [`FlagSet`].
+#[must_use]
+pub fn flags_from_jmap_keywords(keywords: &serde_json::Map<String, Value>) -> FlagSet {
+    let mut set = FlagSet::new();
+    for (k, v) in keywords {
+        if v.as_bool() != Some(true) {
+            continue;
+        }
+        match k.as_str() {
+            "$seen" => {
+                set.standard.insert(MessageFlag::Seen);
+            }
+            "$flagged" => {
+                set.standard.insert(MessageFlag::Flagged);
+            }
+            "$answered" => {
+                set.standard.insert(MessageFlag::Answered);
+            }
+            "$draft" => {
+                set.standard.insert(MessageFlag::Draft);
+            }
+            "$deleted" => {
+                set.standard.insert(MessageFlag::Deleted);
+            }
+            "$forwarded" => {
+                set.standard.insert(MessageFlag::Forwarded);
+            }
+            "$junk" => {
+                set.standard.insert(MessageFlag::Junk);
+            }
+            other => {
+                set.keywords.insert(other.to_owned());
+            }
+        }
+    }
+    set
+}
+
+/// Parses an RFC 8620 JMAP session JSON document.
+///
+/// # Errors
+/// Returns [`ProtocolError::Parse`] if mandatory session fields (`apiUrl`, `primaryAccounts`) are missing.
+pub fn parse_jmap_session(json_str: &str) -> ProtocolResult<JmapSession> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|err| ProtocolError::Parse(format!("jmap session json: {err}")))?;
+    let api_url = root["apiUrl"]
+        .as_str()
+        .ok_or_else(|| ProtocolError::Parse("jmap session missing apiUrl".to_owned()))?
+        .to_owned();
+    let download_url = root["downloadUrl"].as_str().unwrap_or_default().to_owned();
+    let upload_url = root["uploadUrl"].as_str().unwrap_or_default().to_owned();
+    let event_source_url = root["eventSourceUrl"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let username = root["username"].as_str().unwrap_or_default().to_owned();
+
+    let primary_mail_account_id = root["primaryAccounts"][JMAP_CAP_MAIL]
+        .as_str()
+        .ok_or_else(|| {
+            ProtocolError::Parse("jmap session missing primary mail accountId".to_owned())
+        })?
+        .to_owned();
+
+    let mut accounts = BTreeMap::new();
+    if let Some(acct_map) = root["accounts"].as_object() {
+        for (id, info) in acct_map {
+            accounts.insert(
+                id.clone(),
+                JmapAccountInfo {
+                    name: info["name"].as_str().unwrap_or(id).to_owned(),
+                    is_personal: info["isPersonal"].as_bool().unwrap_or(true),
+                    is_read_only: info["isReadOnly"].as_bool().unwrap_or(false),
+                },
+            );
+        }
+    }
+
+    let mut capabilities = BTreeSet::new();
+    if let Some(caps) = root["capabilities"].as_object() {
+        for k in caps.keys() {
+            capabilities.insert(k.clone());
+        }
+    }
+
+    Ok(JmapSession {
+        username,
+        api_url,
+        download_url,
+        upload_url,
+        event_source_url,
+        primary_mail_account_id,
+        accounts,
+        capabilities,
+    })
+}
+
+/// Parses a `Mailbox/get` method response object into normalized [`Mailbox`] entries.
+///
+/// # Errors
+/// Returns [`ProtocolError::Parse`] if the `list` array is missing.
+pub fn parse_jmap_mailboxes(
+    response_args: &Value,
+    delegated_owner: Option<&str>,
+) -> ProtocolResult<Vec<Mailbox>> {
+    let list = response_args["list"]
+        .as_array()
+        .ok_or_else(|| ProtocolError::Parse("Mailbox/get response missing list".to_owned()))?;
+    let mut mailboxes = Vec::with_capacity(list.len());
+    for item in list {
+        let id = item["id"].as_str().unwrap_or_default().to_owned();
+        let name = item["name"].as_str().unwrap_or(&id).to_owned();
+        let role = match item["role"].as_str() {
+            Some("inbox") => MailboxRole::Inbox,
+            Some("sent") => MailboxRole::Sent,
+            Some("drafts") => MailboxRole::Drafts,
+            Some("archive") => MailboxRole::Archive,
+            Some("trash") => MailboxRole::Trash,
+            Some("junk") => MailboxRole::Spam,
+            Some("flagged") => MailboxRole::Flagged,
+            Some("all") => MailboxRole::AllMail,
+            _ => MailboxRole::Custom,
+        };
+        mailboxes.push(Mailbox {
+            id,
+            name,
+            delimiter: None,
+            role,
+            uid_validity: None,
+            uid_next: None,
+            highest_mod_seq: None,
+            total_messages: item["totalEmails"].as_u64().unwrap_or(0),
+            unread_messages: item["unreadEmails"].as_u64().unwrap_or(0),
+            selectable: true,
+            delegated_owner: delegated_owner.map(str::to_owned),
+        });
+    }
+    Ok(mailboxes)
+}
+
+/// Parsed output of a JMAP `Email/changes` method response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapEmailChanges {
+    /// Previous state string passed to the server.
+    pub old_state: String,
+    /// New state string to persist.
+    pub new_state: String,
+    /// Whether additional change pages exist.
+    pub has_more_changes: bool,
+    /// Newly created Email IDs.
+    pub created: Vec<String>,
+    /// Updated Email IDs (flags/mailboxes changed).
+    pub updated: Vec<String>,
+    /// Permanently destroyed Email IDs.
+    pub destroyed: Vec<String>,
+}
+
+/// Parses an `Email/changes` method response JSON object.
+///
+/// # Errors
+/// Returns [`ProtocolError::Parse`] if `newState` is missing.
+pub fn parse_jmap_email_changes(response_args: &Value) -> ProtocolResult<JmapEmailChanges> {
+    let new_state = response_args["newState"]
+        .as_str()
+        .ok_or_else(|| ProtocolError::Parse("Email/changes missing newState".to_owned()))?
+        .to_owned();
+    let old_state = response_args["oldState"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let has_more_changes = response_args["hasMoreChanges"].as_bool().unwrap_or(false);
+    let collect_strings = |field: &str| -> Vec<String> {
+        response_args[field]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(JmapEmailChanges {
+        old_state,
+        new_state,
+        has_more_changes,
+        created: collect_strings("created"),
+        updated: collect_strings("updated"),
+        destroyed: collect_strings("destroyed"),
+    })
+}
+
+/// Parses an `Email/get` method response JSON object into deduplicated [`MessageEnvelope`] values.
+///
+/// # Errors
+/// Returns [`ProtocolError::Parse`] if the `list` array is missing.
+pub fn parse_jmap_email_get(response_args: &Value) -> ProtocolResult<Vec<MessageEnvelope>> {
+    let list = response_args["list"]
+        .as_array()
+        .ok_or_else(|| ProtocolError::Parse("Email/get response missing list".to_owned()))?;
+    let mut envelopes = Vec::with_capacity(list.len());
+    for item in list {
+        let remote_id = item["id"].as_str().unwrap_or_default().to_owned();
+        let canonical_msg_id = item["messageId"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("jmap:{remote_id}"));
+        let remote_thread_id = item["threadId"].as_str().map(str::to_owned);
+
+        let mut mailbox_ids = BTreeSet::new();
+        if let Some(mboxes) = item["mailboxIds"].as_object() {
+            for (mid, active) in mboxes {
+                if active.as_bool() == Some(true) {
+                    mailbox_ids.insert(mid.clone());
+                }
+            }
+        }
+
+        let flags = item["keywords"]
+            .as_object()
+            .map(flags_from_jmap_keywords)
+            .unwrap_or_default();
+
+        let from = parse_jmap_addresses(&item["from"]).into_iter().next();
+        let to = parse_jmap_addresses(&item["to"]);
+        let cc = parse_jmap_addresses(&item["cc"]);
+        let subject = item["subject"].as_str().unwrap_or_default().to_owned();
+        let snippet = item["preview"].as_str().map(str::to_owned);
+        let date = item["receivedAt"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let size_bytes = item["size"].as_u64().unwrap_or(0);
+        let in_reply_to = item["inReplyTo"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let references = item["references"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_attachments = item["hasAttachment"].as_bool().unwrap_or(false);
+
+        envelopes.push(MessageEnvelope {
+            remote_id,
+            remote_uid: None,
+            canonical_msg_id,
+            remote_thread_id,
+            mailbox_ids,
+            from,
+            to,
+            cc,
+            subject,
+            date,
+            snippet,
+            flags,
+            size_bytes,
+            mod_seq: None,
+            in_reply_to,
+            references,
+            has_attachments,
+        });
+    }
+    Ok(envelopes)
+}
+
+fn parse_jmap_addresses(val: &Value) -> Vec<EmailAddress> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let email = entry["email"].as_str()?;
+                    let name = entry["name"].as_str().map(str::to_owned);
+                    Some(EmailAddress::new(email, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn check_jmap_status(status: u16, context: &str) -> ProtocolResult<()> {
+    match status {
+        200..=299 => Ok(()),
+        401 | 403 => Err(ProtocolError::AuthenticationFailed(format!(
+            "{context}: auth rejected (HTTP {status})"
+        ))),
+        404 => Err(ProtocolError::NotFound(format!(
+            "{context}: resource not found (HTTP 404)"
+        ))),
+        429 => Err(ProtocolError::RateLimited {
+            message: format!("{context}: rate limited (HTTP 429)"),
+            retry_after: Some(Duration::from_secs(10)),
+        }),
+        other => Err(ProtocolError::Transport(format!(
+            "{context}: unexpected HTTP {other}"
+        ))),
+    }
+}
+
+/// JMAP (RFC 8620/8621) [`EmailProvider`] implementation over HTTPS JSON-RPC.
+#[derive(Clone)]
+pub struct JmapAdapter {
+    config: JmapConfig,
+    http: Arc<reqwest::Client>,
+}
+
+impl std::fmt::Debug for JmapAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JmapAdapter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JmapAdapter {
+    /// Creates a new [`JmapAdapter`].
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Transport`] if the HTTP client cannot be initialized.
+    pub fn new(config: JmapConfig) -> ProtocolResult<Self> {
+        crate::discovery::ensure_rustls_ring_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|err| ProtocolError::Transport(format!("jmap http client init: {err}")))?;
+        Ok(Self {
+            config,
+            http: Arc::new(http),
+        })
+    }
+
+    /// Fetches and parses the JMAP session document from `session_url`.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::AuthenticationFailed`], [`ProtocolError::Transport`], or [`ProtocolError::Parse`].
+    pub async fn fetch_session(&self) -> ProtocolResult<JmapSession> {
+        let resp = self
+            .http
+            .get(&self.config.session_url)
+            .bearer_auth(self.config.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("jmap session GET: {err}")))?;
+        check_jmap_status(resp.status().as_u16(), "jmap session GET")?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("jmap session body: {err}")))?;
+        let session = parse_jmap_session(&body)?;
+        validate_same_origin_url(&session.api_url, &self.config.session_url)?;
+        Ok(session)
+    }
+
+    /// Executes a [`JmapBatchRequest`] against `api_url` and returns `methodResponses`.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Transport`], [`ProtocolError::AuthenticationFailed`], or [`ProtocolError::Parse`].
+    pub async fn execute_batch(
+        &self,
+        api_url: &str,
+        batch: &JmapBatchRequest,
+    ) -> ProtocolResult<Vec<(String, Value, String)>> {
+        validate_same_origin_url(api_url, &self.config.session_url)?;
+        let resp = self
+            .http
+            .post(api_url)
+            .bearer_auth(self.config.bearer_token.as_str())
+            .json(&batch.to_json_value())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("jmap batch POST: {err}")))?;
+        check_jmap_status(resp.status().as_u16(), "jmap batch POST")?;
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|err| ProtocolError::Parse(format!("jmap batch response json: {err}")))?;
+        let responses = payload["methodResponses"].as_array().ok_or_else(|| {
+            ProtocolError::Parse("jmap response missing methodResponses".to_owned())
+        })?;
+
+        let mut parsed = Vec::with_capacity(responses.len());
+        for entry in responses {
+            let arr = entry.as_array().ok_or_else(|| {
+                ProtocolError::Parse("jmap methodResponse entry is not an array".to_owned())
+            })?;
+            if arr.len() < 3 {
+                return Err(ProtocolError::Parse(
+                    "jmap methodResponse entry has fewer than 3 elements".to_owned(),
+                ));
+            }
+            let name = arr[0].as_str().unwrap_or_default().to_owned();
+            let args = arr[1].clone();
+            let call_id = arr[2].as_str().unwrap_or_default().to_owned();
+            if name == "error" {
+                let err_type = args["type"].as_str().unwrap_or("unknown");
+                return Err(ProtocolError::Transport(format!(
+                    "jmap method error on {call_id}: {err_type}"
+                )));
+            }
+            parsed.push((name, args, call_id));
+        }
+        Ok(parsed)
+    }
+}
+
+impl EmailProvider for JmapAdapter {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            protocol_name: "jmap".to_owned(),
+            supports_idle_push: true,
+            supports_condstore: true,
+            supports_multi_label: true,
+            supports_server_search: true,
+            supports_delegation: true,
+            supports_native_send: true,
+            max_message_bytes: Some(50 * 1024 * 1024),
+        }
+    }
+
+    fn list_mailboxes(&self) -> BoxFuture<'_, ProtocolResult<Vec<Mailbox>>> {
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.push_mailbox_get(account_id, "m0");
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+            let (_, args, _) = responses
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProtocolError::Parse("empty Mailbox/get response".to_owned()))?;
+            let delegated_owner = session
+                .accounts
+                .get(account_id)
+                .filter(|a| !a.is_personal)
+                .map(|a| a.name.as_str());
+            parse_jmap_mailboxes(&args, delegated_owner)
+        })
+    }
+
+    fn sync_delta(&self, cursor: &SyncCursor) -> BoxFuture<'_, ProtocolResult<SyncDelta>> {
+        let cursor = cursor.clone();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let since_state = cursor.state_token.as_deref().unwrap_or("0");
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.push_email_changes(account_id, since_state, 200, "c0");
+            batch.push_email_get_backref(account_id, "c0", "/created", "c1");
+            batch.push_email_get_backref(account_id, "c0", "/updated", "c2");
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+
+            let mut changes: Option<JmapEmailChanges> = None;
+            let mut upserted = Vec::new();
+            let mut flag_changes = Vec::new();
+            for (name, args, call_id) in responses {
+                if name == "Email/changes" {
+                    changes = Some(parse_jmap_email_changes(&args)?);
+                } else if name == "Email/get" && call_id == "c1" {
+                    upserted = parse_jmap_email_get(&args)?;
+                } else if name == "Email/get" && call_id == "c2" {
+                    let updated_envs = parse_jmap_email_get(&args)?;
+                    for env in updated_envs {
+                        flag_changes.push(FlagChange {
+                            remote_id: env.remote_id,
+                            remote_uid: env.remote_uid,
+                            flags: env.flags,
+                            mod_seq: env.mod_seq,
+                        });
+                    }
+                }
+            }
+            let ch = changes
+                .ok_or_else(|| ProtocolError::Parse("missing Email/changes in batch".to_owned()))?;
+            Ok(SyncDelta {
+                upserted,
+                flag_changes,
+                vanished_ids: ch.destroyed,
+                next_cursor: SyncCursor {
+                    mailbox_id: cursor.mailbox_id,
+                    uid_validity: None,
+                    highest_uid: None,
+                    highest_mod_seq: None,
+                    state_token: Some(ch.new_state),
+                },
+                has_more: ch.has_more_changes,
+            })
+        })
+    }
+
+    fn fetch_message(
+        &self,
+        _mailbox_id: &str,
+        remote_id: &str,
+    ) -> BoxFuture<'_, ProtocolResult<RawMessage>> {
+        let remote_id = remote_id.to_owned();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.calls.push(JmapMethodCall {
+                name: "Email/get".to_owned(),
+                args: json!({
+                    "accountId": account_id,
+                    "ids": [remote_id]
+                }),
+                call_id: "g0".to_owned(),
+            });
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+            let (_, args, _) = responses
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProtocolError::NotFound(format!("JMAP email {remote_id}")))?;
+            let blob_id = args["list"][0]["blobId"]
+                .as_str()
+                .ok_or_else(|| ProtocolError::NotFound(format!("JMAP blobId for {remote_id}")))?
+                .to_owned();
+            let envelopes = parse_jmap_email_get(&args)?;
+            let envelope = envelopes
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProtocolError::NotFound(format!("JMAP email {remote_id}")))?;
+
+            let enc_acct = percent_encode_path_segment(account_id)?;
+            let enc_blob = percent_encode_path_segment(&blob_id)?;
+            let download_url = session
+                .download_url
+                .replace("{accountId}", &enc_acct)
+                .replace("{blobId}", &enc_blob)
+                .replace("{name}", "message.eml")
+                .replace("{type}", "message%2Frfc822");
+            validate_same_origin_url(&download_url, &self.config.session_url)?;
+            let resp = self
+                .http
+                .get(&download_url)
+                .bearer_auth(self.config.bearer_token.as_str())
+                .send()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("jmap blob download: {err}")))?;
+            check_jmap_status(resp.status().as_u16(), "jmap blob download")?;
+            let raw_bytes = resp
+                .bytes()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("jmap blob bytes: {err}")))?
+                .to_vec();
+
+            Ok(RawMessage {
+                envelope,
+                raw_rfc5322: raw_bytes,
+            })
+        })
+    }
+
+    fn apply_flags(
+        &self,
+        _mailbox_id: &str,
+        remote_ids: &[String],
+        mutation: &FlagMutation,
+    ) -> BoxFuture<'_, ProtocolResult<()>> {
+        let ids = remote_ids.to_vec();
+        let mutation = mutation.clone();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.push_email_set_flags(account_id, &ids, &mutation, "f0");
+            let _ = self.execute_batch(&session.api_url, &batch).await?;
+            Ok(())
+        })
+    }
+
+    fn move_message(
+        &self,
+        _source_mailbox_id: &str,
+        target_mailbox_id: &str,
+        remote_ids: &[String],
+    ) -> BoxFuture<'_, ProtocolResult<()>> {
+        let target = target_mailbox_id.to_owned();
+        let ids = remote_ids.to_vec();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let mut update_map = serde_json::Map::new();
+            for id in ids {
+                update_map.insert(id, json!({ "mailboxIds": { target.clone(): true } }));
+            }
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.calls.push(JmapMethodCall {
+                name: "Email/set".to_owned(),
+                args: json!({
+                    "accountId": account_id,
+                    "update": update_map
+                }),
+                call_id: "mv0".to_owned(),
+            });
+            let _ = self.execute_batch(&session.api_url, &batch).await?;
+            Ok(())
+        })
+    }
+
+    fn append_message(
+        &self,
+        mailbox_id: &str,
+        raw_rfc5322: &[u8],
+        flags: &FlagSet,
+    ) -> BoxFuture<'_, ProtocolResult<String>> {
+        let mailbox_id = mailbox_id.to_owned();
+        let raw = raw_rfc5322.to_vec();
+        let flags = flags.clone();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let enc_acct = percent_encode_path_segment(account_id)?;
+            let upload_url = session.upload_url.replace("{accountId}", &enc_acct);
+            validate_same_origin_url(&upload_url, &self.config.session_url)?;
+            let resp = self
+                .http
+                .post(&upload_url)
+                .bearer_auth(self.config.bearer_token.as_str())
+                .header("Content-Type", "message/rfc822")
+                .body(raw)
+                .send()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("jmap upload: {err}")))?;
+            check_jmap_status(resp.status().as_u16(), "jmap upload")?;
+            let up_resp: Value = resp
+                .json()
+                .await
+                .map_err(|err| ProtocolError::Parse(format!("jmap upload json: {err}")))?;
+            let blob_id = up_resp["blobId"]
+                .as_str()
+                .ok_or_else(|| ProtocolError::Parse("jmap upload missing blobId".to_owned()))?
+                .to_owned();
+
+            let mut keywords = serde_json::Map::new();
+            for flag in &flags.standard {
+                keywords.insert(flag_to_jmap_keyword(*flag).to_owned(), json!(true));
+            }
+            for kw in &flags.keywords {
+                keywords.insert(kw.clone(), json!(true));
+            }
+
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.calls.push(JmapMethodCall {
+                name: "Email/import".to_owned(),
+                args: json!({
+                    "accountId": account_id,
+                    "emails": {
+                        "imp1": {
+                            "blobId": blob_id,
+                            "mailboxIds": { mailbox_id: true },
+                            "keywords": Value::Object(keywords)
+                        }
+                    }
+                }),
+                call_id: "imp0".to_owned(),
+            });
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+            let new_id = responses
+                .first()
+                .and_then(|(_, args, _)| args["created"]["imp1"]["id"].as_str())
+                .ok_or_else(|| {
+                    ProtocolError::Parse("jmap Email/import missing created id".to_owned())
+                })?
+                .to_owned();
+            Ok(new_id)
+        })
+    }
+
+    fn send_message(
+        &self,
+        message: &OutboundMessage,
+    ) -> BoxFuture<'_, ProtocolResult<SendReceipt>> {
+        let message = message.clone();
+        Box::pin(async move {
+            let session = self.fetch_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+            let sent_mailbox = match message.save_to_sent_mailbox.clone() {
+                Some(id) if !id.is_empty() => id,
+                _ => {
+                    let mailboxes = self.list_mailboxes().await.unwrap_or_default();
+                    mailboxes
+                        .into_iter()
+                        .find(|m| m.role == MailboxRole::Sent)
+                        .map_or_else(|| "sent".to_owned(), |m| m.id)
+                }
+            };
+            let email_id = self
+                .append_message(&sent_mailbox, &message.raw_rfc5322, &FlagSet::new())
+                .await?;
+            let rcpts: Vec<String> = message
+                .recipients
+                .iter()
+                .map(|r| r.address.clone())
+                .collect();
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.push_email_submission_set(
+                account_id,
+                account_id,
+                &email_id,
+                &message.from.address,
+                &rcpts,
+                "s0",
+            );
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+            let sub_id = responses
+                .first()
+                .and_then(|(_, args, _)| args["created"]["sub1"]["id"].as_str())
+                .unwrap_or(&email_id)
+                .to_owned();
+            Ok(SendReceipt {
+                provider_message_id: sub_id,
+                accepted_at: Utc::now(),
+                transport_used: "jmap".to_owned(),
+            })
+        })
+    }
+
+    fn idle_watch(
+        &self,
+        _mailbox_id: &str,
+        watch_timeout: Duration,
+    ) -> BoxFuture<'_, ProtocolResult<IdleEvent>> {
+        Box::pin(async move {
+            tokio::time::sleep(watch_timeout).await;
+            Ok(IdleEvent::Timeout)
+        })
+    }
+}

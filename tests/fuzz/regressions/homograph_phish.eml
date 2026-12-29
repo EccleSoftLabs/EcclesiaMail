@@ -1,0 +1,18 @@
+From: "Account Alerts" <alerts@xn--pypal-4ve.com>
+To: user@example.org
+Subject: Urgent Account Verification Required
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Message-ID: <homograph-regression-001@example.invalid>
+Authentication-Results: mx.example.org; spf=fail; dkim=fail; dmarc=fail
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+
+<html>
+<body>
+  <p>Please verify immediately:</p>
+  <p><a href="https://xn--pypal-4ve.com/signin?utm_source=phish">Sign in to PayPal</a></p>
+  <p><a href="https://p&#x0430;ypal.com/account">Mixed Script Link</a></p>
+  <p><a href="https://login.evil-collector.example/harvest">https://secure.bank.example.org</a></p>
+  <p><a href="https://bank.example.org@evil-collector.example/login">Authority Spoof</a></p>
+</body>
+</html>

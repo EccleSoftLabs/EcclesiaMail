@@ -1,0 +1,23 @@
+{
+  "name": "EcclesiaMail",
+  "id": "com.ecclesiamail.app",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "rust": "../crates/app",
+  "root": "App",
+  "capabilities": {
+    "openUrl": true,
+    "clipboard": true,
+    "windows": {
+      "kinds": [
+        "normal",
+        "dialog"
+      ]
+    }
+  },
+  "dependencies": {
+    "nsh-ui": "^0.2.0",
+    "kubai-icons-nsh": "^0.39.0"
+  }
+}

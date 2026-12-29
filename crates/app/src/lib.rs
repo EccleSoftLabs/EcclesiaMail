@@ -1,0 +1,137 @@
+//! Pure-Rust NSH root application component and design system for EcclesiaMail.
+//!
+//! `app/nsh.json` mounts [`App`] directly as native OS views without a JavaScript runtime or
+//! embedded WebViews. The desktop entry point (`src/main.rs`) and headless integration tests start
+//! it via [`root`].
+
+pub mod app_icon;
+pub mod calendar_ui;
+pub mod cli_ipc;
+pub mod collab_ui;
+pub mod composer;
+pub mod dossier_ui;
+pub mod i18n;
+pub mod onboarding;
+pub mod persistence;
+pub mod rules_ui;
+pub mod settings_window;
+pub mod shell;
+pub mod state;
+pub mod theme;
+pub mod triage;
+pub mod ui;
+pub mod viewport;
+pub mod views_extra;
+
+use std::cell::Cell;
+
+use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::Root;
+use nsh_core::element::desktop::{
+    OpenChange, current_window, on_last_window_closed, quit, set_quit_mode,
+    window as desktop_window,
+};
+use nsh_core::prelude::*;
+
+use crate::shell::workspace_shell;
+use crate::state::AppStore;
+
+/// Application identifier matching `app/nsh.json` (`"id"`).
+pub const APP_ID: &str = "com.ecclesiamail.app";
+
+/// Registers the pure-Rust NSH UI module declared in `app/nsh.json`.
+#[native_module("ecclesiamail/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+/// Root NSH application component mounting EcclesiaMail's pure-Rust workspace shell.
+#[component]
+pub fn App() -> impl IntoElement {
+    log::debug!("ecclesiamail: building root pure-Rust NSH workspace");
+    let store = AppStore::new();
+    provide_context(store);
+
+    // NSH 0.10 Window Model v2 keeps the host window invisible; desktop builds declare their
+    // primary top-level window explicitly so it opens visibly with a hidden OS title bar,
+    // persisted placement, embedded Win32 icon, and clean last-window quit lifecycle.
+    if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
+        set_quit_mode(QuitMode::LastWindowClosed);
+        on_last_window_closed(quit);
+        let main_closed = Cell::new(false);
+        let saved_placement = store.saved_window_placement();
+        let initial_size = saved_placement
+            .as_ref()
+            .map_or(size(px(1280.0), px(800.0)), |p| {
+                size(
+                    px(p.bounds.size.width.0.clamp(800.0, 3840.0)),
+                    px(p.bounds.size.height.0.clamp(560.0, 2160.0)),
+                )
+            });
+        return desktop_window()
+            .id("main")
+            .title("EcclesiaMail".to_owned())
+            .default_size(initial_size)
+            .restore_bounds(true)
+            .on_open_change(move |event: &OpenChange| {
+                if !event.open && !main_closed.replace(true) {
+                    quit();
+                }
+            })
+            .content(move || {
+                provide_context(store);
+                let win = current_window();
+                let mut attrs = WindowAttributes::default();
+                let mut title_bar = TitleBarOptions::default();
+                title_bar.style = TitleBarStyle::Hidden;
+                attrs.title_bar = Some(title_bar);
+                win.set(attrs);
+                if let Some(saved) = saved_placement {
+                    win.set_placement(saved);
+                }
+                crate::app_icon::apply_process_icon(store.app_icon.get_untracked());
+
+                effect(move || {
+                    if let Some(state) = win.state() {
+                        let width = state.placement.bounds.size.width.0;
+                        if width > 0.0 {
+                            store.window_width.set(width);
+                        }
+                        store.save_window_placement(state.placement);
+                    }
+                    store.process_pending_launch_intents();
+                });
+
+                let win_ready = current_window();
+                let window_ready = computed(move || win_ready.state().is_some());
+                effect(move || {
+                    if window_ready.get() {
+                        crate::app_icon::refresh_open_window_icons();
+                    }
+                    ecclesiamail_platform::notifications::update_taskbar_unread_badge(
+                        store.inbox_unread_count.get(),
+                    );
+                });
+
+                workspace_shell(store)
+            })
+            .into_element();
+    }
+
+    effect(move || {
+        ecclesiamail_platform::notifications::update_taskbar_unread_badge(
+            store.inbox_unread_count.get(),
+        );
+    });
+
+    workspace_shell(store).into_element()
+}
+
+/// Builds the configured NSH [`Root`] with translations, OKLCH tokens, and appearance polarity.
+#[must_use]
+pub fn root() -> Root {
+    Root::of::<App>()
+        .translations(i18n::translations())
+        .tokens(theme::default_tokens())
+        .appearance(theme::default_appearance())
+}

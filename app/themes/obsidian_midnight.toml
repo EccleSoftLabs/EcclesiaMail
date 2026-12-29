@@ -1,0 +1,11 @@
+# Obsidian Midnight: default dark studio palette with deep slate surfaces and refined indigo accents.
+hue = 258
+chroma = 0.16
+tint = 0.55
+
+[dark]
+background = "oklch(0.165 0.010 258)"
+card = "oklch(0.200 0.012 258)"
+popover = "oklch(0.220 0.014 258)"
+sidebar = "oklch(0.190 0.011 258)"
+canvas = "oklch(0.155 0.008 258)"

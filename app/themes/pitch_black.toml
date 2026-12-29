@@ -1,0 +1,12 @@
+# Pitch Black: true OLED black shell with crisp cobalt accents and clear elevation borders.
+hue = 252
+chroma = 0.17
+tint = 0.15
+
+[dark]
+background = "oklch(0.000 0.000 0)"
+card = "oklch(0.120 0.005 252)"
+popover = "oklch(0.150 0.006 252)"
+sidebar = "oklch(0.080 0.004 252)"
+canvas = "oklch(0.060 0.002 252)"
+border = "oklch(0.320 0.008 252)"

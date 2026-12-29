@@ -1,0 +1,12 @@
+# Paper Minimal: pure achromatic cotton paper and charcoal ink with zero chromatic tint.
+hue = 0
+chroma = 0.0
+tint = 0.0
+
+[light]
+primary = "oklch(0.240 0.000 0)"
+sidebar-primary = "oklch(0.240 0.000 0)"
+
+[dark]
+primary = "oklch(0.920 0.000 0)"
+sidebar-primary = "oklch(0.920 0.000 0)"

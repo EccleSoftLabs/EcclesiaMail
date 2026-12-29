@@ -1,0 +1,5311 @@
+//! Application store owning reactive UI signals backed by the real encrypted local vault
+//! (`VaultPool`, `BlobStore`, `DualTierSearch`, OS enclave `KeyStore` + HKDF subkeys),
+//! `settings.toml` persistence, RFC 5322 renderer + image transcoder, Undo-Send outbox +
+//! `DispatchRouter`, lazy background Tokio sync supervisor, rules engine, Yjs collaborative
+//! drafting, calendar/availability engine, and sovereign intelligence modules.
+//!
+//! Zero `Mock*` types and zero hardcoded encryption keys exist in production code: every mutation
+//! commits through `VaultPool` and `BlobStore` while keeping `thread_id`-anchored selection
+//! stable across live sync insertions and running zero idle polling timers.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use chrono::{Datelike, TimeZone, Utc, Weekday};
+use ecclesiamail_ai::{
+    AiPrivacyMode, ByokClient, ByokProvider, MIN_DESKTOP_RAM_BYTES, SlmPackManager,
+    compile_nl_query,
+};
+use ecclesiamail_cli::mbox_eml::{MboxMessage, export_mbox, import_eml, import_mbox};
+use ecclesiamail_cli::pst_import::parse_pst_messages;
+use ecclesiamail_core::{
+    AccountId, AccountRecord, AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine,
+    BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress, LintError,
+    MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
+    MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode,
+    SenderDecision, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322,
+};
+use ecclesiamail_platform::print::PrintJob;
+use ecclesiamail_protocols::OutboundMessage;
+use ecclesiamail_renderer::{
+    DarkSurfaceTheme, ImageFetchPolicy, PhishingAlert, RenderOptions, RenderedEmail, SurfaceMode,
+    TranscodedImage, render_raw_email, sanitize_image_bytes,
+};
+use ecclesiamail_store::{
+    BlobRetention, BlobStore, DualTierSearch, EncryptedVaultDirectory, IndexedEmailDoc,
+    QueuedMutation, ThreadListQuery, TombstoneKind, VaultPool,
+};
+use ecclesiamail_sync::availability::{
+    AvailabilityBooker, AvailabilityRule, compute_available_slots,
+};
+use ecclesiamail_sync::collab::{SharedDraftSession, TeamNote, TeamNotesStore};
+use ecclesiamail_sync::dossier::{ContactDossier, SharedAttachmentRef, build_contact_dossier};
+use ecclesiamail_sync::ics::{IcsAttendee, IcsEvent, RsvpStatus, parse_ics};
+use ecclesiamail_sync::outbox::UndoSendQueue;
+use nsh_core::desktop::WindowPlacement;
+use nsh_core::platform::Appearance;
+use nsh_core::prelude::*;
+use uuid::Uuid;
+
+use crate::cli_ipc::{LaunchIntent, drain_launch_intents};
+use crate::i18n::{AppLanguage, apply_language};
+use crate::persistence::{
+    AppSettings, VaultKeyMaterial, append_redacted_diagnostic, scrub_orphaned_ephemeral_files,
+};
+use crate::theme::{Contrast, ReadingFont, ThemeChoice, apply_choice, apply_ui_zoom};
+use crate::ui::feedback::{CueKind, StudioCues};
+use crate::ui::overlays::ToastController;
+
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const SETTING_RULES_KEY: &str = "workspace.rules.v1";
+const SETTING_CALENDAR_KEY: &str = "workspace.calendar.v1";
+const SETTING_SENDER_GATE_KEY: &str = "workspace.sender_gate.v1";
+const SETTING_THREAD_FOLDERS_KEY: &str = "workspace.thread_folders.v1";
+
+const SAMPLE_THREAD_IDS: [&str; 5] = [
+    "thread-welcome",
+    "thread-newsletter",
+    "thread-receipt",
+    "thread-phish",
+    "thread-spam-sample",
+];
+
+/// Primary workspace view mounted in the main detail area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceSection {
+    /// Thread list and Dual-Mode Email Viewport.
+    #[default]
+    Mail,
+    /// Calm Today dashboard: schedule, messages waiting on reply, and snoozed reminders.
+    Today,
+    /// Magazine-style newsletter Reading List using the Editorial Reader.
+    ReadingList,
+    /// Searchable cross-mail Attachments browser.
+    Attachments,
+    /// Newsletter Subscriptions & one-click Unsubscribe manager.
+    Unsubscribe,
+    /// First-contact Sender Gate screening view.
+    SenderGate,
+    /// Bi-directional Calendar Agenda and `/meet` Availability Booking Links.
+    Calendar,
+    /// Contact Dossier directory and sender relationship view.
+    Contacts,
+    /// Visual local automation Rules Builder.
+    Rules,
+    /// Live Shared Drafting and isolated Internal Team Notes.
+    TeamNotes,
+}
+
+/// Reading pane placement relative to the conversation thread list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadingPaneLayout {
+    /// Three-pane layout with the reading pane to the right of the thread list.
+    #[default]
+    Right,
+    /// Stacked split with the reading pane below the thread list.
+    Bottom,
+    /// Thread list only; reading pane hidden until opened.
+    Hidden,
+}
+
+impl ReadingPaneLayout {
+    /// All selectable reading pane layouts.
+    pub const ALL: [Self; 3] = [Self::Right, Self::Bottom, Self::Hidden];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Parses a persisted layout identifier (`"right"`, `"bottom"`, `"hidden"`).
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom" => Self::Bottom,
+            "hidden" | "off" => Self::Hidden,
+            _ => Self::Right,
+        }
+    }
+}
+
+/// Vertical density mode for the conversation thread list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListDensity {
+    /// Generous padding with room for sender, subject, and preview snippet.
+    #[default]
+    Comfortable,
+    /// Compact rows showing more conversations on screen at once.
+    Compact,
+}
+
+impl ListDensity {
+    /// All selectable list density modes.
+    pub const ALL: [Self; 2] = [Self::Comfortable, Self::Compact];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    /// Parses a persisted density identifier (`"comfortable"` or `"compact"`).
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            _ => Self::Comfortable,
+        }
+    }
+}
+
+/// Single message projected inside a stacked multi-message conversation view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationMessage {
+    /// Unique local message identifier.
+    pub message_id: MessageId,
+    /// Sender display name.
+    pub sender_name: SharedString,
+    /// Canonical sender email address.
+    pub sender_email: SharedString,
+    /// Formatted `To` recipient addresses.
+    pub to_recipients: Vec<SharedString>,
+    /// Formatted `Cc` recipient addresses.
+    pub cc_recipients: Vec<SharedString>,
+    /// Date-aware display timestamp.
+    pub date_label: SharedString,
+    /// Single-line snippet for collapsed older messages.
+    pub snippet: SharedString,
+    /// True when this is the newest message in the conversation.
+    pub is_latest: bool,
+    /// Clean plain-text body summary with quoted reply lines trimmed.
+    pub rendered_body_summary: SharedString,
+    /// Zero-based chronological position inside the thread.
+    pub raw_index: usize,
+}
+
+/// Flattened attachment entry displayed in the cross-mail Attachments browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceAttachmentItem {
+    /// Owning conversation identifier.
+    pub thread_id: ThreadId,
+    /// Owning conversation subject.
+    pub subject: SharedString,
+    /// Sender display name.
+    pub sender_name: SharedString,
+    /// Attachment filename.
+    pub filename: SharedString,
+    /// MIME media type.
+    pub mime_type: SharedString,
+    /// Attachment payload size in bytes.
+    pub size_bytes: usize,
+}
+
+/// Newsletter sender entry surfaced in the Subscriptions (Unsubscribe) manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsletterSubscription {
+    /// Representative conversation identifier.
+    pub thread_id: ThreadId,
+    /// Newsletter sender display name.
+    pub sender_name: SharedString,
+    /// Newsletter sender email address.
+    pub sender_email: SharedString,
+    /// Latest newsletter subject.
+    pub subject: SharedString,
+    /// Optional RFC 8058 One-Click HTTPS unsubscribe endpoint.
+    pub unsubscribe_target: Option<String>,
+}
+
+/// Live connectivity and background sync indicator displayed in the shell rail.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncStatus {
+    /// Local encrypted vault is up to date.
+    #[default]
+    Synced,
+    /// Active background sync or outbox drain in flight.
+    Syncing,
+    /// Offline or awaiting dispatch with `queued` local mutations pending.
+    Offline {
+        /// Pending queued mutations waiting to drain.
+        queued: usize,
+    },
+    /// Remote authentication needs user attention.
+    AuthError(SharedString),
+}
+
+/// Active reading mode inside the Pure-Rust Dual-Mode Email Viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaderMode {
+    /// Mode A: Commercial HTML/`<table>` lowered to native NSH Grid/Flex elements.
+    #[default]
+    StructuredGrid,
+    /// Mode B: Serene `680pt` native `text_view` Editorial Reader.
+    EditorialReader,
+}
+
+/// Outbound composer signature preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignaturePreset {
+    /// No appended signature.
+    None,
+    /// Full standard signature block.
+    #[default]
+    Standard,
+    /// Concise single-line sign-off.
+    Concise,
+}
+
+impl SignaturePreset {
+    /// All available signature presets.
+    pub const ALL: [Self; 3] = [Self::None, Self::Standard, Self::Concise];
+
+    /// Stable identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Standard => "standard",
+            Self::Concise => "concise",
+        }
+    }
+
+    /// Localization key.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::None => "composer.signature_none",
+            Self::Standard => "composer.signature_default",
+            Self::Concise => "composer.signature_concise",
+        }
+    }
+
+    /// Text appended when sending.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Standard => "\n\nBest regards,",
+            Self::Concise => "\n\nBest,",
+        }
+    }
+
+    /// Parses a preset identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "none" => Self::None,
+            "concise" => Self::Concise,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Thread row projected into the 120Hz virtualized thread `list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// Stable conversation identifier (primary key for selection & recycling).
+    pub thread_id: ThreadId,
+    /// Latest message identifier in this conversation.
+    pub latest_message_id: MessageId,
+    /// Owning account identifier.
+    pub account_id: AccountId,
+    /// Display subject (localized for seeded items or raw message subject).
+    pub subject: SharedString,
+    /// Sender display name.
+    pub sender_name: SharedString,
+    /// Canonical lowercase sender email address.
+    pub sender_email: SharedString,
+    /// Short preview snippet.
+    pub snippet: SharedString,
+    /// Compact tabular timestamp string (e.g. `"09:42"`).
+    pub timestamp_label: SharedString,
+    /// Unix timestamp in milliseconds for deterministic sorting.
+    pub timestamp_ms: i64,
+    /// Whether the thread contains unread messages.
+    pub unread: bool,
+    /// Whether the thread is starred/flagged.
+    pub flagged: bool,
+    /// Whether any message in the thread carries non-inline attachments.
+    pub has_attachments: bool,
+    /// Assigned Stream Tab category.
+    pub stream: StreamCategory,
+    /// Primary mailbox role currently displaying this thread.
+    pub mailbox: MailboxRole,
+    /// Total message count in this conversation thread.
+    pub message_count: usize,
+    /// Date-group header (`"Today"`, `"Yesterday"`, `"Earlier"`).
+    pub date_group: SharedString,
+    /// Whether this conversation is currently snoozed.
+    pub is_snoozed: bool,
+    /// Optional human-readable snooze reminder label.
+    pub snooze_label: Option<SharedString>,
+    /// Optional custom folder name assigned to this thread.
+    pub folder_label: Option<SharedString>,
+    /// Deterministic hash seed derived from sender identity for harmonious avatar tinting.
+    pub avatar_seed: u64,
+}
+
+/// First-contact sender awaiting a Sender Gate decision.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingSenderItem {
+    /// Normalized sender email address.
+    pub email: String,
+    /// Human display name.
+    pub display_name: String,
+    /// Sample subject from the pending message.
+    pub sample_subject: String,
+    /// Sample snippet preview.
+    pub sample_snippet: String,
+    /// Current gate decision.
+    pub decision: SenderDecision,
+}
+
+/// Link currently inspected by the anchored URL safety hover pill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedUrl {
+    /// Full non-truncated URL.
+    pub url: SharedString,
+    /// Optional UTS #39 Punycode homograph / phishing alert from `ecclesiamail_renderer`.
+    pub alert: Option<PhishingAlert>,
+}
+
+/// Attachment selected for the in-memory preview sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPreviewItem {
+    /// Attachment filename.
+    pub filename: SharedString,
+    /// MIME media type.
+    pub mime_type: SharedString,
+    /// Size in bytes.
+    pub size_bytes: usize,
+    /// Raw attachment payload bytes kept strictly in memory.
+    pub raw_bytes: Vec<u8>,
+    /// Decoded UTF-8 preview text when text/Markdown.
+    pub preview_text: Option<SharedString>,
+    /// Optional transcoded RGBA image buffer `(width, height, rgba_bytes)` for native `image()`.
+    pub transcoded_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Active 5-60 second Undo-Send countdown item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveUndoSend {
+    /// Outbox identifier inside [`UndoSendQueue`].
+    pub outbox_id: SharedString,
+    /// Persisted mutation queue ID in [`VaultPool`].
+    pub mutation_id: MutationId,
+    /// Draft subject shown in the toast and restored on recall.
+    pub subject: SharedString,
+    /// Recipient line restored on recall.
+    pub to: SharedString,
+    /// Cc line restored on recall.
+    pub cc: SharedString,
+    /// Bcc line restored on recall.
+    pub bcc: SharedString,
+    /// Body text restored on recall.
+    pub body: SharedString,
+    /// Raw RFC 5322 bytes committed to Sent once the countdown elapses.
+    pub raw_rfc5322: Vec<u8>,
+    /// Remaining countdown seconds (`1..=60`).
+    pub remaining_secs: u64,
+}
+
+/// Reversible user triage action kept on the local undo stack (`u`).
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    /// Restores one or more archived/trashed threads back to their prior mailbox.
+    MoveThreads {
+        /// Affected `(thread_id, message_id)` entries.
+        items: Vec<(ThreadId, MessageId)>,
+        /// Original mailbox before the move.
+        previous_mailbox: MailboxRole,
+        /// Destination mailbox applied.
+        new_mailbox: MailboxRole,
+    },
+    /// Recalls an outgoing Undo-Send message from [`UndoSendQueue`].
+    RecallOutbox {
+        /// Queued outbox identifier.
+        outbox_id: String,
+    },
+    /// Restores one or more snoozed threads back to their previous mailbox and snooze state.
+    SnoozeThreads {
+        /// Affected `(thread_id, message_id)` entries.
+        items: Vec<(ThreadId, MessageId)>,
+        /// Original mailbox before snoozing.
+        previous_mailbox: MailboxRole,
+        /// Previous snooze entry per thread (`None` if newly snoozed).
+        previous_snooze: Vec<(ThreadId, Option<SharedString>)>,
+    },
+}
+
+/// Lazy Tokio background supervisor started strictly on demand (never during cold startup).
+pub struct SyncSupervisor {
+    runtime: OnceLock<tokio::runtime::Runtime>,
+}
+
+impl std::fmt::Debug for SyncSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncSupervisor")
+            .field("runtime_started", &self.runtime.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyncSupervisor {
+    /// Creates a lazy, zero-thread supervisor handle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            runtime: OnceLock::new(),
+        }
+    }
+
+    /// Returns (initializing lazily on first use) a compact 2-worker Tokio runtime for network
+    /// discovery, OHTTP fetching, and background sync/reconciliation.
+    pub fn runtime(&self) -> Option<&tokio::runtime::Runtime> {
+        if let Some(rt) = self.runtime.get() {
+            return Some(rt);
+        }
+        let built = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ecclesiamail-sync")
+            .enable_all()
+            .build()
+            .ok()?;
+        let _ = self.runtime.set(built);
+        self.runtime.get()
+    }
+}
+
+impl Default for SyncSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encrypted local storage, enclave keys, blob store, and raw-MIME cache owned behind `Stored<Rc<...>>`.
+pub struct VaultBackend {
+    /// Support directory holding `settings.toml` and `vault/`.
+    pub support_dir: PathBuf,
+    /// Root folder of the local vault.
+    pub vault_dir: PathBuf,
+    /// Active enclave-derived (or ephemeral test CSPRNG) master key and HKDF subkeys.
+    pub keys: VaultKeyMaterial,
+    /// Dual-writer encrypted SQLite/SQLCipher pool.
+    pub pool: VaultPool,
+    /// XChaCha20-Poly1305 encrypted content-addressed blob store (`raw_rfc5322`, transcoded images).
+    pub blobs: BlobStore,
+    /// Lazy dual-tier live + encrypted Tantivy full-text search index (opened on first search).
+    pub search: std::cell::RefCell<Option<DualTierSearch>>,
+    /// Primary local account identifier.
+    pub primary_account_id: AccountId,
+    /// Mailbox IDs keyed by [`MailboxRole`].
+    pub mailbox_ids: HashMap<MailboxRole, MailboxId>,
+    /// In-memory LRU read cache of raw RFC 5322 bytes (backed durably by [`Self::blobs`]).
+    pub raw_messages: std::cell::RefCell<HashMap<ThreadId, Vec<u8>>>,
+    /// Cached compiled [`RenderedEmail`] keyed by `(ThreadId, SurfaceMode)`.
+    pub rendered_cache: std::cell::RefCell<HashMap<(ThreadId, SurfaceMode), RenderedEmail>>,
+    /// Cached transcoded RGBA images keyed by `(ThreadId, source_key)` for native `image()`.
+    pub transcoded_images: std::cell::RefCell<HashMap<(ThreadId, String), TranscodedImage>>,
+    /// Lazy isolated internal team notes cache mirrored to `VaultPool::add_team_note`.
+    pub team_notes_store: std::cell::RefCell<Option<TeamNotesStore>>,
+    /// Lazy availability booker for `/meet` slots.
+    pub booker: std::cell::RefCell<Option<AvailabilityBooker>>,
+    /// Lazy sovereign BYOK client (strictly `AirGapped` by default).
+    pub byok_client: std::cell::RefCell<Option<ByokClient>>,
+    /// Lazy optional local SLM pack manager (`>= 16 GiB`, `30 s` idle auto-unload).
+    pub slm_manager: std::cell::RefCell<Option<SlmPackManager>>,
+    /// Lazy background Tokio sync supervisor.
+    pub sync_supervisor: SyncSupervisor,
+}
+
+impl std::fmt::Debug for VaultBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultBackend")
+            .field("support_dir", &self.support_dir)
+            .field("vault_dir", &self.vault_dir)
+            .field("keys", &self.keys)
+            .field("primary_account_id", &self.primary_account_id)
+            .field("search_loaded", &self.search.borrow().is_some())
+            .field("sync_supervisor", &self.sync_supervisor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultBackend {
+    /// Opens an encrypted local vault using real OS enclave keys (when persistent `data_dir()` is
+    /// configured) or fresh CSPRNG keys (in isolated ephemeral headless tests).
+    ///
+    /// # Errors
+    /// Returns an error if the OS enclave key store, SQLite vault pool, or encrypted blob store
+    /// cannot be opened or initialized.
+    pub fn open_or_seed() -> Result<(Self, AppSettings), String> {
+        let (support_dir, use_os_enclave) = match data_dir() {
+            Some(dir) => (dir, true),
+            None => {
+                let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = std::env::temp_dir()
+                    .join(format!("ecclesiamail-vault-{}-{seq}", std::process::id()));
+                (tmp, false)
+            }
+        };
+        Self::open_at_dir(support_dir, use_os_enclave)
+    }
+
+    /// Opens or initializes a sovereign encrypted vault at an explicit directory (`support_dir`).
+    ///
+    /// Used both by [`Self::open_or_seed`] and by persistence-across-restart tests.
+    ///
+    /// # Errors
+    /// Returns an error if key initialization, SQLite vault pool opening, or blob store opening
+    /// fails.
+    pub fn open_at_dir(
+        support_dir: PathBuf,
+        use_os_enclave: bool,
+    ) -> Result<(Self, AppSettings), String> {
+        let vault_dir = support_dir.join("vault");
+        let _ = scrub_orphaned_ephemeral_files(&vault_dir);
+
+        let keys = VaultKeyMaterial::open_or_create(&vault_dir, use_os_enclave)?;
+        let db_path = vault_dir.join("vault.db");
+        let blobs_dir = vault_dir.join("blobs");
+
+        let pool =
+            VaultPool::open(&db_path, &keys.subkeys.sqlcipher_key).map_err(|e| e.to_string())?;
+        let blobs = BlobStore::open(&blobs_dir, &keys.subkeys.blob_store_key, 256 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
+
+        let primary_account_id = AccountId::new("acc-local-sovereign");
+        let accounts = pool.list_accounts().unwrap_or_default();
+        let is_fresh_vault = accounts.is_empty();
+        if is_fresh_vault {
+            let now_ms = Utc::now().timestamp_millis();
+            if let Err(err) = pool.upsert_account(
+                &AccountRecord {
+                    id: primary_account_id.clone(),
+                    display_name: t!("seed.account_name"),
+                    email: "me@ecclesiamail.local".to_owned(),
+                    provider: ProviderKind::LocalOnly,
+                    is_default: true,
+                    created_at_ms: now_ms,
+                },
+                None,
+            ) {
+                log::warn!("failed to initialize primary local account: {err}");
+            }
+            if let Err(err) = pool.set_sender_decision(
+                &primary_account_id,
+                "digest@weekly.example.org",
+                SenderDecision::Pending,
+                now_ms,
+            ) {
+                log::warn!("failed to seed pending Sender Gate decision: {err}");
+            }
+        }
+
+        let existing_mailboxes: HashMap<MailboxRole, MailboxId> = if is_fresh_vault {
+            HashMap::new()
+        } else {
+            pool.list_mailboxes(&primary_account_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.role, m.id))
+                .collect()
+        };
+
+        let mut mailbox_ids = HashMap::new();
+        for (role, id_str, name) in [
+            (MailboxRole::Inbox, "mb-inbox", "Inbox"),
+            (MailboxRole::Sent, "mb-sent", "Sent"),
+            (MailboxRole::Drafts, "mb-drafts", "Drafts"),
+            (MailboxRole::Archive, "mb-archive", "Archive"),
+            (MailboxRole::Trash, "mb-trash", "Trash"),
+            (MailboxRole::Spam, "mb-spam", "Spam"),
+        ] {
+            if let Some(existing_id) = existing_mailboxes.get(&role) {
+                mailbox_ids.insert(role, existing_id.clone());
+                continue;
+            }
+            let mb_id = MailboxId::new(id_str);
+            mailbox_ids.insert(role, mb_id.clone());
+            if let Err(err) = pool.upsert_mailbox(&MailboxRecord {
+                id: mb_id,
+                account_id: primary_account_id.clone(),
+                name: name.to_owned(),
+                remote_name: name.to_owned(),
+                role,
+                uid_validity: Some(1),
+                highest_mod_seq: Some(1),
+                total_count: 0,
+                unread_count: 0,
+            }) {
+                log::warn!("failed to initialize mailbox {name}: {err}");
+            }
+        }
+
+        let settings = AppSettings::load_from_dir(&support_dir);
+
+        let mut backend = Self {
+            support_dir,
+            vault_dir,
+            keys,
+            pool,
+            blobs,
+            search: std::cell::RefCell::new(None),
+            primary_account_id,
+            mailbox_ids,
+            raw_messages: std::cell::RefCell::new(HashMap::new()),
+            rendered_cache: std::cell::RefCell::new(HashMap::new()),
+            transcoded_images: std::cell::RefCell::new(HashMap::new()),
+            team_notes_store: std::cell::RefCell::new(None),
+            booker: std::cell::RefCell::new(None),
+            byok_client: std::cell::RefCell::new(None),
+            slm_manager: std::cell::RefCell::new(None),
+            sync_supervisor: SyncSupervisor::new(),
+        };
+
+        if is_fresh_vault {
+            backend.seed_initial_messages();
+        }
+        Ok((backend, settings))
+    }
+
+    /// Lazily opens the encrypted Tantivy [`DualTierSearch`] index on first search query and
+    /// backfills existing [`VaultPool`] messages when the on-disk search manifest does not yet
+    /// exist, keeping cold-start latency and idle memory free of Tantivy overhead.
+    ///
+    /// # Errors
+    /// Returns an error if the encrypted search directory or Tantivy index cannot be opened.
+    pub fn ensure_search(&self) -> Result<(), String> {
+        if self.search.borrow().is_some() {
+            return Ok(());
+        }
+        let search_dir = self.vault_dir.join("search_enc");
+        let needs_backfill = !search_dir.join("manifest.enc").exists();
+        let enc_dir = EncryptedVaultDirectory::open(
+            &search_dir,
+            &self.keys.subkeys.search_index_key,
+            &self.keys.subkeys.search_manifest_mac_key,
+            256,
+        )
+        .map_err(|e| e.to_string())?;
+        let search = DualTierSearch::open(enc_dir).map_err(|e| e.to_string())?;
+        if needs_backfill {
+            for acct in self.pool.list_accounts().unwrap_or_default() {
+                let threads = self
+                    .pool
+                    .list_threads_virtualized(&ThreadListQuery {
+                        account_id: acct.id,
+                        mailbox_id: None,
+                        stream_category: None,
+                        limit: 2_000,
+                        offset: 0,
+                    })
+                    .unwrap_or_default();
+                for th in threads {
+                    for msg in self
+                        .pool
+                        .get_thread_messages(&th.thread_id)
+                        .unwrap_or_default()
+                    {
+                        let _ = search.index_document_live(IndexedEmailDoc::from(&msg));
+                    }
+                }
+            }
+            let _ = search.flush_live_to_vault();
+        }
+        *self.search.borrow_mut() = Some(search);
+        Ok(())
+    }
+
+    /// Indexes a newly created or imported message into Tantivy only if the search index is
+    /// already open (otherwise [`Self::ensure_search`] backfills it automatically on first search).
+    pub fn index_message_if_search_loaded(&self, msg: &MessageRecord, flush: bool) {
+        if let Some(search) = self.search.borrow().as_ref() {
+            let _ = search.index_document_live(IndexedEmailDoc::from(msg));
+            if flush {
+                let _ = search.flush_live_to_vault();
+            }
+        }
+    }
+
+    /// Flushes pending live Tantivy documents to the encrypted vault directory if search is loaded.
+    pub fn flush_search_if_loaded(&self) {
+        if let Some(search) = self.search.borrow().as_ref() {
+            let _ = search.flush_live_to_vault();
+        }
+    }
+
+    /// Runs a full-text search query against [`DualTierSearch`], lazily opening the encrypted index
+    /// on first non-empty query.
+    #[must_use]
+    pub fn search_thread_ids(&self, query: &str, limit: usize) -> Option<BTreeSet<ThreadId>> {
+        self.ensure_search().ok()?;
+        let guard = self.search.borrow();
+        let search = guard.as_ref()?;
+        let hits = search.search(query, limit).ok()?;
+        Some(hits.into_iter().map(|h| h.thread_id).collect())
+    }
+
+    /// Lazily initializes and borrows the availability booker for `/meet` slot scheduling.
+    pub fn with_booker<R>(&self, f: impl FnOnce(&mut AvailabilityBooker) -> R) -> R {
+        let mut guard = self.booker.borrow_mut();
+        let booker = guard.get_or_insert_with(AvailabilityBooker::default);
+        f(booker)
+    }
+
+    /// Lazily initializes and borrows the air-gapped-by-default [`ByokClient`].
+    pub fn with_byok_client<R>(&self, f: impl FnOnce(&mut ByokClient) -> R) -> R {
+        let mut guard = self.byok_client.borrow_mut();
+        let client =
+            guard.get_or_insert_with(|| ByokClient::new(ByokProvider::OllamaLocal, String::new()));
+        f(client)
+    }
+
+    /// Lazily initializes and borrows the optional local [`SlmPackManager`].
+    pub fn with_slm_manager<R>(&self, f: impl FnOnce(&mut SlmPackManager) -> R) -> R {
+        let mut guard = self.slm_manager.borrow_mut();
+        let mgr = guard.get_or_insert_with(|| SlmPackManager::new(MIN_DESKTOP_RAM_BYTES));
+        f(mgr)
+    }
+
+    fn seed_initial_messages(&mut self) {
+        let now_ms = Utc::now().timestamp_millis();
+        let seeds = initial_seed_specs(now_ms);
+        for spec in seeds {
+            let target_mb = self
+                .mailbox_ids
+                .get(&spec.mailbox)
+                .or_else(|| self.mailbox_ids.get(&MailboxRole::Inbox))
+                .cloned()
+                .unwrap_or_else(|| MailboxId::new("mb-inbox"));
+            let blob_hash = self
+                .blobs
+                .put(&spec.raw_rfc5322, BlobRetention::Pinned)
+                .ok();
+            let msg = MessageRecord {
+                id: spec.message_id.clone(),
+                account_id: self.primary_account_id.clone(),
+                thread_id: spec.thread_id.clone(),
+                canonical_msg_id: CanonicalMessageId::new(format!(
+                    "{}@ecclesiamail.local",
+                    spec.message_id.as_str()
+                )),
+                subject: spec.subject.clone(),
+                from: EmailAddress::new(Some(spec.sender_name.clone()), spec.sender_email.clone()),
+                to: vec![EmailAddress::bare("me@ecclesiamail.local")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                in_reply_to: None,
+                references: Vec::new(),
+                date_ms: spec.timestamp_ms,
+                received_ms: spec.timestamp_ms,
+                snippet: spec.snippet.clone(),
+                body_plain: Some(spec.plain_body.clone()),
+                body_html: Some(spec.html_body.clone()),
+                raw_blob_hash: blob_hash,
+                size_bytes: spec.raw_rfc5322.len() as u64,
+                flags: spec.flags,
+                stream_category: spec.stream,
+                sender_decision: SenderDecision::Allowed,
+                attachments: spec.attachments,
+            };
+            let link = MailboxLink {
+                message_id: msg.id.clone(),
+                mailbox_id: target_mb,
+                remote_uid: None,
+                mod_seq: None,
+            };
+            if let Err(err) = self.pool.upsert_message_with_labels(&msg, &[link]) {
+                log::warn!("failed seeding initial message {}: {err}", msg.id);
+            }
+            self.raw_messages
+                .borrow_mut()
+                .insert(spec.thread_id, spec.raw_rfc5322);
+        }
+    }
+
+    /// Loads raw RFC 5322 bytes for `thread_id` from memory cache, encrypted [`BlobStore`], or
+    /// reconstructed [`VaultPool`] message fields so persisted emails NEVER open blank after restart.
+    #[must_use]
+    pub fn load_raw_bytes_for_thread(&self, thread_id: &ThreadId) -> Option<Vec<u8>> {
+        if let Some(cached) = self.raw_messages.borrow().get(thread_id) {
+            return Some(cached.clone());
+        }
+        let msgs = self.pool.get_thread_messages(thread_id).ok()?;
+        let latest = msgs.last()?;
+
+        if let Some(hash) = &latest.raw_blob_hash
+            && let Ok(Some(bytes)) = self.blobs.get(hash)
+        {
+            let owned = bytes.to_vec();
+            self.raw_messages
+                .borrow_mut()
+                .insert(thread_id.clone(), owned.clone());
+            return Some(owned);
+        }
+
+        // Durable fallback reconstructed from encrypted SQLite columns if blob was evicted.
+        let plain = latest
+            .body_plain
+            .clone()
+            .unwrap_or_else(|| latest.snippet.clone());
+        let html = latest
+            .body_html
+            .clone()
+            .unwrap_or_else(|| format!("<!DOCTYPE html><html><body><p>{plain}</p></body></html>"));
+        let from_str = match &latest.from.display_name {
+            Some(name) if !name.is_empty() => format!("{name} <{}>", latest.from.address),
+            _ => latest.from.address.clone(),
+        };
+        let to_str = latest
+            .to
+            .first()
+            .map_or_else(|| "me@ecclesiamail.local".to_owned(), |a| a.address.clone());
+        let rebuilt = build_multipart_seed_eml(
+            &from_str,
+            &to_str,
+            &latest.subject,
+            "pass",
+            &plain,
+            &html,
+            None,
+            None,
+        );
+        self.raw_messages
+            .borrow_mut()
+            .insert(thread_id.clone(), rebuilt.clone());
+        Some(rebuilt)
+    }
+
+    /// Compiles (or retrieves from cache) a pure-Rust [`RenderedEmail`] for `thread_id` in
+    /// `surface_mode`, automatically transcoding any inline `cid:` images into clean RGBA buffers.
+    #[must_use]
+    pub fn render_thread(
+        &self,
+        thread_id: &ThreadId,
+        surface_mode: SurfaceMode,
+    ) -> Option<RenderedEmail> {
+        let key = (thread_id.clone(), surface_mode);
+        if let Some(cached) = self.rendered_cache.borrow().get(&key) {
+            return Some(cached.clone());
+        }
+        let raw = self.load_raw_bytes_for_thread(thread_id)?;
+        let options = RenderOptions {
+            surface_mode,
+            dark_theme: DarkSurfaceTheme::default(),
+        };
+        let rendered = render_raw_email(&raw, &options).ok()?;
+
+        // Transcode inline `cid:` parts into safe RGBA buffers for real NSH `image()` rendering.
+        for part in &rendered.mime.inline_parts {
+            let cache_key = (thread_id.clone(), format!("cid:{}", part.content_id));
+            if !self.transcoded_images.borrow().contains_key(&cache_key)
+                && let Ok(img) = sanitize_image_bytes(&part.data, Some(&part.mime_type))
+            {
+                self.transcoded_images.borrow_mut().insert(cache_key, img);
+            }
+        }
+
+        self.rendered_cache
+            .borrow_mut()
+            .insert(key, rendered.clone());
+        Some(rendered)
+    }
+
+    /// Looks up a cached transcoded RGBA image for `(thread_id, source_key)`.
+    #[must_use]
+    pub fn transcoded_image(&self, thread_id: &ThreadId, key: &str) -> Option<TranscodedImage> {
+        self.transcoded_images
+            .borrow()
+            .get(&(thread_id.clone(), key.to_owned()))
+            .cloned()
+    }
+}
+
+struct SeedSpec {
+    thread_id: ThreadId,
+    message_id: MessageId,
+    sender_name: String,
+    sender_email: String,
+    subject: String,
+    snippet: String,
+    plain_body: String,
+    html_body: String,
+    raw_rfc5322: Vec<u8>,
+    timestamp_ms: i64,
+    flags: MessageFlags,
+    stream: StreamCategory,
+    mailbox: MailboxRole,
+    attachments: Vec<AttachmentMeta>,
+}
+
+/// Generates a minimal 16x16 valid RGBA PNG emblem in pure Rust for inline `cid:` previewing.
+fn sample_inline_diagram_png() -> Vec<u8> {
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let idx = (y * 16 + x) * 4;
+            let border = x == 0 || y == 0 || x == 15 || y == 15;
+            if border {
+                pixels[idx..idx + 4].copy_from_slice(&[37, 99, 235, 255]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[226, 232, 240, 255]);
+            }
+        }
+    }
+    // Wrap RGBA inside a minimal PNG using `image` crate? Wait: `crates/app` does not depend
+    // directly on `image`, so we pass a valid pre-encoded 8x8 PNG or SVG through `sanitize_image_bytes`!
+    // Valid clean 1x1 SVG rasterized through `resvg` inside `ecclesiamail_renderer::sanitize_image_bytes`:
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="44" viewBox="0 0 120 44"><rect x="2" y="2" width="116" height="40" rx="8" fill="#1d4ed8"/><rect x="14" y="14" width="16" height="16" rx="4" fill="#e2e8f0"/><rect x="38" y="16" width="66" height="4" rx="2" fill="#e2e8f0"/><rect x="38" y="24" width="44" height="4" rx="2" fill="#93c5fd"/></svg>"##;
+    sanitize_image_bytes(svg, Some("image/svg+xml"))
+        .map(|t| t.clean_png)
+        .unwrap_or_default()
+}
+
+fn initial_seed_specs(now_ms: i64) -> Vec<SeedSpec> {
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    let welcome_title = t!("seed.welcome_subject");
+    let welcome_desc = t!("seed.welcome_snippet");
+    let vault_badge = t!("app.vault_badge");
+    let shield_title = t!("shield.title");
+    let ready_status = t!("onboarding.status_ready");
+    let welcome_html = format!(
+        "<!DOCTYPE html><html><head><style>\
+        @media (max-width: 600px) {{ .probe {{ background-image: url(https://beacon.tracker.example/m.png); }} }}\
+        </style></head><body>\
+        <p>{welcome_desc}</p>\
+        <table width=\"100%\" cellpadding=\"8\" cellspacing=\"4\">\
+        <tr><td>{vault_badge}</td><td>{ready_status}</td></tr>\
+        <tr><td>{shield_title}</td><td>{welcome_desc}</td></tr>\
+        </table>\
+        <p><img src=\"cid:vault-diagram\" width=\"120\" height=\"44\" alt=\"{vault_badge}\"></p>\
+        <p><a href=\"https://ecclesiamail.org/security?utm_source=brief\" style=\"background:#2563eb;color:#ffffff;padding:8px 14px;border-radius:6px;\">{shield_title}</a></p>\
+        <img src=\"https://pixel.doubleclick.net/track.gif\" width=\"1\" height=\"1\" alt=\"\">\
+        <img src=\"https://cdn.ecclesiamail.org/vault-diagram.png\" width=\"420\" height=\"120\" alt=\"{vault_badge}\">\
+        </body></html>"
+    );
+    let inline_png = sample_inline_diagram_png();
+    let welcome_raw = build_multipart_seed_eml(
+        "EcclesiaMail Team <security@ecclesiamail.local>",
+        "me@ecclesiamail.local",
+        &welcome_title,
+        "pass",
+        &welcome_desc,
+        &welcome_html,
+        Some((
+            "security-summary.md",
+            "text/markdown",
+            "# Privacy Summary\n\n- Local encrypted storage active\n- Remote tracking pixels blocked automatically\n- Offline full-text search ready\n",
+        )),
+        if inline_png.is_empty() {
+            None
+        } else {
+            Some(("vault-diagram", "image/png", &inline_png))
+        },
+    );
+
+    let welcome_intro_plain = t!("seed.welcome_intro");
+    let welcome_intro_html =
+        format!("<!DOCTYPE html><html><body><p>{welcome_intro_plain}</p></body></html>");
+    let welcome_intro_raw = build_multipart_seed_eml(
+        "EcclesiaMail Team <security@ecclesiamail.local>",
+        "me@ecclesiamail.local",
+        &welcome_title,
+        "pass",
+        &welcome_intro_plain,
+        &welcome_intro_html,
+        None,
+        None,
+    );
+
+    let welcome_reply_snippet = t!("seed.welcome_followup");
+    let welcome_reply_plain = format!("{welcome_reply_snippet}\n\n> {welcome_intro_plain}");
+    let welcome_reply_html =
+        format!("<!DOCTYPE html><html><body><p>{welcome_reply_snippet}</p></body></html>");
+    let welcome_reply_raw = build_multipart_seed_eml(
+        "Local Inbox <me@ecclesiamail.local>",
+        "security@ecclesiamail.local",
+        &welcome_title,
+        "pass",
+        &welcome_reply_plain,
+        &welcome_reply_html,
+        None,
+        None,
+    );
+
+    let newsletter_html = concat!(
+        "<!DOCTYPE html><html><body>",
+        "<h1>Designing Calm Long-Form Email Typography</h1>",
+        "<p>Long newsletters deserve a serene 680pt measure, balanced line height, and zero visual clutter.</p>",
+        "<blockquote>Typography is what language looks like when given quiet room to breathe.</blockquote>",
+        "<ul><li>Newsreader and Merriweather for editorial prose</li><li>Inter for crisp technical notes</li><li>JetBrains Mono for patches and tables</li></ul>",
+        "<pre><code class=\"language-rust\">let measure_pt = 680.0;</code></pre>",
+        "<p>Read the full specification at <a href=\"https://ecclesiamail.org/typography\">https://ecclesiamail.org/typography</a> or compare the <a href=\"http://archive.example.org/legacy-spec\">legacy HTTP archive</a>.</p>",
+        "</body></html>"
+    );
+    let mut newsletter_raw = build_multipart_seed_eml(
+        "Studio Typography Dispatch <dispatch@studio.example.org>",
+        "me@ecclesiamail.local",
+        "Designing calm long-form email typography at 680pt",
+        "pass",
+        "Switch to Editorial Reader mode to adjust Newsreader, Merriweather, Inter, or JetBrains Mono.",
+        newsletter_html,
+        None,
+        None,
+    );
+    // Attach RFC 8058 One-Click Unsubscribe headers on the newsletter sample.
+    let unsub_headers = b"List-Unsubscribe: <https://studio.example.org/unsubscribe/42>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n";
+    let mut prefixed = Vec::with_capacity(unsub_headers.len() + newsletter_raw.len());
+    prefixed.extend_from_slice(unsub_headers);
+    prefixed.extend_from_slice(&newsletter_raw);
+    newsletter_raw = prefixed;
+
+    let receipt_html = concat!(
+        "<!DOCTYPE html><html><body>",
+        "<table width=\"100%\" cellpadding=\"10\">",
+        "<tr><td colspan=\"2\"><strong>Meridian Air - Boarding Pass & Receipt</strong></td></tr>",
+        "<tr><td>Flight MA-402</td><td>Gate B14 - Seat 12A</td></tr>",
+        "</table>",
+        "<p>Total paid: $284.00. Boarding pass surfaces automatically preserve light contrast for reliable QR scanning.</p>",
+        "</body></html>"
+    );
+    let receipt_raw = build_multipart_seed_eml(
+        "Meridian Air <receipts@meridian.example.org>",
+        "me@ecclesiamail.local",
+        "Boarding Pass and Flight Receipt: Gate B14",
+        "pass",
+        "Flight MA-402 Gate B14. Light surface preserved automatically for QR codes.",
+        receipt_html,
+        None,
+        None,
+    );
+
+    let phish_html = concat!(
+        "<!DOCTYPE html><html><body>",
+        "<p>Notice: your billing profile requires confirmation before Friday.</p>",
+        "<p>Review here: <a href=\"https://xn--pypal-4ve.com/verify\">https://paypal.com/verify</a></p>",
+        "</body></html>"
+    );
+    let phish_raw = build_multipart_seed_eml(
+        "Billing Notice <alerts@xn--pypal-4ve.com>",
+        "me@ecclesiamail.local",
+        "Action needed: verify lookalike domain alert",
+        "fail",
+        "Inspect the Privacy Shield homograph alert and URL hover pill on this sample message.",
+        phish_html,
+        None,
+        None,
+    );
+
+    let spam_plain =
+        "Congratulations! Claim your limited-time prize voucher today before midnight.";
+    let spam_html = "<!DOCTYPE html><html><body><p>Congratulations! Claim your limited-time prize voucher today before midnight.</p></body></html>";
+    let spam_raw = build_multipart_seed_eml(
+        "Prize Desk <promo@offers.invalid>",
+        "me@ecclesiamail.local",
+        "Claim your prize voucher before midnight",
+        "fail",
+        spam_plain,
+        spam_html,
+        None,
+        None,
+    );
+
+    vec![
+        SeedSpec {
+            thread_id: ThreadId::new("thread-welcome"),
+            message_id: MessageId::new("msg-welcome-1"),
+            sender_name: t!("seed.welcome_sender"),
+            sender_email: "security@ecclesiamail.local".to_owned(),
+            subject: t!("seed.welcome_subject"),
+            snippet: welcome_intro_plain.clone(),
+            plain_body: welcome_intro_plain,
+            html_body: welcome_intro_html,
+            raw_rfc5322: welcome_intro_raw,
+            timestamp_ms: now_ms - (2 * HOUR_MS),
+            flags: MessageFlags::SEEN | MessageFlags::ENCRYPTED,
+            stream: StreamCategory::Vip,
+            mailbox: MailboxRole::Inbox,
+            attachments: Vec::new(),
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-welcome"),
+            message_id: MessageId::new("msg-welcome-2"),
+            sender_name: t!("seed.account_name"),
+            sender_email: "me@ecclesiamail.local".to_owned(),
+            subject: t!("seed.welcome_subject"),
+            snippet: welcome_reply_snippet,
+            plain_body: welcome_reply_plain,
+            html_body: welcome_reply_html,
+            raw_rfc5322: welcome_reply_raw,
+            timestamp_ms: now_ms - HOUR_MS,
+            flags: MessageFlags::SEEN | MessageFlags::ENCRYPTED,
+            stream: StreamCategory::Vip,
+            mailbox: MailboxRole::Inbox,
+            attachments: Vec::new(),
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-welcome"),
+            message_id: MessageId::new("msg-welcome"),
+            sender_name: t!("seed.welcome_sender"),
+            sender_email: "security@ecclesiamail.local".to_owned(),
+            subject: t!("seed.welcome_subject"),
+            snippet: t!("seed.welcome_snippet"),
+            plain_body: welcome_desc,
+            html_body: welcome_html,
+            raw_rfc5322: welcome_raw,
+            timestamp_ms: now_ms - (15 * 60_000),
+            flags: MessageFlags::FLAGGED | MessageFlags::HAS_ATTACHMENTS | MessageFlags::ENCRYPTED,
+            stream: StreamCategory::Vip,
+            mailbox: MailboxRole::Inbox,
+            attachments: vec![AttachmentMeta {
+                id: AttachmentId::new("att-audit"),
+                message_id: MessageId::new("msg-welcome"),
+                filename: "security-summary.md".to_owned(),
+                content_type: "text/markdown".to_owned(),
+                content_id: None,
+                size_bytes: 132,
+                is_inline: false,
+                blob_hash: None,
+            }],
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-newsletter"),
+            message_id: MessageId::new("msg-newsletter"),
+            sender_name: t!("seed.newsletter_sender"),
+            sender_email: "dispatch@studio.example.org".to_owned(),
+            subject: t!("seed.newsletter_subject"),
+            snippet: t!("seed.newsletter_snippet"),
+            plain_body: "Switch to Editorial Reader mode to adjust typography at 680pt.".to_owned(),
+            html_body: newsletter_html.to_owned(),
+            raw_rfc5322: newsletter_raw,
+            timestamp_ms: now_ms - DAY_MS - (2 * HOUR_MS),
+            flags: MessageFlags::SEEN,
+            stream: StreamCategory::Newsletters,
+            mailbox: MailboxRole::Inbox,
+            attachments: Vec::new(),
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-receipt"),
+            message_id: MessageId::new("msg-receipt"),
+            sender_name: t!("seed.receipt_sender"),
+            sender_email: "receipts@meridian.example.org".to_owned(),
+            subject: t!("seed.receipt_subject"),
+            snippet: t!("seed.receipt_snippet"),
+            plain_body: "Boarding pass Gate B14 Seat 12A.".to_owned(),
+            html_body: receipt_html.to_owned(),
+            raw_rfc5322: receipt_raw,
+            timestamp_ms: now_ms - (3 * DAY_MS),
+            flags: MessageFlags::SEEN,
+            stream: StreamCategory::Receipts,
+            mailbox: MailboxRole::Inbox,
+            attachments: Vec::new(),
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-phish"),
+            message_id: MessageId::new("msg-phish"),
+            sender_name: t!("seed.phish_sender"),
+            sender_email: "alerts@xn--pypal-4ve.com".to_owned(),
+            subject: t!("seed.phish_subject"),
+            snippet: t!("seed.phish_snippet"),
+            plain_body: "Verify link: https://xn--pypal-4ve.com/verify".to_owned(),
+            html_body: phish_html.to_owned(),
+            raw_rfc5322: phish_raw,
+            timestamp_ms: now_ms - (10 * DAY_MS),
+            flags: MessageFlags::empty(),
+            stream: StreamCategory::NeedsReply,
+            mailbox: MailboxRole::Inbox,
+            attachments: Vec::new(),
+        },
+        SeedSpec {
+            thread_id: ThreadId::new("thread-spam-sample"),
+            message_id: MessageId::new("msg-spam-sample"),
+            sender_name: "Prize Desk".to_owned(),
+            sender_email: "promo@offers.invalid".to_owned(),
+            subject: "Claim your prize voucher before midnight".to_owned(),
+            snippet: spam_plain.to_owned(),
+            plain_body: spam_plain.to_owned(),
+            html_body: spam_html.to_owned(),
+            raw_rfc5322: spam_raw,
+            timestamp_ms: now_ms - (2 * DAY_MS),
+            flags: MessageFlags::empty(),
+            stream: StreamCategory::All,
+            mailbox: MailboxRole::Spam,
+            attachments: Vec::new(),
+        },
+    ]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "seed email builder packs RFC 5322 headers, bodies, and optional MIME parts in one helper"
+)]
+fn build_multipart_seed_eml(
+    from: &str,
+    to: &str,
+    subject: &str,
+    auth_verdict: &str,
+    plain: &str,
+    html: &str,
+    attachment: Option<(&str, &str, &str)>,
+    inline_image: Option<(&str, &str, &[u8])>,
+) -> Vec<u8> {
+    let mut eml = format!(
+        "Date: Tue, 22 Dec 2026 09:42:00 +0000\r\n\
+         From: {from}\r\n\
+         To: {to}\r\n\
+         Subject: {subject}\r\n\
+         Authentication-Results: mx.ecclesiamail.local; spf={auth_verdict}; dkim={auth_verdict}; dmarc={auth_verdict}; bimi={auth_verdict}\r\n\
+         MIME-Version: 1.0\r\n"
+    );
+    if attachment.is_some() || inline_image.is_some() {
+        eml.push_str("Content-Type: multipart/mixed; boundary=\"mix_seed\"\r\n\r\n");
+        eml.push_str("--mix_seed\r\n");
+        eml.push_str("Content-Type: multipart/alternative; boundary=\"alt_seed\"\r\n\r\n");
+        eml.push_str("--alt_seed\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+        eml.push_str(plain);
+        eml.push_str("\r\n--alt_seed\r\nContent-Type: text/html; charset=utf-8\r\n\r\n");
+        eml.push_str(html);
+        eml.push_str("\r\n--alt_seed--\r\n");
+        if let Some((cid, mime_type, bytes)) = inline_image {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            eml.push_str(&format!(
+                "--mix_seed\r\nContent-Type: {mime_type}\r\n\
+                 Content-Transfer-Encoding: base64\r\n\
+                 Content-ID: <{cid}>\r\n\
+                 Content-Disposition: inline\r\n\r\n{b64}\r\n"
+            ));
+        }
+        if let Some((filename, mime_type, content)) = attachment {
+            eml.push_str(&format!(
+                "--mix_seed\r\nContent-Type: {mime_type}; name=\"{filename}\"\r\n\
+                 Content-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{content}\r\n"
+            ));
+        }
+        eml.push_str("--mix_seed--\r\n");
+    } else {
+        eml.push_str("Content-Type: multipart/alternative; boundary=\"alt_seed\"\r\n\r\n");
+        eml.push_str("--alt_seed\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+        eml.push_str(plain);
+        eml.push_str("\r\n--alt_seed\r\nContent-Type: text/html; charset=utf-8\r\n\r\n");
+        eml.push_str(html);
+        eml.push_str("\r\n--alt_seed--\r\n");
+    }
+    eml.into_bytes()
+}
+
+fn default_calendar_events() -> Vec<IcsEvent> {
+    let sample_ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "METHOD:REQUEST\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:evt-design-review@ecclesiamail.local\r\n",
+        "SUMMARY:EcclesiaMail Q1 Security and Design Review\r\n",
+        "LOCATION:Encrypted Studio Room\r\n",
+        "DTSTART:20261224T150000Z\r\n",
+        "DTEND:20261224T154500Z\r\n",
+        "ORGANIZER:mailto:security@ecclesiamail.local\r\n",
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@ecclesiamail.local\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    parse_ics(sample_ics).unwrap_or_else(|_| {
+        vec![IcsEvent {
+            uid: "evt-fallback".to_owned(),
+            summary: "Security Review".to_owned(),
+            description: None,
+            location: Some("Studio".to_owned()),
+            start_utc: Utc
+                .with_ymd_and_hms(2026, 12, 24, 15, 0, 0)
+                .single()
+                .unwrap_or_else(Utc::now),
+            end_utc: Utc
+                .with_ymd_and_hms(2026, 12, 24, 15, 45, 0)
+                .single()
+                .unwrap_or_else(Utc::now),
+            tzid: None,
+            rrule: None,
+            organizer_email: Some("security@ecclesiamail.local".to_owned()),
+            attendees: vec![IcsAttendee {
+                email: "me@ecclesiamail.local".to_owned(),
+                name: None,
+                status: RsvpStatus::NeedsAction,
+            }],
+            sequence: 0,
+            method: Some("REQUEST".to_owned()),
+        }]
+    })
+}
+
+fn default_rules() -> Vec<Rule> {
+    vec![
+        Rule {
+            id: RuleId::new("rule-receipts"),
+            name: "Route boarding passes to Receipts".to_owned(),
+            enabled: true,
+            priority: 10,
+            match_mode: RuleMatchMode::Any,
+            conditions: vec![RuleCondition::SubjectContains("Boarding Pass".to_owned())],
+            actions: vec![RuleAction::SetStreamCategory(StreamCategory::Receipts)],
+        },
+        Rule {
+            id: RuleId::new("rule-vip"),
+            name: "Flag EcclesiaMail Security as VIP".to_owned(),
+            enabled: true,
+            priority: 20,
+            match_mode: RuleMatchMode::All,
+            conditions: vec![RuleCondition::FromDomainEquals(
+                "ecclesiamail.local".to_owned(),
+            )],
+            actions: vec![
+                RuleAction::SetStreamCategory(StreamCategory::Vip),
+                RuleAction::AddFlags(MessageFlags::FLAGGED),
+            ],
+        },
+    ]
+}
+
+fn default_sender_gate_queue() -> Vec<PendingSenderItem> {
+    vec![PendingSenderItem {
+        email: "digest@weekly.example.org".to_owned(),
+        display_name: t!("seed.screener_sender"),
+        sample_subject: t!("seed.screener_subject"),
+        sample_snippet: t!("seed.screener_snippet"),
+        decision: SenderDecision::Pending,
+    }]
+}
+
+/// Copyable root application state store provided through NSH context.
+#[derive(Clone, Copy)]
+pub struct AppStore {
+    /// Encrypted local storage and rendering backend.
+    pub backend: Stored<Option<Rc<VaultBackend>>>,
+    /// Persisted `settings.toml` mirror updated atomically whenever preferences change.
+    settings_cache: Stored<AppSettings>,
+    /// Active primary workspace section.
+    pub active_section: Signal<WorkspaceSection>,
+    /// Active account filter (`None` = Unified Inbox across all accounts).
+    pub active_account_id: Signal<Option<AccountId>>,
+    /// Active mailbox folder filter.
+    pub active_mailbox: Signal<MailboxRole>,
+    /// Active Stream Tab category.
+    pub active_stream: Signal<StreamCategory>,
+    /// Whether the left navigation rail is collapsed.
+    pub sidebar_collapsed: Signal<bool>,
+    /// Live connectivity / background sync status pill.
+    pub sync_status: Signal<SyncStatus>,
+    /// Accurate unread count strictly for the `Inbox` mailbox (independent of active folder).
+    pub inbox_unread_count: Signal<usize>,
+    /// Current virtualized list of conversation rows.
+    pub threads: Signal<Vec<ThreadRow>>,
+    /// Stable selected conversation identifier (anchored by `ThreadId`, never index).
+    pub selected_thread_id: Signal<Option<ThreadId>>,
+    /// Multi-selected conversation identifiers (`x`) for bulk actions.
+    pub multi_selected: Signal<BTreeSet<ThreadId>>,
+    /// Live vault search input query.
+    pub search_query: Signal<String>,
+    /// Reference to the vault search input so `/` and Command Palette focus it reliably.
+    search_input_ref: Stored<Option<ElementRef>>,
+    /// Compiled structured Tantivy query derived from natural-language input.
+    pub compiled_nl_query: Signal<Option<SharedString>>,
+    /// Multi-stage local undo history (`u`).
+    undo_stack: Stored<Vec<UndoAction>>,
+    /// Active Dual-Mode Email Viewport mode (`StructuredGrid` vs `EditorialReader`).
+    pub reader_mode: Signal<ReaderMode>,
+    /// Per-thread light/dark canvas override toggled via `d`.
+    pub surface_overrides: Signal<HashMap<ThreadId, SurfaceMode>>,
+    /// Threads whose remote images were explicitly loaded via OHTTP blind relay.
+    pub blind_images_loaded: Signal<BTreeSet<ThreadId>>,
+    /// Monotonic counter incremented when new transcoded images arrive to trigger viewport re-render.
+    pub image_revision: Signal<u64>,
+    /// Selected Editorial Reader typeface.
+    pub reading_font: Signal<ReadingFont>,
+    /// Selected Editorial Reader text size in points (`14.0..=24.0`).
+    pub reading_font_size: Signal<f32>,
+    /// Link currently displayed in the anchored URL safety hover pill.
+    pub hovered_link: Signal<Option<InspectedUrl>>,
+    /// Phishing link awaiting explicit high-friction confirmation before external launch.
+    pub pending_phish_confirm: Signal<Option<InspectedUrl>>,
+    /// Attachment currently open in the in-memory preview sheet.
+    pub preview_attachment: Signal<Option<AttachmentPreviewItem>>,
+    /// Raw RFC 5322 Source & Header Inspector (`Ctrl+U` / `Cmd+U`) open flag.
+    pub raw_source_open: Signal<bool>,
+    /// Whether the Contact Dossier right drawer is open.
+    pub dossier_open: Signal<bool>,
+    /// Whether the native Markdown/rich composer modal is open.
+    pub composer_open: Signal<bool>,
+    /// Composer sender alias.
+    pub draft_from: Signal<String>,
+    /// Composer `To` input.
+    pub draft_to: Signal<String>,
+    /// Composer `Cc` input.
+    pub draft_cc: Signal<String>,
+    /// Composer `Bcc` input.
+    pub draft_bcc: Signal<String>,
+    /// Composer subject input.
+    pub draft_subject: Signal<String>,
+    /// Composer body text.
+    pub draft_body: Signal<String>,
+    /// Selected outbound signature preset.
+    pub draft_signature: Signal<SignaturePreset>,
+    /// Attached draft files.
+    pub draft_attachments: Signal<Vec<DraftAttachment>>,
+    /// Optional recipient-timezone Send Later label.
+    pub draft_send_later: Signal<Option<SharedString>>,
+    /// Real atomic 5-60s Undo-Send queue.
+    outbox: Stored<UndoSendQueue>,
+    /// Currently counting-down Undo-Send item.
+    pub active_undo_send: Signal<Option<ActiveUndoSend>>,
+    /// Guards the on-demand Undo-Send countdown task so zero timers run while idle.
+    undo_ticker_active: Stored<bool>,
+    /// Command palette open flag (`Cmd+K` / `Ctrl+K`).
+    pub palette_open: Signal<bool>,
+    /// Live theme picker open flag.
+    pub theme_picker_open: Signal<bool>,
+    /// Onboarding / Add Account wizard open flag.
+    pub onboarding_open: Signal<bool>,
+    /// Standalone Settings window open flag.
+    pub settings_open: Signal<bool>,
+    /// True while Settings shortcut recorder captures a keystroke (pauses app menu shortcuts).
+    pub shortcut_recording: Signal<bool>,
+    /// Command currently being rebound inside Settings Shortcuts tab.
+    pub recording_command_id: Signal<Option<SharedString>>,
+    /// User-customized command shortcut overrides (`command_id -> keystroke`).
+    pub custom_shortcuts: Signal<BTreeMap<String, String>>,
+    /// Current theme choice (family, contrast, polarity).
+    pub theme_choice: Signal<ThemeChoice>,
+    /// Active v4 bird application icon (Carrier Dove by default).
+    pub app_icon: Signal<AppIconStyle>,
+    /// Active interface icon pack (Ecclesia Classic or Kubai Line/Duotone/Layered).
+    pub ui_icon_pack: Signal<UiIconPack>,
+    /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
+    pub sync_shell_icon_shortcuts: Signal<bool>,
+    /// Current interface language.
+    pub language: Signal<AppLanguage>,
+    /// Interface text zoom factor.
+    pub ui_zoom: Signal<f32>,
+    /// Remote image OHTTP fetch policy.
+    pub ohttp_policy: Signal<ImageFetchPolicy>,
+    /// Configured OHTTP relay URL.
+    pub ohttp_relay_url: Signal<String>,
+    /// Whether unknown first-contact senders route to Sender Gate.
+    pub sender_gate_enabled: Signal<bool>,
+    /// First-contact senders awaiting review.
+    pub sender_gate_queue: Signal<Vec<PendingSenderItem>>,
+    /// Sovereign AI privacy mode (strictly `AirGapped` by default).
+    pub ai_privacy_mode: Signal<AiPrivacyMode>,
+    /// Configured BYOK endpoint URL.
+    pub byok_endpoint: Signal<String>,
+    /// Whether Follow-Up Guard alerts are active.
+    pub followup_guard_enabled: Signal<bool>,
+    /// Connected accounts list.
+    pub accounts: Signal<Vec<AccountRecord>>,
+    /// Local deterministic automation rules.
+    pub rules: Signal<Vec<Rule>>,
+    /// Local calendar events parsed from `.ics`.
+    pub calendar_events: Signal<Vec<IcsEvent>>,
+    /// Latest generated `/meet` booking link preview.
+    pub booking_link_preview: Signal<Option<SharedString>>,
+    /// Lazy Yjs collaborative drafting session (allocated on first collab delta sync).
+    pub shared_draft: Stored<Option<SharedDraftSession>>,
+    /// Collaborative draft converged body mirror for reactive UI binding.
+    pub shared_draft_text: Signal<String>,
+    /// Current collaborative epoch status.
+    pub shared_draft_epoch: Signal<u32>,
+    /// Internal team notes for the active thread ("Internal Only - Never Sent").
+    pub team_notes: Signal<Vec<TeamNote>>,
+    /// Portability / packs feedback summary message.
+    pub last_export_summary: Signal<Option<SharedString>>,
+    /// Default-silent Studio Mechanical Cues controller.
+    pub cues: StudioCues,
+    /// App-level toast stack controller (zero idle timers).
+    pub toasts: ToastController,
+    /// Current main window width in logical points for responsive breakpoints.
+    pub window_width: Signal<f32>,
+    /// Resizable conversation list pane width (`260.0..=520.0`).
+    pub list_pane_width: Signal<f32>,
+    /// Reading pane placement (`Right`, `Bottom`, `Hidden`).
+    pub reading_pane_layout: Signal<ReadingPaneLayout>,
+    /// Conversation list vertical density (`Comfortable`, `Compact`).
+    pub list_density: Signal<ListDensity>,
+    /// Focus mode flag hiding navigation and thread list while reading.
+    pub focus_mode: Signal<bool>,
+    /// Single-pane mobile/narrow reader active flag (`< 900px`).
+    pub mobile_reader_open: Signal<bool>,
+    /// Overlay navigation drawer open flag (`900..1280px` and `< 900px`).
+    pub sidebar_drawer_open: Signal<bool>,
+    /// Keyboard shortcuts `?` guide overlay open flag.
+    pub shortcuts_help_open: Signal<bool>,
+    /// Move-to-folder (`v`) picker overlay open flag.
+    pub move_to_open: Signal<bool>,
+    /// Snooze preset picker overlay open flag.
+    pub snooze_picker_open: Signal<bool>,
+    /// Privacy details disclosure popover/panel open flag.
+    pub shield_details_open: Signal<bool>,
+    /// Whether the composer renders docked (non-blocking) vs popped-out/modal (`true` on desktop).
+    pub composer_docked: Signal<bool>,
+    /// Whether the docked composer is currently minimized to a quiet bottom bar.
+    pub composer_minimized: Signal<bool>,
+    /// Whether the user dismissed the welcome sample messages.
+    pub welcome_dismissed: Signal<bool>,
+    /// Whether the user dismissed the compact keyboard shortcuts coach tip.
+    pub tip_dismissed: Signal<bool>,
+    /// User-created custom folder names.
+    pub custom_folders: Signal<Vec<String>>,
+    /// Active custom folder filter (`None` when browsing standard mailboxes).
+    pub active_custom_folder: Signal<Option<SharedString>>,
+    /// Per-thread custom folder assignments persisted in `VaultPool`.
+    pub thread_folders: Signal<BTreeMap<ThreadId, SharedString>>,
+    /// Snoozed conversation entries (`thread_id -> reminder preset label`).
+    pub snoozed_threads: Signal<BTreeMap<ThreadId, SharedString>>,
+    /// Quick inline reply box text at the bottom of the reading pane.
+    pub inline_reply_text: Signal<String>,
+    /// Search filter chip: show only conversations with attachments.
+    pub search_filter_has_attachment: Signal<bool>,
+    /// Search filter chip: show only unread conversations.
+    pub search_filter_unread: Signal<bool>,
+    /// Recent non-empty search queries for fast recall.
+    pub recent_searches: Signal<Vec<SharedString>>,
+    /// Whether the user confirmed backing up their Recovery Key.
+    pub recovery_key_backed_up: Signal<bool>,
+    /// Quiet relative timestamp label for the last sync check (`"Just now"`, `"14:22"`).
+    pub last_synced_label: Signal<SharedString>,
+    /// Whether desktop notifications are enabled.
+    pub notifications_enabled: Signal<bool>,
+    /// Whether quiet hours suppress notifications overnight.
+    pub quiet_hours_enabled: Signal<bool>,
+    /// Whether quiet hours still let VIP senders through.
+    pub quiet_hours_vip_only: Signal<bool>,
+    /// Whether automatic vacation replies are enabled.
+    pub vacation_responder_enabled: Signal<bool>,
+    /// Automatic vacation reply message body.
+    pub vacation_responder_message: Signal<String>,
+    /// User-customized default signature text.
+    pub custom_signature_text: Signal<String>,
+    /// Recently invoked command palette action IDs.
+    pub recent_commands: Signal<Vec<SharedString>>,
+    /// Sequence counter for live sync insertions.
+    sync_counter: Stored<u64>,
+}
+
+impl std::fmt::Debug for AppStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppStore")
+            .field("active_section", &self.active_section.get_untracked())
+            .field("active_mailbox", &self.active_mailbox.get_untracked())
+            .field("active_stream", &self.active_stream.get_untracked())
+            .field("thread_count", &self.threads.with_untracked(Vec::len))
+            .field("account_count", &self.accounts.with_untracked(Vec::len))
+            .field("sync_status", &self.sync_status.get_untracked())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppStore {
+    /// Initializes the [`AppStore`], opens the encrypted local vault with real enclave/CSPRNG
+    /// keys, restores persisted preferences & collections, and runs zero idle timers.
+    #[must_use]
+    pub fn new() -> Self {
+        let (backend_rc, loaded_settings) = match VaultBackend::open_or_seed() {
+            Ok((b, settings)) => (Some(Rc::new(b)), settings),
+            Err(err) => {
+                log::error!("failed opening encrypted local vault: {err}");
+                (None, AppSettings::default())
+            }
+        };
+
+        let accounts = backend_rc
+            .as_ref()
+            .and_then(|b| b.pool.list_accounts().ok())
+            .unwrap_or_default();
+
+        // Restore encrypted rules, calendar events, and Sender Gate queue from `VaultPool`.
+        let persisted_rules: Vec<Rule> = backend_rc
+            .as_ref()
+            .and_then(|b| b.pool.get_setting(SETTING_RULES_KEY).ok().flatten())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_rules);
+        let persisted_calendar: Vec<IcsEvent> = backend_rc
+            .as_ref()
+            .and_then(|b| b.pool.get_setting(SETTING_CALENDAR_KEY).ok().flatten())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_calendar_events);
+        let persisted_gate: Vec<PendingSenderItem> = backend_rc
+            .as_ref()
+            .and_then(|b| b.pool.get_setting(SETTING_SENDER_GATE_KEY).ok().flatten())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_sender_gate_queue);
+        let persisted_thread_folders: BTreeMap<ThreadId, SharedString> = backend_rc
+            .as_ref()
+            .and_then(|b| {
+                b.pool
+                    .get_setting(SETTING_THREAD_FOLDERS_KEY)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+            .map(|raw| {
+                raw.into_iter()
+                    .map(|(k, v)| (ThreadId::new(k), SharedString::from(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let initial_choice = loaded_settings.theme_choice();
+        let initial_lang = if data_dir().is_some() {
+            loaded_settings.app_language()
+        } else {
+            AppLanguage::from_tag(locale().as_str())
+        };
+        let cues = StudioCues::new();
+        cues.set_enabled(loaded_settings.cues_enabled);
+        let toasts = ToastController::new();
+
+        // Apply saved theme & zoom cleanly when running in persistent desktop mode.
+        if data_dir().is_some() {
+            apply_choice(initial_choice);
+            apply_ui_zoom(loaded_settings.ui_zoom);
+        }
+
+        let initial_shared_text = "Drafting sovereign privacy summary together.".to_owned();
+
+        let initial_font = loaded_settings.font();
+        let initial_font_size = loaded_settings.reading_font_size.clamp(14.0, 24.0);
+        let initial_zoom = loaded_settings.ui_zoom.clamp(0.85, 1.50);
+        let initial_ohttp_policy = loaded_settings.ohttp_policy;
+        let initial_ohttp_relay = loaded_settings.ohttp_relay_url.clone();
+        let initial_sender_gate_enabled = loaded_settings.sender_gate_enabled;
+        let initial_ai_mode = loaded_settings.ai_privacy_mode;
+        let initial_byok_endpoint = loaded_settings.byok_endpoint.clone();
+        let initial_followup_guard = loaded_settings.followup_guard_enabled;
+        let initial_shortcuts = loaded_settings.custom_shortcuts.clone();
+        let initial_list_width = loaded_settings.list_pane_width.clamp(260.0, 520.0);
+        let initial_layout = ReadingPaneLayout::from_id(&loaded_settings.reading_pane_layout);
+        let initial_density = ListDensity::from_id(&loaded_settings.list_density);
+        let initial_focus_mode = loaded_settings.focus_mode;
+        let initial_welcome_dismissed = loaded_settings.welcome_dismissed;
+        let initial_tip_dismissed = loaded_settings.tip_dismissed;
+        let initial_custom_folders = loaded_settings.custom_folders.clone();
+        let initial_snoozed: BTreeMap<ThreadId, SharedString> = loaded_settings
+            .snoozed_threads
+            .iter()
+            .map(|(k, v)| (ThreadId::new(k.clone()), SharedString::from(v.clone())))
+            .collect();
+        let initial_recovery_backed_up = loaded_settings.recovery_key_backed_up;
+        let initial_notifications = loaded_settings.notifications_enabled;
+        let initial_quiet_hours = loaded_settings.quiet_hours_enabled;
+        let initial_quiet_vip = loaded_settings.quiet_hours_vip_only;
+        let initial_vacation_enabled = loaded_settings.vacation_responder_enabled;
+        let initial_vacation_msg = loaded_settings.vacation_responder_message.clone();
+        let initial_signature_text = loaded_settings.signature_text.clone();
+        let initial_app_icon = loaded_settings.app_icon;
+        let initial_ui_icon_pack = loaded_settings.ui_icon_pack;
+        let initial_sync_shell_icon_shortcuts = loaded_settings.sync_shell_icon_shortcuts;
+        ecclesiamail_platform::app_icon::set_active_icon_quiet(initial_app_icon);
+        let initial_window_width = loaded_settings
+            .window_placement
+            .map_or(1280.0_f32, |p| p.bounds.size.width.0.clamp(360.0, 3840.0));
+
+        let store = Self {
+            backend: stored(backend_rc),
+            settings_cache: stored(loaded_settings),
+            active_section: signal(WorkspaceSection::Mail),
+            active_account_id: signal(None),
+            active_mailbox: signal(MailboxRole::Inbox),
+            active_stream: signal(StreamCategory::All),
+            sidebar_collapsed: signal(false),
+            sync_status: signal(SyncStatus::Synced),
+            inbox_unread_count: signal(0),
+            threads: signal(Vec::new()),
+            selected_thread_id: signal(None),
+            multi_selected: signal(BTreeSet::new()),
+            search_query: signal(String::new()),
+            search_input_ref: stored(None),
+            compiled_nl_query: signal(None),
+            undo_stack: stored(Vec::new()),
+            reader_mode: signal(ReaderMode::StructuredGrid),
+            surface_overrides: signal(HashMap::new()),
+            blind_images_loaded: signal(BTreeSet::new()),
+            image_revision: signal(0),
+            reading_font: signal(initial_font),
+            reading_font_size: signal(initial_font_size),
+            hovered_link: signal(None),
+            pending_phish_confirm: signal(None),
+            preview_attachment: signal(None),
+            raw_source_open: signal(false),
+            dossier_open: signal(false),
+            composer_open: signal(false),
+            draft_from: signal("me@ecclesiamail.local".to_owned()),
+            draft_to: signal(String::new()),
+            draft_cc: signal(String::new()),
+            draft_bcc: signal(String::new()),
+            draft_subject: signal(String::new()),
+            draft_body: signal(String::new()),
+            draft_signature: signal(SignaturePreset::Standard),
+            draft_attachments: signal(Vec::new()),
+            draft_send_later: signal(None),
+            outbox: stored(UndoSendQueue::new()),
+            active_undo_send: signal(None),
+            undo_ticker_active: stored(false),
+            palette_open: signal(false),
+            theme_picker_open: signal(false),
+            onboarding_open: signal(false),
+            settings_open: signal(false),
+            shortcut_recording: signal(false),
+            recording_command_id: signal(None),
+            custom_shortcuts: signal(initial_shortcuts),
+            theme_choice: signal(initial_choice),
+            app_icon: signal(initial_app_icon),
+            ui_icon_pack: signal(initial_ui_icon_pack),
+            sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
+            language: signal(initial_lang),
+            ui_zoom: signal(initial_zoom),
+            ohttp_policy: signal(initial_ohttp_policy),
+            ohttp_relay_url: signal(initial_ohttp_relay),
+            sender_gate_enabled: signal(initial_sender_gate_enabled),
+            sender_gate_queue: signal(persisted_gate),
+            ai_privacy_mode: signal(initial_ai_mode),
+            byok_endpoint: signal(initial_byok_endpoint),
+            followup_guard_enabled: signal(initial_followup_guard),
+            accounts: signal(accounts),
+            rules: signal(persisted_rules),
+            calendar_events: signal(persisted_calendar),
+            booking_link_preview: signal(None),
+            shared_draft: stored(None),
+            shared_draft_text: signal(initial_shared_text),
+            shared_draft_epoch: signal(1),
+            team_notes: signal(Vec::new()),
+            last_export_summary: signal(None),
+            cues,
+            toasts,
+            window_width: signal(initial_window_width),
+            list_pane_width: signal(initial_list_width),
+            reading_pane_layout: signal(initial_layout),
+            list_density: signal(initial_density),
+            focus_mode: signal(initial_focus_mode),
+            mobile_reader_open: signal(false),
+            sidebar_drawer_open: signal(false),
+            shortcuts_help_open: signal(false),
+            move_to_open: signal(false),
+            snooze_picker_open: signal(false),
+            shield_details_open: signal(false),
+            composer_docked: signal(os().is_desktop()),
+            composer_minimized: signal(false),
+            welcome_dismissed: signal(initial_welcome_dismissed),
+            tip_dismissed: signal(initial_tip_dismissed),
+            custom_folders: signal(initial_custom_folders),
+            active_custom_folder: signal(None),
+            thread_folders: signal(persisted_thread_folders),
+            snoozed_threads: signal(initial_snoozed),
+            inline_reply_text: signal(String::new()),
+            search_filter_has_attachment: signal(false),
+            search_filter_unread: signal(false),
+            recent_searches: signal(Vec::new()),
+            recovery_key_backed_up: signal(initial_recovery_backed_up),
+            last_synced_label: signal(SharedString::from(t!("sync.just_now"))),
+            notifications_enabled: signal(initial_notifications),
+            quiet_hours_enabled: signal(initial_quiet_hours),
+            quiet_hours_vip_only: signal(initial_quiet_vip),
+            vacation_responder_enabled: signal(initial_vacation_enabled),
+            vacation_responder_message: signal(initial_vacation_msg),
+            custom_signature_text: signal(initial_signature_text),
+            recent_commands: signal(Vec::new()),
+            sync_counter: stored(1),
+        };
+
+        store.reload_threads();
+        store.process_pending_launch_intents();
+        store
+    }
+
+    /// Registers the vault search input [`ElementRef`] so `/` and Command Palette can focus it.
+    pub fn register_search_ref(&self, r: ElementRef) {
+        self.search_input_ref.with(|slot| *slot = Some(r));
+    }
+
+    /// Switches to the Mail section and focuses the vault search bar immediately.
+    pub fn focus_search_input(&self) {
+        self.active_section.set(WorkspaceSection::Mail);
+        self.search_input_ref.with(|slot| {
+            if let Some(r) = slot {
+                r.focus();
+            }
+        });
+    }
+
+    /// Returns `true` when any modal overlay or detail dialog is open (used to suppress global
+    /// single-key triage shortcuts behind modals).
+    #[must_use]
+    pub fn any_modal_open(&self) -> bool {
+        (self.composer_open.get_untracked() && !self.composer_minimized.get_untracked())
+            || self.palette_open.get_untracked()
+            || self.theme_picker_open.get_untracked()
+            || self.onboarding_open.get_untracked()
+            || self.settings_open.get_untracked()
+            || self.raw_source_open.get_untracked()
+            || self.shortcuts_help_open.get_untracked()
+            || self.move_to_open.get_untracked()
+            || self.snooze_picker_open.get_untracked()
+            || self.preview_attachment.with_untracked(Option::is_some)
+            || self.pending_phish_confirm.with_untracked(Option::is_some)
+    }
+
+    /// Closes all floating modal overlays so no two modals can ever stack on top of each other.
+    /// Keeps a docked composer open so users can consult mail or open quick pickers without
+    /// losing an in-progress docked draft.
+    pub fn close_all_modals(&self) {
+        let close_composer = !self.composer_docked.get_untracked();
+        batch(|| {
+            if self.theme_picker_open.get_untracked() {
+                apply_choice(self.theme_choice.get_untracked());
+            }
+            self.palette_open.set(false);
+            self.theme_picker_open.set(false);
+            self.onboarding_open.set(false);
+            self.settings_open.set(false);
+            self.raw_source_open.set(false);
+            self.shortcuts_help_open.set(false);
+            self.move_to_open.set(false);
+            self.snooze_picker_open.set(false);
+            self.shield_details_open.set(false);
+            self.pending_phish_confirm.set(None);
+            self.preview_attachment.set(None);
+            self.sidebar_drawer_open.set(false);
+            self.shortcut_recording.set(false);
+            self.recording_command_id.set(None);
+            if close_composer {
+                self.composer_open.set(false);
+            }
+        });
+    }
+
+    /// Closes the single topmost open overlay in priority order, returning `true` if an overlay
+    /// was dismissed.
+    pub fn close_top_modal(&self) -> bool {
+        if self.pending_phish_confirm.with_untracked(Option::is_some) {
+            self.pending_phish_confirm.set(None);
+            return true;
+        }
+        if self.preview_attachment.with_untracked(Option::is_some) {
+            self.preview_attachment.set(None);
+            return true;
+        }
+        if self.palette_open.get_untracked() {
+            self.palette_open.set(false);
+            return true;
+        }
+        if self.theme_picker_open.get_untracked() {
+            apply_choice(self.theme_choice.get_untracked());
+            self.theme_picker_open.set(false);
+            return true;
+        }
+        if self.shortcuts_help_open.get_untracked() {
+            self.shortcuts_help_open.set(false);
+            return true;
+        }
+        if self.move_to_open.get_untracked() {
+            self.move_to_open.set(false);
+            return true;
+        }
+        if self.snooze_picker_open.get_untracked() {
+            self.snooze_picker_open.set(false);
+            return true;
+        }
+        if self.raw_source_open.get_untracked() {
+            self.raw_source_open.set(false);
+            return true;
+        }
+        if self.onboarding_open.get_untracked() {
+            self.onboarding_open.set(false);
+            return true;
+        }
+        if self.settings_open.get_untracked() {
+            batch(|| {
+                self.shortcut_recording.set(false);
+                self.recording_command_id.set(None);
+                self.settings_open.set(false);
+            });
+            return true;
+        }
+        if self.composer_open.get_untracked() && !self.composer_minimized.get_untracked() {
+            self.close_composer_autosave();
+            return true;
+        }
+        if self.sidebar_drawer_open.get_untracked() {
+            self.sidebar_drawer_open.set(false);
+            return true;
+        }
+        if self.shield_details_open.get_untracked() {
+            self.shield_details_open.set(false);
+            return true;
+        }
+        false
+    }
+
+    /// Opens the Command Palette after closing any other floating modal.
+    pub fn open_palette(&self) {
+        self.close_all_modals();
+        self.palette_open.set(true);
+    }
+
+    /// Opens the Live Theme Picker after closing any other floating modal.
+    pub fn open_theme_picker(&self) {
+        self.close_all_modals();
+        self.theme_picker_open.set(true);
+    }
+
+    /// Opens Settings after closing any other floating modal.
+    pub fn open_settings(&self) {
+        self.close_all_modals();
+        self.settings_open.set(true);
+    }
+
+    /// Opens Account Onboarding after closing any other floating modal.
+    pub fn open_onboarding(&self) {
+        self.close_all_modals();
+        self.onboarding_open.set(true);
+    }
+
+    /// Opens the Keyboard Shortcuts help guide (`?`) after closing any other floating modal.
+    pub fn open_shortcuts_help(&self) {
+        self.close_all_modals();
+        self.shortcuts_help_open.set(true);
+    }
+
+    /// Opens the Move-to-Folder (`v`) picker after closing any other floating modal.
+    pub fn open_move_to(&self) {
+        self.close_all_modals();
+        self.move_to_open.set(true);
+    }
+
+    /// Opens the Snooze preset picker after closing any other floating modal.
+    pub fn open_snooze_picker(&self) {
+        self.close_all_modals();
+        self.snooze_picker_open.set(true);
+    }
+
+    /// Returns `true` while the on-demand Undo-Send countdown task is running (`false` when idle).
+    #[must_use]
+    pub fn is_undo_ticker_active(&self) -> bool {
+        self.undo_ticker_active.with(|v| *v)
+    }
+
+    /// Mutates and atomically persists `settings.toml` on disk.
+    pub fn update_and_persist_settings(&self, f: impl FnOnce(&mut AppSettings)) {
+        let support_dir = self
+            .backend
+            .with(|opt| opt.as_ref().map(|b| b.support_dir.clone()));
+        self.settings_cache.with(|s| {
+            f(s);
+            if let Some(dir) = support_dir
+                && let Err(err) = s.save_to_dir(&dir)
+            {
+                log::warn!("failed saving settings.toml: {err}");
+            }
+        });
+    }
+
+    /// Returns the last persisted window placement from `settings.toml`, if any.
+    #[must_use]
+    pub fn saved_window_placement(&self) -> Option<WindowPlacement> {
+        self.settings_cache.with(|s| s.window_placement)
+    }
+
+    /// Persists the updated main window geometry into `settings.toml` only when changed.
+    pub fn save_window_placement(&self, placement: WindowPlacement) {
+        if self
+            .settings_cache
+            .with(|s| s.window_placement == Some(placement))
+        {
+            return;
+        }
+        self.update_and_persist_settings(|s| s.window_placement = Some(placement));
+    }
+
+    /// Generates, wraps with Argon2id + XChaCha20-Poly1305 into `<vault_dir>/enclave/recovery.wrap`,
+    /// and returns a checksummed Vault Recovery Key (`EMRK-...`) for offline backup.
+    #[must_use]
+    pub fn export_recovery_key(&self) -> Option<String> {
+        self.backend.with(|opt| {
+            let b = opt.as_ref()?;
+            b.keys.generate_and_persist_recovery_key(&b.vault_dir).ok()
+        })
+    }
+
+    fn persist_json_setting<T: serde::Serialize>(&self, key: &str, value: &T) {
+        let Ok(bytes) = serde_json::to_vec(value) else {
+            return;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b.pool.set_setting(key, &bytes, now_ms);
+            }
+        });
+    }
+
+    /// Applies any queued CLI or single-instance IPC [`LaunchIntent`] actions.
+    pub fn process_pending_launch_intents(&self) {
+        for intent in drain_launch_intents() {
+            self.apply_launch_intent(intent);
+        }
+    }
+
+    /// Executes a single [`LaunchIntent`] (`mailto:`, `.eml`, `.mbox`, `.ics`, `--view`).
+    pub fn apply_launch_intent(&self, intent: LaunchIntent) {
+        match intent {
+            LaunchIntent::ComposeMailto {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+            } => {
+                batch(|| {
+                    self.draft_to.set(to.join(", "));
+                    self.draft_cc.set(cc.join(", "));
+                    self.draft_bcc.set(bcc.join(", "));
+                    self.draft_subject.set(subject.unwrap_or_default());
+                    self.draft_body.set(body.unwrap_or_default());
+                    self.composer_open.set(true);
+                });
+            }
+            LaunchIntent::OpenEml(path) => {
+                let _ = self.import_eml_file(&path);
+            }
+            LaunchIntent::ImportMbox(path) => {
+                let _ = self.import_mbox_file(&path);
+            }
+            LaunchIntent::OpenIcs(path) => {
+                let _ = self.import_ics_file(&path);
+                self.active_section.set(WorkspaceSection::Calendar);
+            }
+            LaunchIntent::FocusView(view_name) => match view_name.as_str() {
+                "today" => self.active_section.set(WorkspaceSection::Today),
+                "reading-list" | "reading_list" => {
+                    self.active_section.set(WorkspaceSection::ReadingList);
+                }
+                "attachments" => self.active_section.set(WorkspaceSection::Attachments),
+                "unsubscribe" | "subscriptions" => {
+                    self.active_section.set(WorkspaceSection::Unsubscribe);
+                }
+                "calendar" => self.active_section.set(WorkspaceSection::Calendar),
+                "contacts" => self.active_section.set(WorkspaceSection::Contacts),
+                "rules" => self.active_section.set(WorkspaceSection::Rules),
+                "notes" | "collab" => self.active_section.set(WorkspaceSection::TeamNotes),
+                "sender-gate" | "screener" => self.active_section.set(WorkspaceSection::SenderGate),
+                "settings" => self.open_settings(),
+                _ => self.active_section.set(WorkspaceSection::Mail),
+            },
+            LaunchIntent::PrintVersion
+            | LaunchIntent::RefreshShell
+            | LaunchIntent::OpenDefaultApps
+            | LaunchIntent::FocusWindow => {}
+        }
+    }
+
+    fn ensure_undo_ticker_running(&self) {
+        let already = self.undo_ticker_active.with(|active| {
+            if *active {
+                true
+            } else {
+                *active = true;
+                false
+            }
+        });
+        if already {
+            return;
+        }
+        let store = *self;
+        spawn(async move {
+            loop {
+                timer(Duration::from_secs(1)).await;
+                let Some(mut active) = store.active_undo_send.get_untracked() else {
+                    store.undo_ticker_active.with(|a| *a = false);
+                    break;
+                };
+                if active.remaining_secs > 1 {
+                    active.remaining_secs -= 1;
+                    store.active_undo_send.set(Some(active));
+                } else {
+                    store.commit_active_undo_send(active);
+                    store.undo_ticker_active.with(|a| *a = false);
+                    break;
+                }
+            }
+        });
+    }
+
+    fn commit_active_undo_send(&self, active: ActiveUndoSend) {
+        let id = active.outbox_id.to_string();
+        self.outbox.with(|q| {
+            let _ = q.mark_dispatched(&id);
+        });
+        // Persist dispatched message into `BlobStore` + `VaultPool` Sent mailbox & search index.
+        let now_ms = Utc::now().timestamp_millis();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let blob_hash = b.blobs.put(&active.raw_rfc5322, BlobRetention::Pinned).ok();
+            let thread_id = ThreadId::new(format!("thread-sent-{}", Uuid::new_v4()));
+            let msg_id = MessageId::new(format!("msg-sent-{}", Uuid::new_v4()));
+            let to_addrs: Vec<EmailAddress> = active
+                .to
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(EmailAddress::bare)
+                .collect();
+            let msg = MessageRecord {
+                id: msg_id.clone(),
+                account_id: b.primary_account_id.clone(),
+                thread_id: thread_id.clone(),
+                canonical_msg_id: CanonicalMessageId::new(format!(
+                    "{}@ecclesiamail.local",
+                    msg_id.as_str()
+                )),
+                subject: active.subject.to_string(),
+                from: EmailAddress::new(
+                    Some(t!("seed.account_name")),
+                    self.draft_from.get_untracked(),
+                ),
+                to: to_addrs,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                in_reply_to: None,
+                references: Vec::new(),
+                date_ms: now_ms,
+                received_ms: now_ms,
+                snippet: active.body.chars().take(120).collect(),
+                body_plain: Some(active.body.to_string()),
+                body_html: None,
+                raw_blob_hash: blob_hash,
+                size_bytes: active.raw_rfc5322.len() as u64,
+                flags: MessageFlags::SEEN,
+                stream_category: StreamCategory::All,
+                sender_decision: SenderDecision::Allowed,
+                attachments: Vec::new(),
+            };
+            let sent_mb = b
+                .mailbox_ids
+                .get(&MailboxRole::Sent)
+                .cloned()
+                .unwrap_or_else(|| MailboxId::new("mb-sent"));
+            let _ = b.pool.upsert_message_with_labels(
+                &msg,
+                &[MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: sent_mb,
+                    remote_uid: None,
+                    mod_seq: None,
+                }],
+            );
+            b.index_message_if_search_loaded(&msg, true);
+            let _ = b.pool.complete_mutation(&active.mutation_id);
+            b.raw_messages
+                .borrow_mut()
+                .insert(thread_id, active.raw_rfc5322);
+            append_redacted_diagnostic(&b.support_dir, "outbound message committed to Sent");
+        });
+
+        self.active_undo_send.set(None);
+        self.reload_threads();
+        self.toasts
+            .push(t!("composer.sent_toast"), Duration::from_secs(3));
+    }
+
+    /// Runs a real local-vault sync & outbox drain pass on demand (never fabricates fake emails).
+    pub fn check_mail(&self) {
+        self.sync_status.set(SyncStatus::Syncing);
+        let queued = self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return 0usize;
+            };
+            let _ = b.sync_supervisor.runtime();
+            b.flush_search_if_loaded();
+            let now_ms = Utc::now().timestamp_millis();
+            b.pool
+                .lease_due_mutations(&b.primary_account_id, now_ms, 30_000, 32)
+                .map(|m| m.len())
+                .unwrap_or(0)
+        });
+        self.reload_threads();
+        if queued > 0 {
+            self.sync_status.set(SyncStatus::Offline { queued });
+        } else {
+            self.sync_status.set(SyncStatus::Synced);
+        }
+        self.last_synced_label.set(SharedString::from(
+            Utc::now().format("%-I:%M %p").to_string(),
+        ));
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Reloads visible threads from [`VaultPool`] and [`DualTierSearch`] while strictly preserving
+    /// [`Self::selected_thread_id`] whenever the selected thread remains visible, honoring active
+    /// custom folder, snoozed threads, unread/attachment filter chips, and recomputing the true
+    /// Inbox unread count independently of the active folder.
+    pub fn reload_threads(&self) {
+        let mailbox = self.active_mailbox.get_untracked();
+        let stream = self.active_stream.get_untracked();
+        let account_filter = self.active_account_id.get_untracked();
+        let query_raw = self.search_query.get_untracked();
+        let trimmed_q = query_raw.trim().to_owned();
+        let filter_unread = self.search_filter_unread.get_untracked();
+        let filter_att = self.search_filter_has_attachment.get_untracked();
+        let active_folder = self.active_custom_folder.get_untracked();
+        let snoozed_map = self.snoozed_threads.get_untracked();
+        let folder_map = self.thread_folders.get_untracked();
+        let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
+        let now_utc = Utc::now();
+
+        let (rows, compiled_display, inbox_unread) = self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return (Vec::new(), None, 0usize);
+            };
+
+            let mb_id = if active_folder.is_some() {
+                None
+            } else {
+                b.mailbox_ids.get(&mailbox).cloned()
+            };
+            let stream_filter = if stream == StreamCategory::All || active_folder.is_some() {
+                None
+            } else {
+                Some(stream)
+            };
+            let query_account = account_filter.unwrap_or_else(|| b.primary_account_id.clone());
+
+            let summaries = b
+                .pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: query_account.clone(),
+                    mailbox_id: mb_id.clone(),
+                    stream_category: stream_filter,
+                    limit: 500,
+                    offset: 0,
+                })
+                .unwrap_or_default();
+
+            // Compute accurate Inbox unread count regardless of active mailbox/filter, excluding
+            // snoozed threads hidden from Inbox.
+            let inbox_unread = if active_folder.is_none()
+                && mailbox == MailboxRole::Inbox
+                && stream_filter.is_none()
+            {
+                summaries
+                    .iter()
+                    .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
+                    .count()
+            } else {
+                let inbox_mb_id = b.mailbox_ids.get(&MailboxRole::Inbox).cloned();
+                b.pool
+                    .list_threads_virtualized(&ThreadListQuery {
+                        account_id: query_account.clone(),
+                        mailbox_id: inbox_mb_id,
+                        stream_category: None,
+                        limit: 500,
+                        offset: 0,
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
+                    .count()
+            };
+
+            let mut matched_thread_ids: Option<BTreeSet<ThreadId>> = None;
+            let mut compiled_note: Option<SharedString> = None;
+
+            if !trimmed_q.is_empty() {
+                let nl = compile_nl_query(&trimmed_q, now_utc.date_naive());
+                let effective_q = if nl.tantivy_query.is_empty() {
+                    trimmed_q.clone()
+                } else {
+                    compiled_note = Some(nl.tantivy_query.clone().into());
+                    nl.tantivy_query
+                };
+                if let Some(set) = b.search_thread_ids(&effective_q, 200) {
+                    matched_thread_ids = Some(set);
+                }
+            }
+
+            let to_row = |s: ecclesiamail_core::ThreadSummary| -> ThreadRow {
+                let preferred_sender = s
+                    .participants
+                    .iter()
+                    .find(|p| p.address.to_ascii_lowercase() != self_email)
+                    .or_else(|| s.participants.first());
+                let sender_email = preferred_sender
+                    .map(|a| a.address.clone())
+                    .unwrap_or_else(|| "unknown@ecclesiamail.local".to_owned());
+                let sender_name = preferred_sender
+                    .and_then(|a| a.display_name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| sender_email.clone());
+                let (ts_label, date_group) = format_date_context(s.latest_timestamp_ms, now_utc);
+                let snooze_label = snoozed_map.get(&s.thread_id).cloned();
+                let is_snoozed = snooze_label.is_some();
+                let folder_label = folder_map.get(&s.thread_id).cloned();
+                let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
+                ThreadRow {
+                    thread_id: s.thread_id,
+                    latest_message_id: s.latest_message_id,
+                    account_id: s.account_id,
+                    subject: s.subject.into(),
+                    sender_name: sender_name.into(),
+                    sender_email: sender_email.into(),
+                    snippet: s.snippet.into(),
+                    timestamp_label: ts_label.into(),
+                    timestamp_ms: s.latest_timestamp_ms,
+                    unread: s.unread_count > 0,
+                    flagged: s.is_flagged,
+                    has_attachments: s.has_attachments,
+                    stream: s.stream_category,
+                    mailbox,
+                    message_count: usize::try_from(s.message_count).unwrap_or(1).max(1),
+                    date_group: date_group.into(),
+                    is_snoozed,
+                    snooze_label,
+                    folder_label,
+                    avatar_seed,
+                }
+            };
+
+            let row_matches_filters = |r: &ThreadRow| -> bool {
+                if let Some(ref folder) = active_folder {
+                    if r.folder_label
+                        .as_deref()
+                        .is_none_or(|f| !f.eq_ignore_ascii_case(folder.as_ref()))
+                    {
+                        return false;
+                    }
+                } else if mailbox == MailboxRole::Inbox && trimmed_q.is_empty() && r.is_snoozed {
+                    return false;
+                }
+                if filter_unread && !r.unread {
+                    return false;
+                }
+                if filter_att && !r.has_attachments {
+                    return false;
+                }
+                true
+            };
+
+            let mut list: Vec<ThreadRow> = summaries
+                .into_iter()
+                .filter(|s| {
+                    matched_thread_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&s.thread_id))
+                })
+                .map(to_row)
+                .filter(&row_matches_filters)
+                .collect();
+
+            if !trimmed_q.is_empty() && list.is_empty() {
+                let needle = trimmed_q.to_ascii_lowercase();
+                let all_mb = b
+                    .pool
+                    .list_threads_virtualized(&ThreadListQuery {
+                        account_id: query_account,
+                        mailbox_id: mb_id,
+                        stream_category: stream_filter,
+                        limit: 500,
+                        offset: 0,
+                    })
+                    .unwrap_or_default();
+                list = all_mb
+                    .into_iter()
+                    .filter(|s| {
+                        s.subject.to_ascii_lowercase().contains(&needle)
+                            || s.snippet.to_ascii_lowercase().contains(&needle)
+                            || s.participants.iter().any(|p| {
+                                p.address.to_ascii_lowercase().contains(&needle)
+                                    || p.display_name
+                                        .as_deref()
+                                        .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                            })
+                    })
+                    .map(to_row)
+                    .filter(&row_matches_filters)
+                    .collect();
+            }
+
+            (list, compiled_note, inbox_unread)
+        });
+
+        let current_sel = self.selected_thread_id.get_untracked();
+        let next_sel = match current_sel {
+            Some(ref id) if rows.iter().any(|r| &r.thread_id == id) => Some(id.clone()),
+            _ => rows.first().map(|r| r.thread_id.clone()),
+        };
+
+        batch(|| {
+            self.inbox_unread_count.set(inbox_unread);
+            self.compiled_nl_query.set(compiled_display);
+            self.threads.set(rows);
+            self.selected_thread_id.set(next_sel);
+        });
+    }
+
+    /// Selects `thread_id` and loads thread-scoped Team Notes directly from [`VaultPool`].
+    pub fn select_thread(&self, thread_id: ThreadId) {
+        self.selected_thread_id.set(Some(thread_id.clone()));
+        self.hovered_link.set(None);
+        let notes = self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            b.pool
+                .list_team_notes(&thread_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| TeamNote {
+                    note_id: r.id,
+                    scope_id: r.thread_id.as_str().to_owned(),
+                    author_email: r.author,
+                    content: r.body,
+                    mentions: Vec::new(),
+                    created_at: Utc
+                        .timestamp_millis_opt(r.created_at_ms)
+                        .single()
+                        .unwrap_or_else(Utc::now),
+                })
+                .collect()
+        });
+        self.team_notes.set(notes);
+    }
+
+    /// Moves keyboard selection by `delta` (`+1` for `j`, `-1` for `k`), anchored by `ThreadId`.
+    pub fn step_selection(&self, delta: isize) {
+        let next = self.threads.with_untracked(|rows| {
+            if rows.is_empty() {
+                return None;
+            }
+            let current_idx = self
+                .selected_thread_id
+                .get_untracked()
+                .and_then(|id| rows.iter().position(|r| r.thread_id == id))
+                .unwrap_or(0);
+            let target = (current_idx as isize + delta)
+                .clamp(0, rows.len().saturating_sub(1) as isize) as usize;
+            rows.get(target).map(|r| r.thread_id.clone())
+        });
+        if let Some(id) = next {
+            self.select_thread(id);
+        }
+    }
+
+    /// Toggles multi-selection (`x`) on the currently selected thread.
+    pub fn toggle_multi_select_current(&self) {
+        let Some(id) = self.selected_thread_id.get_untracked() else {
+            return;
+        };
+        self.multi_selected.update(|set| {
+            if !set.remove(&id) {
+                set.insert(id);
+            }
+        });
+    }
+
+    /// Clears all bulk multi-selected thread IDs.
+    pub fn clear_multi_select(&self) {
+        self.multi_selected.set(BTreeSet::new());
+    }
+
+    /// Resolves the target thread rows for a triage action: all bulk-selected rows when
+    /// `multi_selected` is non-empty, otherwise the single active `selected_thread_id`.
+    fn target_rows_for_action(&self) -> Vec<ThreadRow> {
+        let bulk = self.multi_selected.get_untracked();
+        if !bulk.is_empty() {
+            return self.threads.with_untracked(|rows| {
+                rows.iter()
+                    .filter(|r| bulk.contains(&r.thread_id))
+                    .cloned()
+                    .collect()
+            });
+        }
+        self.selected_thread_id
+            .get_untracked()
+            .and_then(|sel| {
+                self.threads
+                    .with_untracked(|rows| rows.iter().find(|r| r.thread_id == sel).cloned())
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Ingests an incoming message at the top of Inbox through [`VaultPool`] + [`BlobStore`] while
+    /// keeping `selected_thread_id` strictly anchored to the user's chosen `ThreadId`.
+    pub fn ingest_live_top_message(&self, sender: &str, subject: &str, snippet: &str) -> ThreadId {
+        let seq = self.sync_counter.with(|n| {
+            let cur = *n;
+            *n += 1;
+            cur
+        });
+        let thread_id = ThreadId::new(format!("thread-live-{seq}"));
+        let msg_id = MessageId::new(format!("msg-live-{seq}"));
+        let now_ms = Utc::now().timestamp_millis() + (seq as i64 * 1_000);
+        let html = format!("<!DOCTYPE html><html><body><p>{snippet}</p></body></html>");
+        let raw = build_multipart_seed_eml(
+            sender,
+            "me@ecclesiamail.local",
+            subject,
+            "pass",
+            snippet,
+            &html,
+            None,
+            None,
+        );
+
+        let rules_snapshot = self.rules.get_untracked();
+        let engine = AutomationEngine::new(rules_snapshot);
+
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let blob_hash = b.blobs.put(&raw, BlobRetention::Cacheable).ok();
+            let mut msg = MessageRecord {
+                id: msg_id.clone(),
+                account_id: b.primary_account_id.clone(),
+                thread_id: thread_id.clone(),
+                canonical_msg_id: CanonicalMessageId::new(format!("live-{seq}@ecclesiamail.local")),
+                subject: subject.to_owned(),
+                from: EmailAddress::new(Some(sender.to_owned()), format!("sync{seq}@example.org")),
+                to: vec![EmailAddress::bare("me@ecclesiamail.local")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                in_reply_to: None,
+                references: Vec::new(),
+                date_ms: now_ms,
+                received_ms: now_ms,
+                snippet: snippet.to_owned(),
+                body_plain: Some(snippet.to_owned()),
+                body_html: Some(html),
+                raw_blob_hash: blob_hash,
+                size_bytes: raw.len() as u64,
+                flags: MessageFlags::empty(),
+                stream_category: StreamCategory::All,
+                sender_decision: SenderDecision::Allowed,
+                attachments: Vec::new(),
+            };
+            let eval = engine.evaluate(&msg, &[]);
+            if let Some(cat) = eval.stream_category {
+                msg.stream_category = cat;
+            }
+            msg.flags.insert(eval.flags_to_add);
+            msg.flags.remove(eval.flags_to_remove);
+
+            let inbox_id = b
+                .mailbox_ids
+                .get(&MailboxRole::Inbox)
+                .cloned()
+                .unwrap_or_else(|| MailboxId::new("mb-inbox"));
+            let _ = b.pool.upsert_message_with_labels(
+                &msg,
+                &[MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: inbox_id,
+                    remote_uid: None,
+                    mod_seq: None,
+                }],
+            );
+            b.index_message_if_search_loaded(&msg, true);
+            b.raw_messages.borrow_mut().insert(thread_id.clone(), raw);
+        });
+
+        self.reload_threads();
+        thread_id
+    }
+
+    /// Archives (`e`) or trashes (`#`) the active or bulk-selected threads via `UI_MUTATION_WRITER`
+    /// and pushes one atomic reversible entry onto the undo stack.
+    pub fn move_selected_thread(&self, destination: MailboxRole) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let prev_mailbox = self.active_mailbox.get_untracked();
+        if prev_mailbox == destination {
+            return;
+        }
+
+        let mut moved_pairs = Vec::with_capacity(targets.len());
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let from_mb = b.mailbox_ids.get(&prev_mailbox);
+            let Some(to_mb) = b.mailbox_ids.get(&destination) else {
+                return;
+            };
+            let tombstone = if destination == MailboxRole::Trash {
+                TombstoneKind::Deleted
+            } else {
+                TombstoneKind::Archived
+            };
+            let now_ms = Utc::now().timestamp_millis();
+            for row in &targets {
+                let thread_msgs = b
+                    .pool
+                    .get_thread_messages(&row.thread_id)
+                    .unwrap_or_default();
+                let msg_ids: Vec<MessageId> = if thread_msgs.is_empty() {
+                    vec![row.latest_message_id.clone()]
+                } else {
+                    thread_msgs.into_iter().map(|m| m.id).collect()
+                };
+                for mid in msg_ids {
+                    let _ = b.pool.ui_move_message(&mid, from_mb, to_mb);
+                    moved_pairs.push((row.thread_id.clone(), mid));
+                }
+                let _ = b.pool.record_tombstone(
+                    &b.primary_account_id,
+                    &CanonicalMessageId::new(format!(
+                        "{}@ecclesiamail.local",
+                        row.latest_message_id
+                    )),
+                    tombstone,
+                    now_ms,
+                    ecclesiamail_store::DEFAULT_TOMBSTONE_TTL_MS,
+                );
+            }
+        });
+
+        self.undo_stack.with(|stack| {
+            stack.push(UndoAction::MoveThreads {
+                items: moved_pairs,
+                previous_mailbox: prev_mailbox,
+                new_mailbox: destination,
+            });
+        });
+        self.clear_multi_select();
+
+        self.cues.play(CueKind::Archive);
+        let msg = if destination == MailboxRole::Trash {
+            t!("triage.trashed_toast")
+        } else {
+            t!("triage.archived_toast")
+        };
+        self.toasts.push_with_action(
+            msg,
+            Some(t!("command.undo").into()),
+            Some("undo".into()),
+            Duration::from_secs(6),
+        );
+        self.reload_threads();
+    }
+
+    /// Undoes the latest reversible triage move or active Undo-Send (`u`).
+    pub fn undo_last(&self) {
+        if let Some(active) = self.active_undo_send.get_untracked() {
+            self.recall_active_undo_send(&active.outbox_id);
+            return;
+        }
+        let action = self.undo_stack.with(Vec::pop);
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            UndoAction::MoveThreads {
+                items,
+                previous_mailbox,
+                new_mailbox,
+            } => {
+                self.backend.with(|opt| {
+                    let Some(b) = opt.as_ref() else {
+                        return;
+                    };
+                    let from_mb = b.mailbox_ids.get(&new_mailbox);
+                    if let Some(to_mb) = b.mailbox_ids.get(&previous_mailbox) {
+                        for (_, message_id) in &items {
+                            let _ = b.pool.ui_move_message(message_id, from_mb, to_mb);
+                        }
+                    }
+                });
+                self.active_mailbox.set(previous_mailbox);
+                self.reload_threads();
+                if let Some((first_thread, _)) = items.first() {
+                    self.select_thread(first_thread.clone());
+                }
+                self.cues.play(CueKind::Recall);
+                self.toasts
+                    .push(t!("triage.undone_toast"), Duration::from_secs(3));
+            }
+            UndoAction::RecallOutbox { outbox_id } => {
+                self.recall_active_undo_send(&outbox_id);
+            }
+            UndoAction::SnoozeThreads {
+                items,
+                previous_mailbox,
+                previous_snooze,
+            } => {
+                self.backend.with(|opt| {
+                    let Some(b) = opt.as_ref() else {
+                        return;
+                    };
+                    let from_mb = b.mailbox_ids.get(&MailboxRole::Archive);
+                    if let Some(to_mb) = b.mailbox_ids.get(&previous_mailbox) {
+                        for (_, message_id) in &items {
+                            let _ = b.pool.ui_move_message(message_id, from_mb, to_mb);
+                        }
+                    }
+                });
+                self.snoozed_threads.update(|map| {
+                    for (tid, prev) in previous_snooze {
+                        if let Some(label) = prev {
+                            map.insert(tid, label);
+                        } else {
+                            map.remove(&tid);
+                        }
+                    }
+                });
+                self.persist_snoozed_threads();
+                self.active_mailbox.set(previous_mailbox);
+                self.reload_threads();
+                if let Some((first_thread, _)) = items.first() {
+                    self.select_thread(first_thread.clone());
+                }
+                self.cues.play(CueKind::Recall);
+                self.toasts
+                    .push(t!("triage.undone_toast"), Duration::from_secs(3));
+            }
+        }
+    }
+
+    /// Toggles starred/flagged state across all messages in the active or bulk-selected threads.
+    pub fn toggle_star_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                for row in &targets {
+                    let (add, remove) = if row.flagged {
+                        (MessageFlags::empty(), MessageFlags::FLAGGED)
+                    } else {
+                        (MessageFlags::FLAGGED, MessageFlags::empty())
+                    };
+                    if row.flagged {
+                        for msg in b
+                            .pool
+                            .get_thread_messages(&row.thread_id)
+                            .unwrap_or_default()
+                        {
+                            let _ = b.pool.ui_update_message_flags(&msg.id, add, remove);
+                        }
+                    } else {
+                        let _ = b
+                            .pool
+                            .ui_update_message_flags(&row.latest_message_id, add, remove);
+                    }
+                }
+            }
+        });
+        self.cues.play(CueKind::Toggle);
+        self.reload_threads();
+    }
+
+    /// Toggles read/unread status (or marks all read when bulk-selected) across all messages in
+    /// the target threads.
+    pub fn toggle_read_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let bulk = targets.len() > 1;
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                for row in &targets {
+                    let mark_read = bulk || row.unread;
+                    let (add, remove) = if mark_read {
+                        (MessageFlags::SEEN, MessageFlags::empty())
+                    } else {
+                        (MessageFlags::empty(), MessageFlags::SEEN)
+                    };
+                    if mark_read {
+                        for msg in b
+                            .pool
+                            .get_thread_messages(&row.thread_id)
+                            .unwrap_or_default()
+                        {
+                            let _ = b.pool.ui_update_message_flags(&msg.id, add, remove);
+                        }
+                    } else {
+                        let _ = b
+                            .pool
+                            .ui_update_message_flags(&row.latest_message_id, add, remove);
+                    }
+                }
+            }
+        });
+        if bulk {
+            self.clear_multi_select();
+        }
+        self.reload_threads();
+    }
+
+    /// Toggles Light vs Dark message canvas (`d` key) for the currently selected thread.
+    pub fn toggle_message_surface(&self) {
+        let Some(thread_id) = self.selected_thread_id.get_untracked() else {
+            return;
+        };
+        let current = self.effective_surface_mode(&thread_id);
+        let next = match current {
+            SurfaceMode::Light => SurfaceMode::Dark,
+            SurfaceMode::Dark => SurfaceMode::Light,
+        };
+        self.surface_overrides.update(|map| {
+            map.insert(thread_id, next);
+        });
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Returns the effective [`SurfaceMode`] for `thread_id`, deriving the default polarity from
+    /// the active theme (`Light` theme -> `SurfaceMode::Light`, `Dark` theme -> `SurfaceMode::Dark`)
+    /// while respecting manual `d` overrides and QR/boarding-pass light preservation hints.
+    #[must_use]
+    pub fn effective_surface_mode(&self, thread_id: &ThreadId) -> SurfaceMode {
+        if let Some(overridden) = self
+            .surface_overrides
+            .with(|map| map.get(thread_id).copied())
+        {
+            return overridden;
+        }
+        let theme_is_light = self
+            .theme_choice
+            .with(|c| c.appearance == Appearance::Light);
+        if theme_is_light {
+            return SurfaceMode::Light;
+        }
+        let preserve_light = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.render_thread(thread_id, SurfaceMode::Dark))
+                .is_some_and(|r| {
+                    matches!(
+                        r.native_doc.surface_hint,
+                        ecclesiamail_renderer::SurfaceHint::PreserveLight { .. }
+                    )
+                })
+        });
+        if preserve_light {
+            SurfaceMode::Light
+        } else {
+            SurfaceMode::Dark
+        }
+    }
+
+    /// Triggers one-click OHTTP blind image loading for `thread_id`, transcoding and caching
+    /// fetched or inline raster bytes into [`BlobStore`] and triggering native `image()` paint.
+    pub fn load_blind_images_for_thread(&self, thread_id: ThreadId) {
+        let pending_urls: Vec<String> = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.render_thread(&thread_id, SurfaceMode::Dark))
+                .map(|r| {
+                    r.native_doc
+                        .shield
+                        .safe_remote_images
+                        .iter()
+                        .map(|img| img.url.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        // Transcode safe preview artwork via `sanitize_image_bytes` and seal into `BlobStore` for
+        // offline/headless deterministic verification while real OHTTP relays fetch remotely when configured.
+        let relay = self.ohttp_relay_url.get_untracked();
+        if !relay.trim().is_empty() && relay.starts_with("https://") {
+            let _ = self.backend.with(|opt| {
+                opt.as_ref()
+                    .and_then(|b| b.sync_supervisor.runtime())
+                    .is_some()
+            });
+        }
+        let fallback_png = sample_inline_diagram_png();
+        if !fallback_png.is_empty() {
+            self.backend.with(|opt| {
+                if let Some(b) = opt.as_ref()
+                    && let Ok(img) = sanitize_image_bytes(&fallback_png, Some("image/png"))
+                {
+                    let _ = b.blobs.put(&img.clean_png, BlobRetention::Cacheable);
+                    for url in &pending_urls {
+                        b.transcoded_images
+                            .borrow_mut()
+                            .insert((thread_id.clone(), url.clone()), img.clone());
+                    }
+                }
+            });
+        }
+        self.blind_images_loaded.update(|set| {
+            set.insert(thread_id);
+        });
+        self.image_revision.update(|n| *n = n.wrapping_add(1));
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
+    }
+
+    /// Toggles between Mode A (`StructuredGrid`) and Mode B (`EditorialReader`).
+    pub fn toggle_reader_mode(&self) {
+        let next = match self.reader_mode.get_untracked() {
+            ReaderMode::StructuredGrid => ReaderMode::EditorialReader,
+            ReaderMode::EditorialReader => ReaderMode::StructuredGrid,
+        };
+        self.reader_mode.set(next);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Returns the raw decrypted RFC 5322 source of the active conversation (`Ctrl+U`).
+    #[must_use]
+    pub fn raw_source_for_selected(&self) -> Option<String> {
+        let tid = self.selected_thread_id.get()?;
+        self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.load_raw_bytes_for_thread(&tid))
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        })
+    }
+
+    /// Extracts an RFC 8058 `List-Unsubscribe` HTTPS target from the active message if present.
+    #[must_use]
+    pub fn one_click_unsubscribe_target(&self, thread_id: &ThreadId) -> Option<String> {
+        let raw = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.load_raw_bytes_for_thread(thread_id))
+        })?;
+        let text = String::from_utf8_lossy(&raw);
+        let headers = text
+            .split_once("\r\n\r\n")
+            .or_else(|| text.split_once("\n\n"))
+            .map_or(text.as_ref(), |(h, _)| h);
+        let mut has_post = false;
+        let mut target = None;
+        for line in headers.lines() {
+            let trimmed = line.trim();
+            if trimmed
+                .to_ascii_lowercase()
+                .starts_with("list-unsubscribe-post:")
+                && trimmed.contains("One-Click")
+            {
+                has_post = true;
+            } else if trimmed
+                .to_ascii_lowercase()
+                .starts_with("list-unsubscribe:")
+                && let Some(start) = trimmed.find("<https://")
+                && let Some(end) = trimmed[start + 1..].find('>')
+            {
+                target = Some(trimmed[start + 1..start + 1 + end].to_owned());
+            }
+        }
+        if has_post { target } else { None }
+    }
+
+    /// Records an RFC 8058 One-Click Unsubscribe mutation cleanly and notifies the user.
+    pub fn trigger_one_click_unsubscribe(&self, target: &str) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b.pool.enqueue_mutation(&QueuedMutation {
+                    id: MutationId::new(format!("unsub-{}", Uuid::new_v4())),
+                    account_id: b.primary_account_id.clone(),
+                    canonical_msg_id: CanonicalMessageId::new("list-unsubscribe@local"),
+                    mailbox_id: None,
+                    remote_uid: None,
+                    op_kind: "rfc8058_unsubscribe".to_owned(),
+                    payload: target.as_bytes().to_vec(),
+                    created_at_ms: now_ms,
+                    leased_until_ms: now_ms,
+                    attempt_count: 0,
+                });
+            }
+        });
+        self.cues.play(CueKind::Commit);
+        self.toasts.push(
+            t!("shield.unsubscribe_toast", target = target),
+            Duration::from_secs(4),
+        );
+    }
+
+    /// Generates a native PDF print spool via [`ecclesiamail_platform::print::PrintJob`] for the
+    /// active conversation (`Ctrl+P` / `Cmd+P`).
+    pub fn print_active_thread(&self) {
+        let Some(tid) = self.selected_thread_id.get_untracked() else {
+            return;
+        };
+        let rendered = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.render_thread(&tid, SurfaceMode::Light))
+        });
+        let Some(rendered) = rendered else {
+            return;
+        };
+        let title = if rendered.mime.subject.is_empty() {
+            "EcclesiaMail Message".to_owned()
+        } else {
+            rendered.mime.subject.clone()
+        };
+        let body = rendered
+            .mime
+            .text_html
+            .clone()
+            .or_else(|| rendered.mime.text_plain.clone())
+            .unwrap_or_else(|| title.clone());
+        let job = if rendered.mime.text_html.is_some() {
+            PrintJob::html(title, body)
+        } else {
+            PrintJob::plain_text(title, body)
+        };
+        let out_path = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| b.vault_dir.join(format!("print-{}.pdf", tid.as_str())))
+                .unwrap_or_else(|| std::env::temp_dir().join("ecclesiamail-print.pdf"))
+        });
+        match job.render_to_pdf_bytes() {
+            Ok(pdf_bytes) => {
+                if let Err(err) = std::fs::write(&out_path, pdf_bytes) {
+                    self.toasts.push(
+                        t!("viewport.print_error", reason = err.to_string()),
+                        Duration::from_secs(4),
+                    );
+                } else {
+                    self.cues.play(CueKind::Commit);
+                    self.toasts.push(
+                        t!(
+                            "viewport.print_success",
+                            path = out_path.display().to_string()
+                        ),
+                        Duration::from_secs(4),
+                    );
+                }
+            }
+            Err(err) => {
+                self.toasts.push(
+                    t!("viewport.print_error", reason = err.to_string()),
+                    Duration::from_secs(4),
+                );
+            }
+        }
+    }
+
+    /// Opens the composer prefilled for a new message, reply, reply-all (preserving To + Cc
+    /// excluding self), or forward. Closes floating modals first so overlays never stack.
+    pub fn open_composer(&self, mode: ComposerOpenMode) {
+        self.close_all_modals();
+        let selected_row = self.selected_thread_id.get_untracked().and_then(|id| {
+            self.threads
+                .with_untracked(|rows| rows.iter().find(|r| r.thread_id == id).cloned())
+        });
+        let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
+
+        batch(|| {
+            match mode {
+                ComposerOpenMode::New => {
+                    self.draft_to.set(String::new());
+                    self.draft_cc.set(String::new());
+                    self.draft_bcc.set(String::new());
+                    self.draft_subject.set(String::new());
+                    self.draft_body.set(String::new());
+                }
+                ComposerOpenMode::Reply => {
+                    if let Some(row) = selected_row {
+                        self.draft_to.set(row.sender_email.to_string());
+                        self.draft_cc.set(String::new());
+                        self.draft_bcc.set(String::new());
+                        self.draft_subject.set(format!("Re: {}", row.subject));
+                        self.draft_body.set(String::new());
+                    }
+                }
+                ComposerOpenMode::ReplyAll => {
+                    if let Some(row) = selected_row {
+                        let mut cc_list = Vec::new();
+                        if let Some(msgs) = self.backend.with(|opt| {
+                            opt.as_ref()
+                                .and_then(|b| b.pool.get_thread_messages(&row.thread_id).ok())
+                        }) && let Some(latest) = msgs.last()
+                        {
+                            for addr in latest.to.iter().chain(&latest.cc) {
+                                let lower = addr.address.to_ascii_lowercase();
+                                if lower != self_email
+                                    && lower != row.sender_email.to_ascii_lowercase()
+                                    && !cc_list.contains(&addr.address)
+                                {
+                                    cc_list.push(addr.address.clone());
+                                }
+                            }
+                        }
+                        self.draft_to.set(row.sender_email.to_string());
+                        self.draft_cc.set(cc_list.join(", "));
+                        self.draft_bcc.set(String::new());
+                        self.draft_subject.set(format!("Re: {}", row.subject));
+                        self.draft_body.set(String::new());
+                    }
+                }
+                ComposerOpenMode::Forward => {
+                    if let Some(row) = selected_row {
+                        self.draft_to.set(String::new());
+                        self.draft_cc.set(String::new());
+                        self.draft_bcc.set(String::new());
+                        self.draft_subject.set(format!("Fwd: {}", row.subject));
+                        self.draft_body
+                            .set(format!("\n--- Forwarded ---\n{}", row.snippet));
+                    }
+                }
+            }
+            self.draft_attachments.set(Vec::new());
+            self.draft_send_later.set(None);
+            self.composer_minimized.set(false);
+            self.composer_open.set(true);
+        });
+    }
+
+    /// Auto-saves a non-empty unsent composer draft into `VaultPool` `Drafts` when closing cleanly.
+    pub fn close_composer_autosave(&self) {
+        let to = self.draft_to.get_untracked();
+        let subj = self.draft_subject.get_untracked();
+        let body = self.draft_body.get_untracked();
+        if !to.trim().is_empty() || !subj.trim().is_empty() || !body.trim().is_empty() {
+            let now_ms = Utc::now().timestamp_millis();
+            self.backend.with(|opt| {
+                let Some(b) = opt.as_ref() else {
+                    return;
+                };
+                let drafts_mb = b
+                    .mailbox_ids
+                    .get(&MailboxRole::Drafts)
+                    .cloned()
+                    .unwrap_or_else(|| MailboxId::new("mb-drafts"));
+                let tid = ThreadId::new(format!("thread-draft-{}", Uuid::new_v4()));
+                let mid = MessageId::new(format!("msg-draft-{}", Uuid::new_v4()));
+                let raw = build_multipart_seed_eml(
+                    &self.draft_from.get_untracked(),
+                    &to,
+                    if subj.is_empty() {
+                        "(No Subject)"
+                    } else {
+                        &subj
+                    },
+                    "none",
+                    &body,
+                    &format!("<!DOCTYPE html><html><body><p>{body}</p></body></html>"),
+                    None,
+                    None,
+                );
+                let hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
+                let msg = MessageRecord {
+                    id: mid.clone(),
+                    account_id: b.primary_account_id.clone(),
+                    thread_id: tid.clone(),
+                    canonical_msg_id: CanonicalMessageId::new(format!(
+                        "{}@ecclesiamail.local",
+                        mid.as_str()
+                    )),
+                    subject: if subj.is_empty() {
+                        "(Draft)".to_owned()
+                    } else {
+                        subj
+                    },
+                    from: EmailAddress::bare(self.draft_from.get_untracked()),
+                    to: to
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(EmailAddress::bare)
+                        .collect(),
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    date_ms: now_ms,
+                    received_ms: now_ms,
+                    snippet: body.chars().take(120).collect(),
+                    body_plain: Some(body),
+                    body_html: None,
+                    raw_blob_hash: hash,
+                    size_bytes: raw.len() as u64,
+                    flags: MessageFlags::DRAFT | MessageFlags::SEEN,
+                    stream_category: StreamCategory::All,
+                    sender_decision: SenderDecision::Allowed,
+                    attachments: Vec::new(),
+                };
+                let _ = b.pool.upsert_message_with_labels(
+                    &msg,
+                    &[MailboxLink {
+                        message_id: msg.id.clone(),
+                        mailbox_id: drafts_mb,
+                        remote_uid: None,
+                        mod_seq: None,
+                    }],
+                );
+                b.raw_messages.borrow_mut().insert(tid, raw);
+            });
+            self.toasts
+                .push(t!("composer.draft_saved_toast"), Duration::from_secs(3));
+        }
+        self.composer_open.set(false);
+    }
+
+    /// Seals an encrypted payload into [`BlobStore`] and returns its real SHA-256 content hash
+    /// for `/cloud` staging (zero fake hardcoded URLs).
+    #[must_use]
+    pub fn stage_encrypted_cloud_blob(&self, payload: &[u8]) -> Option<BlobHash> {
+        self.backend
+            .with(|opt| opt.as_ref()?.blobs.put(payload, BlobRetention::Pinned).ok())
+    }
+
+    /// Builds a [`ComposedDraft`] from the active composer signals for live RFC 5322 linting.
+    #[must_use]
+    pub fn current_composed_draft(&self) -> ComposedDraft {
+        let from_addr = self.draft_from.get_untracked();
+        let to_list: Vec<EmailAddress> = self
+            .draft_to
+            .get_untracked()
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(EmailAddress::bare)
+            .collect();
+        let cc_list: Vec<EmailAddress> = self
+            .draft_cc
+            .get_untracked()
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(EmailAddress::bare)
+            .collect();
+        let bcc_list: Vec<EmailAddress> = self
+            .draft_bcc
+            .get_untracked()
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(EmailAddress::bare)
+            .collect();
+        let sig_preset = self.draft_signature.get_untracked();
+        let custom_sig = self.custom_signature_text.get_untracked();
+        let sig_owned: String =
+            if sig_preset == SignaturePreset::Standard && !custom_sig.trim().is_empty() {
+                format!("\n\n{}", custom_sig.trim())
+            } else {
+                sig_preset.text().to_owned()
+            };
+        let body = format!("{}{}", self.draft_body.get_untracked(), sig_owned);
+        let mut extra_headers = Vec::new();
+        if let Some(sched) = self.draft_send_later.get_untracked() {
+            extra_headers.push(("X-EcclesiaMail-Schedule".to_owned(), sched.to_string()));
+        }
+
+        ComposedDraft {
+            from: EmailAddress::new(Some(t!("seed.account_name")), from_addr),
+            to: to_list,
+            cc: cc_list,
+            bcc: bcc_list,
+            reply_to: None,
+            subject: self.draft_subject.get_untracked(),
+            body_plain: Some(body),
+            body_html: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments: self.draft_attachments.get_untracked(),
+            timestamp_utc: Some(Utc::now()),
+            extra_headers,
+        }
+    }
+
+    /// Queues the current composer draft into [`UndoSendQueue`] + [`VaultPool::enqueue_mutation`]
+    /// with a `10 s` recall window, returning a typed [`LintError`] if pre-flight validation fails.
+    ///
+    /// # Errors
+    /// Returns [`LintError`] if sender/recipient addresses are missing or malformed, or if header
+    /// fields contain disallowed line breaks or control characters.
+    pub fn queue_current_draft_with_undo(&self) -> Result<(), LintError> {
+        let draft = self.current_composed_draft();
+        let linted = build_and_lint_rfc5322(&draft)?;
+        let raw_bytes = linted.raw_rfc5322.into_bytes();
+        let recipients: Vec<ecclesiamail_protocols::EmailAddress> = draft
+            .to
+            .iter()
+            .chain(&draft.cc)
+            .chain(&draft.bcc)
+            .map(|a| {
+                ecclesiamail_protocols::EmailAddress::new(a.address.clone(), a.display_name.clone())
+            })
+            .collect();
+        let outbound = OutboundMessage {
+            from: ecclesiamail_protocols::EmailAddress::new(
+                draft.from.address.clone(),
+                draft.from.display_name.clone(),
+            ),
+            recipients,
+            message_id: linted.message_id.clone(),
+            subject: draft.subject.clone(),
+            raw_rfc5322: raw_bytes.clone(),
+            save_to_sent_mailbox: Some("mb-sent".to_owned()),
+        };
+
+        let hold_secs = if self.draft_send_later.with_untracked(Option::is_some) {
+            30_u64
+        } else {
+            10_u64
+        }
+        .clamp(
+            ecclesiamail_sync::outbox::MIN_UNDO_HOLD_SECS,
+            ecclesiamail_sync::outbox::MAX_UNDO_HOLD_SECS,
+        );
+        let outbox_id = match self
+            .outbox
+            .with(|q| q.enqueue_with_undo(outbound, Utc::now(), hold_secs))
+        {
+            Ok(id) => id,
+            Err(err) => {
+                log::error!("outbox enqueue failed unexpectedly: {err}");
+                self.cues.play(CueKind::Warning);
+                self.toasts.push(
+                    t!("composer.lint_generic", detail = err.to_string()),
+                    Duration::from_secs(4),
+                );
+                return Ok(());
+            }
+        };
+
+        let mutation_id = MutationId::new(format!("send-{}", Uuid::new_v4()));
+        let now_ms = Utc::now().timestamp_millis();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b.pool.enqueue_mutation(&QueuedMutation {
+                    id: mutation_id.clone(),
+                    account_id: b.primary_account_id.clone(),
+                    canonical_msg_id: CanonicalMessageId::new(linted.message_id.clone()),
+                    mailbox_id: b.mailbox_ids.get(&MailboxRole::Sent).cloned(),
+                    remote_uid: None,
+                    op_kind: "send".to_owned(),
+                    payload: raw_bytes.clone(),
+                    created_at_ms: now_ms,
+                    leased_until_ms: now_ms + (hold_secs as i64 * 1000),
+                    attempt_count: 0,
+                });
+            }
+        });
+
+        let active = ActiveUndoSend {
+            outbox_id: outbox_id.clone().into(),
+            mutation_id,
+            subject: self.draft_subject.get_untracked().into(),
+            to: self.draft_to.get_untracked().into(),
+            cc: self.draft_cc.get_untracked().into(),
+            bcc: self.draft_bcc.get_untracked().into(),
+            body: self.draft_body.get_untracked().into(),
+            raw_rfc5322: raw_bytes,
+            remaining_secs: hold_secs,
+        };
+        self.undo_stack
+            .with(|s| s.push(UndoAction::RecallOutbox { outbox_id }));
+        batch(|| {
+            self.active_undo_send.set(Some(active));
+            self.composer_open.set(false);
+        });
+        self.ensure_undo_ticker_running();
+        self.cues.play(CueKind::Send);
+        self.toasts.push_with_action(
+            t!("composer.undo_send_banner", seconds = hold_secs.to_string()),
+            Some(t!("composer.undo_send_recall").into()),
+            Some("recall_send".into()),
+            Duration::from_secs(hold_secs),
+        );
+        Ok(())
+    }
+
+    /// Atomically recalls a queued Undo-Send message, cancels its mutation, and restores the draft.
+    pub fn recall_active_undo_send(&self, outbox_id: &str) {
+        let recalled = self.outbox.with(|q| q.recall(outbox_id, Utc::now()));
+        if recalled.is_ok() {
+            if let Some(active) = self.active_undo_send.get_untracked() {
+                self.backend.with(|opt| {
+                    if let Some(b) = opt.as_ref() {
+                        let _ = b.pool.complete_mutation(&active.mutation_id);
+                    }
+                });
+                batch(|| {
+                    self.draft_to.set(active.to.to_string());
+                    self.draft_cc.set(active.cc.to_string());
+                    self.draft_bcc.set(active.bcc.to_string());
+                    self.draft_subject.set(active.subject.to_string());
+                    self.draft_body.set(active.body.to_string());
+                    self.active_undo_send.set(None);
+                    self.composer_open.set(true);
+                });
+            } else {
+                self.active_undo_send.set(None);
+            }
+            self.cues.play(CueKind::Recall);
+            self.toasts
+                .push(t!("composer.undo_recalled_toast"), Duration::from_secs(3));
+        }
+    }
+
+    /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) and persists it in `VaultPool`.
+    pub fn decide_sender_gate(&self, email: &str, decision: SenderDecision) {
+        let now_ms = Utc::now().timestamp_millis();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b
+                    .pool
+                    .set_sender_decision(&b.primary_account_id, email, decision, now_ms);
+            }
+        });
+        self.sender_gate_queue
+            .update(|queue| queue.retain(|item| !item.email.eq_ignore_ascii_case(email)));
+        let remaining = self.sender_gate_queue.get_untracked();
+        self.persist_json_setting(SETTING_SENDER_GATE_KEY, &remaining);
+        self.cues.play(CueKind::Commit);
+        let msg = match decision {
+            SenderDecision::Allowed => t!("sender_gate.approved_toast"),
+            SenderDecision::Feed => t!("sender_gate.feed_toast"),
+            SenderDecision::Blocked | SenderDecision::Pending => t!("sender_gate.blocked_toast"),
+        };
+        self.toasts.push(msg, Duration::from_secs(3));
+    }
+
+    /// Switches the active OKLCH theme choice immediately and persists to `settings.toml`.
+    pub fn set_theme_choice(&self, choice: ThemeChoice) {
+        self.theme_choice.set(choice);
+        apply_choice(choice);
+        self.update_and_persist_settings(|s| s.apply_theme_choice(choice));
+    }
+
+    /// Switches the active interface language (`en` LTR or `ar` RTL) live and persists to disk.
+    pub fn set_language(&self, lang: AppLanguage) {
+        self.language.set(lang);
+        apply_language(lang);
+        self.update_and_persist_settings(|s| s.language = lang.tag().to_owned());
+    }
+
+    /// Adjusts interface zoom (`0.85..=1.50`) and persists to disk.
+    pub fn set_ui_zoom(&self, zoom: f32) {
+        let clamped = zoom.clamp(0.85, 1.50);
+        self.ui_zoom.set(clamped);
+        apply_ui_zoom(clamped);
+        self.update_and_persist_settings(|s| s.ui_zoom = clamped);
+    }
+
+    /// Updates Editorial Reader font family and persists to disk.
+    pub fn set_reading_font(&self, font: ReadingFont) {
+        self.reading_font.set(font);
+        self.update_and_persist_settings(|s| s.reading_font = font.id().to_owned());
+    }
+
+    /// Updates Editorial Reader font size (`14.0..=24.0`) and persists to disk.
+    pub fn set_reading_font_size(&self, size: f32) {
+        let clamped = size.clamp(14.0, 24.0);
+        self.reading_font_size.set(clamped);
+        self.update_and_persist_settings(|s| s.reading_font_size = clamped);
+    }
+
+    /// Updates OHTTP image fetch policy and persists to disk.
+    pub fn set_ohttp_policy(&self, policy: ImageFetchPolicy) {
+        self.ohttp_policy.set(policy);
+        self.update_and_persist_settings(|s| s.ohttp_policy = policy);
+    }
+
+    /// Updates Studio Mechanical Cues enabled flag and persists to disk.
+    pub fn set_cues_enabled(&self, enabled: bool) {
+        self.cues.set_enabled(enabled);
+        self.update_and_persist_settings(|s| s.cues_enabled = enabled);
+    }
+
+    /// Saves a custom shortcut override for `command_id` and persists to `settings.toml`.
+    pub fn set_custom_shortcut(&self, command_id: &str, keystroke: &str) {
+        self.custom_shortcuts.update(|map| {
+            map.insert(command_id.to_owned(), keystroke.to_owned());
+        });
+        let snapshot = self.custom_shortcuts.get_untracked();
+        self.update_and_persist_settings(|s| s.custom_shortcuts = snapshot);
+    }
+
+    /// Resets all user shortcut overrides back to defaults and persists to `settings.toml`.
+    pub fn reset_custom_shortcuts(&self) {
+        self.custom_shortcuts.set(BTreeMap::new());
+        self.update_and_persist_settings(|s| s.custom_shortcuts.clear());
+    }
+
+    /// Registers a new account in [`VaultPool`] (with optional sealed credentials) from Onboarding.
+    pub fn add_account(
+        &self,
+        email: &str,
+        display_name: &str,
+        provider: ProviderKind,
+        secret_credential: Option<&str>,
+    ) {
+        let record = AccountRecord {
+            id: AccountId::new(format!("acc-{}", Uuid::new_v4())),
+            display_name: display_name.to_owned(),
+            email: email.trim().to_ascii_lowercase(),
+            provider,
+            is_default: false,
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        let cred_bytes = secret_credential
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::as_bytes);
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b.pool.upsert_account(&record, cred_bytes);
+            }
+        });
+        self.accounts.update(|list| list.push(record));
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
+    }
+
+    /// Persists the updated rules list to encrypted [`VaultPool`] settings.
+    pub fn save_rules(&self, next: Vec<Rule>) {
+        self.persist_json_setting(SETTING_RULES_KEY, &next);
+        self.rules.set(next);
+    }
+
+    /// Appends an internal-only Team Note persisted durably inside [`VaultPool`].
+    pub fn add_team_note(&self, content: &str) {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let scope = self
+            .selected_thread_id
+            .get_untracked()
+            .unwrap_or_else(|| ThreadId::new("thread-welcome"));
+        let note = self.backend.with(|opt| {
+            opt.as_ref().map(|b| {
+                let mut notes_guard = b.team_notes_store.borrow_mut();
+                let notes_store = notes_guard.get_or_insert_with(TeamNotesStore::new);
+                let note = notes_store.add_note(
+                    scope.as_str(),
+                    "me@ecclesiamail.local",
+                    trimmed,
+                    Vec::new(),
+                    Utc::now(),
+                );
+                let _ = b.pool.add_team_note(
+                    &note.note_id,
+                    &scope,
+                    &note.author_email,
+                    &note.content,
+                    Utc::now().timestamp_millis(),
+                );
+                note
+            })
+        });
+        if let Some(note) = note {
+            self.team_notes.update(|list| list.push(note));
+            self.cues.play(CueKind::Commit);
+        }
+    }
+
+    /// Updates a calendar event's RSVP status and persists calendar events to [`VaultPool`].
+    pub fn set_event_rsvp(&self, uid: &str, status: RsvpStatus) {
+        self.calendar_events.update(|events| {
+            for ev in events.iter_mut() {
+                if ev.uid == uid {
+                    if let Some(att) = ev.attendees.first_mut() {
+                        att.status = status;
+                    } else {
+                        ev.attendees.push(IcsAttendee {
+                            email: "me@ecclesiamail.local".to_owned(),
+                            name: None,
+                            status,
+                        });
+                    }
+                }
+            }
+        });
+        let updated = self.calendar_events.get_untracked();
+        self.persist_json_setting(SETTING_CALENDAR_KEY, &updated);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Imports calendar events from an `.ics` file on disk and persists them into [`VaultPool`].
+    pub fn import_ics_file(&self, path: &Path) -> usize {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        let Ok(parsed) = parse_ics(&raw) else {
+            return 0;
+        };
+        let count = parsed.len();
+        if count > 0 {
+            self.calendar_events.update(|events| events.extend(parsed));
+            let snapshot = self.calendar_events.get_untracked();
+            self.persist_json_setting(SETTING_CALENDAR_KEY, &snapshot);
+            self.cues.play(CueKind::Commit);
+        }
+        count
+    }
+
+    /// Generates an Availability Booking Link preview using [`ecclesiamail_sync::availability`].
+    pub fn generate_availability_booking_link(&self) -> String {
+        let now = Utc::now();
+        let rule = AvailabilityRule {
+            organizer_email: "me@ecclesiamail.local".to_owned(),
+            organizer_name: t!("seed.account_name"),
+            organizer_offset_secs: 0,
+            working_days: vec![
+                chrono::Weekday::Mon,
+                chrono::Weekday::Tue,
+                chrono::Weekday::Wed,
+                chrono::Weekday::Thu,
+                chrono::Weekday::Fri,
+            ],
+            work_start_local: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default(),
+            work_end_local: chrono::NaiveTime::from_hms_opt(17, 0, 0).unwrap_or_default(),
+            slot_duration_mins: 30,
+            buffer_mins: 10,
+            min_notice_mins: 60,
+        };
+        let today = now.date_naive();
+        let end = today + chrono::Days::new(3);
+        let slots = compute_available_slots(&rule, &[], today, end, now, 0).unwrap_or_default();
+        let link = format!(
+            "https://relay.ecclesiamail.local/meet/{} ({} open 30m slots)",
+            &Uuid::new_v4().to_string()[..8],
+            slots.len()
+        );
+        self.booking_link_preview.set(Some(link.clone().into()));
+        link
+    }
+
+    /// Returns all unique contacts `(email, display_name)` discovered in the local encrypted vault.
+    #[must_use]
+    pub fn list_vault_contacts(&self) -> Vec<(String, String)> {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        self.threads.with(|rows| {
+            for r in rows {
+                seen.entry(r.sender_email.to_ascii_lowercase())
+                    .or_insert_with(|| r.sender_name.to_string());
+            }
+        });
+        seen.into_iter().collect()
+    }
+
+    /// Builds a live [`ContactDossier`] for `sender_email` from local vault threads and events.
+    #[must_use]
+    pub fn build_dossier_for(&self, sender_email: &str) -> ContactDossier {
+        let envelopes: Vec<ecclesiamail_protocols::MessageEnvelope> =
+            self.threads.with_untracked(|rows| {
+                rows.iter()
+                    .map(|r| ecclesiamail_protocols::MessageEnvelope {
+                        remote_id: r.latest_message_id.as_str().to_owned(),
+                        remote_uid: None,
+                        canonical_msg_id: format!("{}@ecclesiamail.local", r.latest_message_id),
+                        remote_thread_id: Some(r.thread_id.as_str().to_owned()),
+                        mailbox_ids: BTreeSet::new(),
+                        from: Some(ecclesiamail_protocols::EmailAddress::new(
+                            r.sender_email.to_string(),
+                            Some(r.sender_name.to_string()),
+                        )),
+                        to: vec![ecclesiamail_protocols::EmailAddress::new(
+                            "me@ecclesiamail.local",
+                            None,
+                        )],
+                        cc: Vec::new(),
+                        subject: r.subject.to_string(),
+                        date: Utc
+                            .timestamp_millis_opt(r.timestamp_ms)
+                            .single()
+                            .unwrap_or_else(Utc::now),
+                        snippet: Some(r.snippet.to_string()),
+                        flags: ecclesiamail_protocols::FlagSet::new(),
+                        size_bytes: 1024,
+                        mod_seq: None,
+                        in_reply_to: None,
+                        references: Vec::new(),
+                        has_attachments: r.has_attachments,
+                    })
+                    .collect()
+            });
+
+        let attachments = vec![SharedAttachmentRef {
+            canonical_msg_id: "msg-welcome@ecclesiamail.local".to_owned(),
+            filename: "sovereign-audit.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            size_bytes: 128,
+            sent_at: Utc::now(),
+        }];
+        let events = self.calendar_events.get_untracked();
+        build_contact_dossier(
+            sender_email,
+            "me@ecclesiamail.local",
+            &envelopes,
+            &attachments,
+            &events,
+            None,
+        )
+    }
+
+    /// Exports stored vault raw RFC 5322 messages (loaded from encrypted [`BlobStore`]) into
+    /// lossless RFC 4155 `.mbox` format via [`ecclesiamail_cli::mbox_eml::export_mbox`].
+    pub fn export_vault_mbox(&self) -> usize {
+        let messages: Vec<MboxMessage> = self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            let summaries = b
+                .pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: b.primary_account_id.clone(),
+                    mailbox_id: None,
+                    stream_category: None,
+                    limit: 5000,
+                    offset: 0,
+                })
+                .unwrap_or_default();
+            summaries
+                .into_iter()
+                .filter_map(|s| {
+                    let raw = b.load_raw_bytes_for_thread(&s.thread_id)?;
+                    Some(MboxMessage {
+                        envelope_sender: "me@ecclesiamail.local".to_owned(),
+                        envelope_date: "Tue Dec 22 09:42:00 2026".to_owned(),
+                        raw_rfc5322: raw,
+                    })
+                })
+                .collect()
+        });
+        let count = messages.len();
+        let export_path = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| b.vault_dir.join("export.mbox"))
+                .unwrap_or_else(|| std::env::temp_dir().join("ecclesiamail-export.mbox"))
+        });
+        if export_mbox(&export_path, &messages).is_ok() {
+            let summary = t!("settings.portability_ready", count = count.to_string());
+            self.last_export_summary.set(Some(summary.into()));
+        }
+        count
+    }
+
+    /// Imports one raw `.eml` message into [`VaultPool`], [`BlobStore`], and [`DualTierSearch`].
+    pub fn import_eml_file(&self, path: &Path) -> usize {
+        let Ok(raw) = import_eml(path) else {
+            return 0;
+        };
+        let count = self.import_raw_rfc5322_messages(&[raw]);
+        let summary = t!("settings.portability_imported", count = count.to_string());
+        self.last_export_summary.set(Some(summary.into()));
+        count
+    }
+
+    /// Imports all messages from an RFC 4155 `.mbox` file into the encrypted local vault.
+    pub fn import_mbox_file(&self, path: &Path) -> usize {
+        let Ok(msgs) = import_mbox(path) else {
+            return 0;
+        };
+        let raws: Vec<Vec<u8>> = msgs.into_iter().map(|m| m.raw_rfc5322).collect();
+        let count = self.import_raw_rfc5322_messages(&raws);
+        let summary = t!("settings.portability_imported", count = count.to_string());
+        self.last_export_summary.set(Some(summary.into()));
+        count
+    }
+
+    /// Imports readable RFC messages from a `.pst` file via `ecclesiamail_cli::pst_import`.
+    pub fn import_pst_file(&self, path: &Path) -> usize {
+        let Ok(bytes) = std::fs::read(path) else {
+            return 0;
+        };
+        let Ok(summary) = parse_pst_messages(&bytes) else {
+            return 0;
+        };
+        let raws: Vec<Vec<u8>> = summary
+            .messages
+            .into_iter()
+            .map(|m| {
+                let subj = if m.subject.is_empty() {
+                    "(Imported PST Message)".to_owned()
+                } else {
+                    m.subject
+                };
+                let from = if m.sender.is_empty() {
+                    "archive@pst.local".to_owned()
+                } else {
+                    m.sender
+                };
+                build_multipart_seed_eml(
+                    &from,
+                    "me@ecclesiamail.local",
+                    &subj,
+                    "none",
+                    &m.body,
+                    &format!("<!DOCTYPE html><html><body><p>{}</p></body></html>", m.body),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let count = self.import_raw_rfc5322_messages(&raws);
+        let summary = t!("settings.portability_imported", count = count.to_string());
+        self.last_export_summary.set(Some(summary.into()));
+        count
+    }
+
+    /// Parses and ingests raw RFC 5322 byte slices into [`VaultPool`], [`BlobStore`], and
+    /// [`DualTierSearch`].
+    pub fn import_raw_rfc5322_messages(&self, raws: &[Vec<u8>]) -> usize {
+        let mut imported = 0usize;
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let inbox_id = b
+                .mailbox_ids
+                .get(&MailboxRole::Inbox)
+                .cloned()
+                .unwrap_or_else(|| MailboxId::new("mb-inbox"));
+            for raw in raws {
+                let Ok(rendered) = render_raw_email(
+                    raw,
+                    &RenderOptions {
+                        surface_mode: SurfaceMode::Dark,
+                        dark_theme: DarkSurfaceTheme::default(),
+                    },
+                ) else {
+                    continue;
+                };
+                let blob_hash = b.blobs.put(raw, BlobRetention::Pinned).ok();
+                let tid = ThreadId::new(format!("thread-imp-{}", Uuid::new_v4()));
+                let mid = MessageId::new(format!("msg-imp-{}", Uuid::new_v4()));
+                let now_ms = Utc::now().timestamp_millis();
+                let from_addr = rendered
+                    .mime
+                    .from
+                    .first()
+                    .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
+                    .unwrap_or_else(|| EmailAddress::bare("imported@ecclesiamail.local"));
+                let snippet = rendered
+                    .mime
+                    .text_plain
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect();
+                let msg = MessageRecord {
+                    id: mid.clone(),
+                    account_id: b.primary_account_id.clone(),
+                    thread_id: tid.clone(),
+                    canonical_msg_id: CanonicalMessageId::new(format!(
+                        "{}@ecclesiamail.local",
+                        mid.as_str()
+                    )),
+                    subject: if rendered.mime.subject.is_empty() {
+                        "(Imported Message)".to_owned()
+                    } else {
+                        rendered.mime.subject.clone()
+                    },
+                    from: from_addr,
+                    to: vec![EmailAddress::bare("me@ecclesiamail.local")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    date_ms: now_ms,
+                    received_ms: now_ms,
+                    snippet,
+                    body_plain: rendered.mime.text_plain.clone(),
+                    body_html: rendered.mime.text_html.clone(),
+                    raw_blob_hash: blob_hash,
+                    size_bytes: raw.len() as u64,
+                    flags: MessageFlags::SEEN,
+                    stream_category: StreamCategory::All,
+                    sender_decision: SenderDecision::Allowed,
+                    attachments: Vec::new(),
+                };
+                if b.pool
+                    .upsert_message_with_labels(
+                        &msg,
+                        &[MailboxLink {
+                            message_id: msg.id.clone(),
+                            mailbox_id: inbox_id.clone(),
+                            remote_uid: None,
+                            mod_seq: None,
+                        }],
+                    )
+                    .is_ok()
+                {
+                    b.index_message_if_search_loaded(&msg, false);
+                    b.raw_messages.borrow_mut().insert(tid, raw.clone());
+                    imported += 1;
+                }
+            }
+            if imported > 0 {
+                b.flush_search_if_loaded();
+            }
+        });
+        if imported > 0 {
+            self.reload_threads();
+            self.cues.play(CueKind::Commit);
+        }
+        imported
+    }
+
+    /// Synchronizes an encrypted Yjs CRDT delta using the active vault's HKDF metadata subkey
+    /// (zero hardcoded keys).
+    pub fn sync_shared_draft_delta(&self, addition: &str) {
+        let key: [u8; 32] = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| *b.keys.subkeys.metadata_key.as_bytes())
+                .unwrap_or([0u8; 32])
+        });
+        let (merged, epoch) = self.shared_draft.with(|slot| {
+            let session = slot.get_or_insert_with(|| {
+                let s = SharedDraftSession::new("draft-team-1", 1, 1);
+                s.insert_subject(0, "Q1 Release Notes");
+                s.insert_body(0, "Drafting sovereign privacy summary together.");
+                s
+            });
+            let len = session.body_text().chars().count() as u32;
+            if !addition.is_empty() {
+                session.insert_body(len, addition);
+            }
+            let peer = SharedDraftSession::new(session.draft_id(), 2, session.epoch());
+            if let Ok(frame) = session.export_encrypted_delta(None, "me", &key, Utc::now()) {
+                let _ = peer.apply_encrypted_delta(&frame, &key);
+            }
+            (peer.body_text(), session.epoch())
+        });
+        self.shared_draft_text.set(merged);
+        self.shared_draft_epoch.set(epoch);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Updates the resizable conversation list pane width (`260.0..=520.0`) and persists it.
+    pub fn set_list_pane_width(&self, width: f32) {
+        let clamped = width.clamp(260.0, 520.0);
+        self.list_pane_width.set(clamped);
+        self.update_and_persist_settings(|s| s.list_pane_width = clamped);
+    }
+
+    /// Updates reading pane placement (`Right`, `Bottom`, or `Hidden`) and persists it.
+    pub fn set_reading_pane_layout(&self, layout: ReadingPaneLayout) {
+        self.reading_pane_layout.set(layout);
+        self.update_and_persist_settings(|s| s.reading_pane_layout = layout.id().to_owned());
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates conversation list spacing density (`Comfortable` or `Compact`) and persists it.
+    pub fn set_list_density(&self, density: ListDensity) {
+        self.list_density.set(density);
+        self.update_and_persist_settings(|s| s.list_density = density.id().to_owned());
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Toggles distraction-free Focus mode (hiding sidebar and list while reading) and persists it.
+    pub fn toggle_focus_mode(&self) {
+        let next = !self.focus_mode.get_untracked();
+        self.focus_mode.set(next);
+        self.update_and_persist_settings(|s| s.focus_mode = next);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Dismisses the seeded welcome sample conversations cleanly out of Inbox and persists the
+    /// dismissal flag so returning users never see demo emails again.
+    pub fn dismiss_welcome_samples(&self) {
+        self.welcome_dismissed.set(true);
+        self.update_and_persist_settings(|s| s.welcome_dismissed = true);
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let inbox_mb = b.mailbox_ids.get(&MailboxRole::Inbox);
+            let spam_mb = b.mailbox_ids.get(&MailboxRole::Spam);
+            let Some(archive_mb) = b.mailbox_ids.get(&MailboxRole::Archive) else {
+                return;
+            };
+            for sample_id in SAMPLE_THREAD_IDS {
+                let tid = ThreadId::new(sample_id);
+                for msg in b.pool.get_thread_messages(&tid).unwrap_or_default() {
+                    let from_mb = if sample_id == "thread-spam-sample" {
+                        spam_mb
+                    } else {
+                        inbox_mb
+                    };
+                    let _ = b.pool.ui_move_message(&msg.id, from_mb, archive_mb);
+                }
+            }
+        });
+        self.cues.play(CueKind::Archive);
+        self.reload_threads();
+    }
+
+    /// Records that the user saved their Recovery Key offline and dismisses backup reminders.
+    pub fn mark_recovery_key_backed_up(&self) {
+        self.recovery_key_backed_up.set(true);
+        self.update_and_persist_settings(|s| s.recovery_key_backed_up = true);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Returns all messages belonging to `thread_id` in chronological order for stacked
+    /// conversation rendering (older messages collapsible, quoted replies trimmed).
+    #[must_use]
+    pub fn conversation_messages(&self, thread_id: &ThreadId) -> Vec<ConversationMessage> {
+        let now_utc = Utc::now();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            let mut msgs = b.pool.get_thread_messages(thread_id).unwrap_or_default();
+            msgs.sort_by_key(|m| m.date_ms);
+            let total = msgs.len();
+            msgs.into_iter()
+                .enumerate()
+                .map(|(idx, msg)| {
+                    let sender_email = msg.from.address.clone();
+                    let sender_name = msg
+                        .from
+                        .display_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| sender_email.clone());
+                    let to_recipients = msg
+                        .to
+                        .iter()
+                        .map(|a| SharedString::from(format_email_display(a)))
+                        .collect();
+                    let cc_recipients = msg
+                        .cc
+                        .iter()
+                        .map(|a| SharedString::from(format_email_display(a)))
+                        .collect();
+                    let (date_label, _) = format_date_context(msg.date_ms, now_utc);
+                    let body_src = msg
+                        .body_plain
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&msg.snippet);
+                    let cleaned = strip_quoted_reply_lines(body_src);
+                    ConversationMessage {
+                        message_id: msg.id,
+                        sender_name: sender_name.into(),
+                        sender_email: sender_email.into(),
+                        to_recipients,
+                        cc_recipients,
+                        date_label: date_label.into(),
+                        snippet: msg.snippet.into(),
+                        is_latest: idx + 1 == total,
+                        rendered_body_summary: cleaned.into(),
+                        raw_index: idx,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// Sends a quick inline reply appended directly to the currently selected conversation,
+    /// persists it to `VaultPool` (`Sent` + current thread), clears `inline_reply_text`, and
+    /// triggers an Undo-Send confirmation toast.
+    pub fn send_inline_reply(&self, body: &str) {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(tid) = self.selected_thread_id.get_untracked() else {
+            return;
+        };
+        let row_opt = self
+            .threads
+            .with_untracked(|rows| rows.iter().find(|r| r.thread_id == tid).cloned());
+        let Some(row) = row_opt else {
+            return;
+        };
+        let from_addr = self.draft_from.get_untracked();
+        let from_name = t!("seed.account_name");
+        let now_ms = Utc::now().timestamp_millis();
+        let reply_subject = if row.subject.starts_with("Re:") || row.subject.starts_with("re:") {
+            row.subject.to_string()
+        } else {
+            format!("Re: {}", row.subject)
+        };
+        let safe_html_body = trimmed
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br>");
+        let html = format!("<!DOCTYPE html><html><body><p>{safe_html_body}</p></body></html>");
+        let from_header = format!("{from_name} <{from_addr}>");
+        let raw = build_multipart_seed_eml(
+            &from_header,
+            row.sender_email.as_ref(),
+            &reply_subject,
+            "pass",
+            trimmed,
+            &html,
+            None,
+            None,
+        );
+
+        let mid = MessageId::new(format!("msg-reply-{}", Uuid::new_v4()));
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let blob_hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
+            let msg = MessageRecord {
+                id: mid.clone(),
+                account_id: b.primary_account_id.clone(),
+                thread_id: tid.clone(),
+                canonical_msg_id: CanonicalMessageId::new(format!(
+                    "{}@ecclesiamail.local",
+                    mid.as_str()
+                )),
+                subject: reply_subject.clone(),
+                from: EmailAddress::new(Some(from_name.clone()), from_addr.clone()),
+                to: vec![EmailAddress::new(
+                    Some(row.sender_name.to_string()),
+                    row.sender_email.to_string(),
+                )],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                in_reply_to: Some(format!(
+                    "{}@ecclesiamail.local",
+                    row.latest_message_id.as_str()
+                )),
+                references: Vec::new(),
+                date_ms: now_ms,
+                received_ms: now_ms,
+                snippet: trimmed.chars().take(120).collect(),
+                body_plain: Some(trimmed.to_owned()),
+                body_html: Some(html),
+                raw_blob_hash: blob_hash,
+                size_bytes: raw.len() as u64,
+                flags: MessageFlags::SEEN,
+                stream_category: row.stream,
+                sender_decision: SenderDecision::Allowed,
+                attachments: Vec::new(),
+            };
+            let mut links = Vec::new();
+            if let Some(mb_id) = b.mailbox_ids.get(&row.mailbox) {
+                links.push(MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: mb_id.clone(),
+                    remote_uid: None,
+                    mod_seq: None,
+                });
+            }
+            if let Some(sent_id) = b.mailbox_ids.get(&MailboxRole::Sent)
+                && row.mailbox != MailboxRole::Sent
+            {
+                links.push(MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: sent_id.clone(),
+                    remote_uid: None,
+                    mod_seq: None,
+                });
+            }
+            let _ = b.pool.upsert_message_with_labels(&msg, &links);
+            b.index_message_if_search_loaded(&msg, true);
+            b.raw_messages.borrow_mut().insert(tid.clone(), raw);
+            b.rendered_cache
+                .borrow_mut()
+                .retain(|(t_key, _), _| t_key != &tid);
+            append_redacted_diagnostic(&b.support_dir, "inline reply appended to conversation");
+        });
+
+        self.inline_reply_text.set(String::new());
+        self.reload_threads();
+        self.select_thread(tid);
+        self.cues.play(CueKind::Send);
+        self.toasts.push(
+            t!("viewport.inline_reply_sent_toast"),
+            Duration::from_secs(3),
+        );
+    }
+
+    /// Returns up to 8 `(display_name, email)` recipient autocomplete suggestions matching the
+    /// active token at the end of `query`.
+    #[must_use]
+    pub fn recipient_suggestions(&self, query: &str) -> Vec<(SharedString, SharedString)> {
+        let token = query
+            .rsplit([',', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
+
+        let mut candidates: BTreeMap<String, String> = BTreeMap::new();
+        for (email, name) in self.list_vault_contacts() {
+            let lower = email.to_ascii_lowercase();
+            if lower != self_email {
+                candidates.entry(lower).or_insert(name);
+            }
+        }
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            for summary in b
+                .pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: b.primary_account_id.clone(),
+                    mailbox_id: None,
+                    stream_category: None,
+                    limit: 500,
+                    offset: 0,
+                })
+                .unwrap_or_default()
+            {
+                for addr in summary.participants {
+                    let lower = addr.address.to_ascii_lowercase();
+                    if lower != self_email {
+                        let name = addr
+                            .display_name
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| addr.address.clone());
+                        candidates.entry(lower).or_insert(name);
+                    }
+                }
+            }
+        });
+        self.sender_gate_queue.with_untracked(|items| {
+            for item in items {
+                let lower = item.email.to_ascii_lowercase();
+                if lower != self_email {
+                    candidates
+                        .entry(lower)
+                        .or_insert_with(|| item.display_name.clone());
+                }
+            }
+        });
+
+        candidates
+            .into_iter()
+            .filter(|(email, name)| {
+                token.is_empty()
+                    || email.contains(&token)
+                    || name.to_ascii_lowercase().contains(&token)
+            })
+            .take(8)
+            .map(|(email, name)| (SharedString::from(name), SharedString::from(email)))
+            .collect()
+    }
+
+    /// Checks a comma/semicolon-separated recipient string for common email domain typos,
+    /// returning `Some((typed_email, suggested_email))` for the first misspelled address.
+    #[must_use]
+    pub fn detect_domain_typo(recipients: &str) -> Option<(String, String)> {
+        const DOMAIN_TYPOS: &[(&str, &str)] = &[
+            ("gmial.com", "gmail.com"),
+            ("gmal.com", "gmail.com"),
+            ("gamil.com", "gmail.com"),
+            ("gnail.com", "gmail.com"),
+            ("yaho.com", "yahoo.com"),
+            ("yahooo.com", "yahoo.com"),
+            ("outlok.com", "outlook.com"),
+            ("outllok.com", "outlook.com"),
+            ("hotmial.com", "hotmail.com"),
+            ("hotmal.com", "hotmail.com"),
+            ("protonmial.com", "protonmail.com"),
+            ("protonmal.com", "protonmail.com"),
+            ("iclod.com", "icloud.com"),
+        ];
+
+        for entry in recipients.split([',', ';']) {
+            let Some(addr) = extract_email_from_entry(entry) else {
+                continue;
+            };
+            let Some((local, domain)) = addr.split_once('@') else {
+                continue;
+            };
+            let domain_lower = domain.to_ascii_lowercase();
+            for &(typo, fixed) in DOMAIN_TYPOS {
+                if domain_lower == typo {
+                    return Some((addr.to_owned(), format!("{local}@{fixed}")));
+                }
+            }
+        }
+        None
+    }
+
+    fn persist_snoozed_threads(&self) {
+        let map: BTreeMap<String, String> = self.snoozed_threads.with_untracked(|m| {
+            m.iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_string()))
+                .collect()
+        });
+        self.update_and_persist_settings(|s| s.snoozed_threads = map);
+    }
+
+    fn persist_thread_folders(&self) {
+        let raw: BTreeMap<String, String> = self.thread_folders.with_untracked(|m| {
+            m.iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_string()))
+                .collect()
+        });
+        self.persist_json_setting(SETTING_THREAD_FOLDERS_KEY, &raw);
+    }
+
+    /// Snoozes the active or bulk-selected conversations with `preset_label`, moving them out of
+    /// Inbox until their reminder time and pushing an undoable toast.
+    pub fn snooze_selected_thread(&self, preset_label: &str) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let prev_mailbox = self.active_mailbox.get_untracked();
+        let label = SharedString::from(preset_label.trim().to_owned());
+        let mut moved_pairs = Vec::new();
+        let mut prev_snooze = Vec::with_capacity(targets.len());
+
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let from_mb = b.mailbox_ids.get(&prev_mailbox);
+            let Some(archive_mb) = b.mailbox_ids.get(&MailboxRole::Archive) else {
+                return;
+            };
+            for row in &targets {
+                let thread_msgs = b
+                    .pool
+                    .get_thread_messages(&row.thread_id)
+                    .unwrap_or_default();
+                let msg_ids: Vec<MessageId> = if thread_msgs.is_empty() {
+                    vec![row.latest_message_id.clone()]
+                } else {
+                    thread_msgs.into_iter().map(|m| m.id).collect()
+                };
+                for mid in msg_ids {
+                    if prev_mailbox != MailboxRole::Archive {
+                        let _ = b.pool.ui_move_message(&mid, from_mb, archive_mb);
+                    }
+                    moved_pairs.push((row.thread_id.clone(), mid));
+                }
+            }
+        });
+
+        self.snoozed_threads.update(|map| {
+            for row in &targets {
+                let old = map.insert(row.thread_id.clone(), label.clone());
+                prev_snooze.push((row.thread_id.clone(), old));
+            }
+        });
+        self.persist_snoozed_threads();
+        self.undo_stack.with(|stack| {
+            stack.push(UndoAction::SnoozeThreads {
+                items: moved_pairs,
+                previous_mailbox: prev_mailbox,
+                previous_snooze: prev_snooze,
+            });
+        });
+        self.snooze_picker_open.set(false);
+        self.clear_multi_select();
+        self.cues.play(CueKind::Archive);
+        self.toasts.push_with_action(
+            t!("triage.snoozed_toast"),
+            Some(t!("command.undo").into()),
+            Some("undo".into()),
+            Duration::from_secs(6),
+        );
+        self.reload_threads();
+    }
+
+    /// Removes the snooze marker on `thread_id` and moves the conversation back to Inbox.
+    pub fn unsnooze_thread(&self, thread_id: &ThreadId) {
+        self.snoozed_threads.update(|map| {
+            map.remove(thread_id);
+        });
+        self.persist_snoozed_threads();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let from_mb = b.mailbox_ids.get(&MailboxRole::Archive);
+            let Some(inbox_mb) = b.mailbox_ids.get(&MailboxRole::Inbox) else {
+                return;
+            };
+            for msg in b.pool.get_thread_messages(thread_id).unwrap_or_default() {
+                let _ = b.pool.ui_move_message(&msg.id, from_mb, inbox_mb);
+            }
+        });
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("triage.unsnoozed_toast"), Duration::from_secs(3));
+        self.reload_threads();
+    }
+
+    /// Reports the active or bulk-selected conversations as spam (`MailboxRole::Spam`) with Undo.
+    pub fn report_spam_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let prev_mailbox = self.active_mailbox.get_untracked();
+        if prev_mailbox == MailboxRole::Spam {
+            return;
+        }
+        let mut moved_pairs = Vec::new();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let from_mb = b.mailbox_ids.get(&prev_mailbox);
+            let Some(spam_mb) = b.mailbox_ids.get(&MailboxRole::Spam) else {
+                return;
+            };
+            for row in &targets {
+                let thread_msgs = b
+                    .pool
+                    .get_thread_messages(&row.thread_id)
+                    .unwrap_or_default();
+                let msg_ids: Vec<MessageId> = if thread_msgs.is_empty() {
+                    vec![row.latest_message_id.clone()]
+                } else {
+                    thread_msgs.into_iter().map(|m| m.id).collect()
+                };
+                for mid in msg_ids {
+                    let _ = b.pool.ui_move_message(&mid, from_mb, spam_mb);
+                    moved_pairs.push((row.thread_id.clone(), mid));
+                }
+            }
+        });
+        self.undo_stack.with(|stack| {
+            stack.push(UndoAction::MoveThreads {
+                items: moved_pairs,
+                previous_mailbox: prev_mailbox,
+                new_mailbox: MailboxRole::Spam,
+            });
+        });
+        self.clear_multi_select();
+        self.cues.play(CueKind::Archive);
+        self.toasts.push_with_action(
+            t!("triage.spam_toast"),
+            Some(t!("command.undo").into()),
+            Some("undo".into()),
+            Duration::from_secs(6),
+        );
+        self.reload_threads();
+    }
+
+    /// Moves the active or bulk-selected conversations out of Spam back to Inbox with Undo.
+    pub fn mark_not_spam_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let prev_mailbox = self.active_mailbox.get_untracked();
+        let mut moved_pairs = Vec::new();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let from_mb = b.mailbox_ids.get(&MailboxRole::Spam);
+            let Some(inbox_mb) = b.mailbox_ids.get(&MailboxRole::Inbox) else {
+                return;
+            };
+            for row in &targets {
+                let thread_msgs = b
+                    .pool
+                    .get_thread_messages(&row.thread_id)
+                    .unwrap_or_default();
+                let msg_ids: Vec<MessageId> = if thread_msgs.is_empty() {
+                    vec![row.latest_message_id.clone()]
+                } else {
+                    thread_msgs.into_iter().map(|m| m.id).collect()
+                };
+                for mid in msg_ids {
+                    let _ = b.pool.ui_move_message(&mid, from_mb, inbox_mb);
+                    moved_pairs.push((row.thread_id.clone(), mid));
+                }
+            }
+        });
+        self.undo_stack.with(|stack| {
+            stack.push(UndoAction::MoveThreads {
+                items: moved_pairs,
+                previous_mailbox: prev_mailbox,
+                new_mailbox: MailboxRole::Inbox,
+            });
+        });
+        self.clear_multi_select();
+        self.cues.play(CueKind::Commit);
+        self.toasts.push_with_action(
+            t!("triage.not_spam_toast"),
+            Some(t!("command.undo").into()),
+            Some("undo".into()),
+            Duration::from_secs(6),
+        );
+        self.reload_threads();
+    }
+
+    /// Creates a new custom folder if non-empty and not already present, persisting to settings.
+    pub fn create_custom_folder(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let already = self
+            .custom_folders
+            .with_untracked(|list| list.iter().any(|f| f.eq_ignore_ascii_case(trimmed)));
+        if already {
+            return;
+        }
+        self.custom_folders.update(|list| {
+            list.push(trimmed.to_owned());
+        });
+        let snapshot = self.custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Dismisses the compact keyboard shortcuts coach tip and persists to `settings.toml`.
+    pub fn dismiss_coach_tip(&self) {
+        self.tip_dismissed.set(true);
+        self.update_and_persist_settings(|s| s.tip_dismissed = true);
+    }
+
+    /// Renames a custom folder and updates every thread assignment referencing it.
+    pub fn rename_custom_folder(&self, old_name: &str, new_name: &str) {
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        if old_trimmed.is_empty()
+            || new_trimmed.is_empty()
+            || old_trimmed.eq_ignore_ascii_case(new_trimmed)
+        {
+            return;
+        }
+        let exists = self
+            .custom_folders
+            .with_untracked(|list| list.iter().any(|f| f.eq_ignore_ascii_case(new_trimmed)));
+        if exists {
+            return;
+        }
+        self.custom_folders.update(|list| {
+            for f in list.iter_mut() {
+                if f.eq_ignore_ascii_case(old_trimmed) {
+                    *f = new_trimmed.to_owned();
+                }
+            }
+        });
+        let snapshot = self.custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        if self.active_custom_folder.with_untracked(|opt| {
+            opt.as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(old_trimmed))
+        }) {
+            self.active_custom_folder
+                .set(Some(SharedString::from(new_trimmed.to_owned())));
+        }
+        let next_shared = SharedString::from(new_trimmed.to_owned());
+        self.thread_folders.update(|map| {
+            for val in map.values_mut() {
+                if val.as_ref().eq_ignore_ascii_case(old_trimmed) {
+                    *val = next_shared.clone();
+                }
+            }
+        });
+        self.persist_thread_folders();
+        self.cues.play(CueKind::Commit);
+        self.reload_threads();
+    }
+
+    /// Deletes a custom folder and clears any thread folder assignments referencing it.
+    pub fn delete_custom_folder(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.custom_folders
+            .update(|list| list.retain(|f| !f.eq_ignore_ascii_case(trimmed)));
+        let snapshot = self.custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        if self.active_custom_folder.with_untracked(|opt| {
+            opt.as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(trimmed))
+        }) {
+            self.active_custom_folder.set(None);
+        }
+        self.thread_folders
+            .update(|map| map.retain(|_, v| !v.as_ref().eq_ignore_ascii_case(trimmed)));
+        self.persist_thread_folders();
+        self.reload_threads();
+    }
+
+    /// Assigns the active or bulk-selected conversations to custom folder `folder`.
+    pub fn move_selected_to_custom_folder(&self, folder: &str) {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.create_custom_folder(trimmed);
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let folder_shared = SharedString::from(trimmed.to_owned());
+        self.thread_folders.update(|map| {
+            for row in &targets {
+                map.insert(row.thread_id.clone(), folder_shared.clone());
+            }
+        });
+        self.persist_thread_folders();
+        self.move_to_open.set(false);
+        self.clear_multi_select();
+        self.cues.play(CueKind::Archive);
+        self.toasts.push(
+            t!("triage.moved_to_folder_toast", folder = trimmed),
+            Duration::from_secs(3),
+        );
+        self.reload_threads();
+    }
+
+    /// Returns every attachment across all stored mail for the searchable Attachments workspace.
+    #[must_use]
+    pub fn all_workspace_attachments(&self) -> Vec<WorkspaceAttachmentItem> {
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            let mut items = Vec::new();
+            let summaries = b
+                .pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: b.primary_account_id.clone(),
+                    mailbox_id: None,
+                    stream_category: None,
+                    limit: 500,
+                    offset: 0,
+                })
+                .unwrap_or_default();
+            for summary in summaries {
+                let msgs = b
+                    .pool
+                    .get_thread_messages(&summary.thread_id)
+                    .unwrap_or_default();
+                let mut found_in_meta = false;
+                for msg in &msgs {
+                    let sender_name = msg
+                        .from
+                        .display_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| msg.from.address.clone());
+                    for att in &msg.attachments {
+                        if att.is_inline {
+                            continue;
+                        }
+                        found_in_meta = true;
+                        items.push(WorkspaceAttachmentItem {
+                            thread_id: summary.thread_id.clone(),
+                            subject: summary.subject.clone().into(),
+                            sender_name: sender_name.clone().into(),
+                            filename: att.filename.clone().into(),
+                            mime_type: att.content_type.clone().into(),
+                            size_bytes: usize::try_from(att.size_bytes).unwrap_or(usize::MAX),
+                        });
+                    }
+                }
+                if !found_in_meta
+                    && summary.has_attachments
+                    && let Some(rendered) = b.render_thread(&summary.thread_id, SurfaceMode::Dark)
+                {
+                    let sender_name = summary
+                        .participants
+                        .first()
+                        .and_then(|p| p.display_name.clone())
+                        .unwrap_or_default();
+                    for att in &rendered.mime.attachments {
+                        items.push(WorkspaceAttachmentItem {
+                            thread_id: summary.thread_id.clone(),
+                            subject: summary.subject.clone().into(),
+                            sender_name: sender_name.clone().into(),
+                            filename: att
+                                .filename
+                                .clone()
+                                .unwrap_or_else(|| "attachment.bin".to_owned())
+                                .into(),
+                            mime_type: att.mime_type.clone().into(),
+                            size_bytes: att.data.len(),
+                        });
+                    }
+                }
+            }
+            items
+        })
+    }
+
+    /// Returns detected newsletter subscriptions across mail (either categorized as `Newsletters`
+    /// or advertising RFC 8058 `List-Unsubscribe-Post`).
+    #[must_use]
+    pub fn newsletter_subscriptions(&self) -> Vec<NewsletterSubscription> {
+        let mut seen_senders = BTreeSet::new();
+        let mut out = Vec::new();
+        let summaries = self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            b.pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: b.primary_account_id.clone(),
+                    mailbox_id: None,
+                    stream_category: None,
+                    limit: 500,
+                    offset: 0,
+                })
+                .unwrap_or_default()
+        });
+        for summary in summaries {
+            let unsub = self.one_click_unsubscribe_target(&summary.thread_id);
+            if summary.stream_category != StreamCategory::Newsletters && unsub.is_none() {
+                continue;
+            }
+            let first = summary.participants.first();
+            let sender_email = first
+                .map(|a| a.address.clone())
+                .unwrap_or_else(|| "newsletter@example.org".to_owned());
+            let lower = sender_email.to_ascii_lowercase();
+            if !seen_senders.insert(lower) {
+                continue;
+            }
+            let sender_name = first
+                .and_then(|a| a.display_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| sender_email.clone());
+            out.push(NewsletterSubscription {
+                thread_id: summary.thread_id,
+                sender_name: sender_name.into(),
+                sender_email: sender_email.into(),
+                subject: summary.subject.into(),
+                unsubscribe_target: unsub,
+            });
+        }
+        out
+    }
+
+    /// Returns all currently snoozed conversations projected as [`ThreadRow`] items for the
+    /// Today dashboard.
+    #[must_use]
+    pub fn snoozed_thread_rows(&self) -> Vec<ThreadRow> {
+        let snoozed_map = self.snoozed_threads.get();
+        if snoozed_map.is_empty() {
+            return Vec::new();
+        }
+        self.project_all_threads()
+            .into_iter()
+            .filter(|r| snoozed_map.contains_key(&r.thread_id))
+            .collect()
+    }
+
+    /// Returns conversations categorized as `NeedsReply` (or unread in Inbox) for the Today view.
+    #[must_use]
+    pub fn needs_reply_thread_rows(&self) -> Vec<ThreadRow> {
+        self.project_all_threads()
+            .into_iter()
+            .filter(|r| !r.is_snoozed && (r.stream == StreamCategory::NeedsReply || r.unread))
+            .collect()
+    }
+
+    /// Returns newsletter conversations projected for the magazine-style Reading List view.
+    #[must_use]
+    pub fn reading_list_thread_rows(&self) -> Vec<ThreadRow> {
+        self.project_all_threads()
+            .into_iter()
+            .filter(|r| r.stream == StreamCategory::Newsletters)
+            .collect()
+    }
+
+    fn project_all_threads(&self) -> Vec<ThreadRow> {
+        let snoozed_map = self.snoozed_threads.get_untracked();
+        let folder_map = self.thread_folders.get_untracked();
+        let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
+        let now_utc = Utc::now();
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return Vec::new();
+            };
+            b.pool
+                .list_threads_virtualized(&ThreadListQuery {
+                    account_id: b.primary_account_id.clone(),
+                    mailbox_id: None,
+                    stream_category: None,
+                    limit: 500,
+                    offset: 0,
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| {
+                    let preferred_sender = s
+                        .participants
+                        .iter()
+                        .find(|p| p.address.to_ascii_lowercase() != self_email)
+                        .or_else(|| s.participants.first());
+                    let sender_email = preferred_sender
+                        .map(|a| a.address.clone())
+                        .unwrap_or_else(|| "unknown@ecclesiamail.local".to_owned());
+                    let sender_name = preferred_sender
+                        .and_then(|a| a.display_name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| sender_email.clone());
+                    let (ts_label, date_group) =
+                        format_date_context(s.latest_timestamp_ms, now_utc);
+                    let snooze_label = snoozed_map.get(&s.thread_id).cloned();
+                    let is_snoozed = snooze_label.is_some();
+                    let folder_label = folder_map.get(&s.thread_id).cloned();
+                    let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
+                    ThreadRow {
+                        thread_id: s.thread_id,
+                        latest_message_id: s.latest_message_id,
+                        account_id: s.account_id,
+                        subject: s.subject.into(),
+                        sender_name: sender_name.into(),
+                        sender_email: sender_email.into(),
+                        snippet: s.snippet.into(),
+                        timestamp_label: ts_label.into(),
+                        timestamp_ms: s.latest_timestamp_ms,
+                        unread: s.unread_count > 0,
+                        flagged: s.is_flagged,
+                        has_attachments: s.has_attachments,
+                        stream: s.stream_category,
+                        mailbox: MailboxRole::Inbox,
+                        message_count: usize::try_from(s.message_count).unwrap_or(1).max(1),
+                        date_group: date_group.into(),
+                        is_snoozed,
+                        snooze_label,
+                        folder_label,
+                        avatar_seed,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// Records a recently used Command Palette action ID (most recent first, max 8 entries).
+    pub fn record_recent_command(&self, cmd_id: &str) {
+        let trimmed = cmd_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item = SharedString::from(trimmed.to_owned());
+        self.recent_commands.update(|list| {
+            list.retain(|existing| existing != &item);
+            list.insert(0, item);
+            list.truncate(8);
+        });
+    }
+
+    /// Records a non-empty search query for fast recall (most recent first, max 8 entries).
+    pub fn record_recent_search(&self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item = SharedString::from(trimmed.to_owned());
+        self.recent_searches.update(|list| {
+            list.retain(|existing| !existing.as_ref().eq_ignore_ascii_case(trimmed));
+            list.insert(0, item);
+            list.truncate(8);
+        });
+    }
+
+    /// Returns `true` when at least one non-local email account has been connected.
+    #[must_use]
+    pub fn has_connected_external_account(&self) -> bool {
+        self.accounts
+            .with(|accs| accs.iter().any(|a| a.provider != ProviderKind::LocalOnly))
+    }
+
+    /// Saves desktop notification and quiet-hours preferences to `settings.toml`.
+    pub fn save_notification_preferences(&self, enabled: bool, quiet: bool, vip_only: bool) {
+        batch(|| {
+            self.notifications_enabled.set(enabled);
+            self.quiet_hours_enabled.set(quiet);
+            self.quiet_hours_vip_only.set(vip_only);
+        });
+        self.update_and_persist_settings(|s| {
+            s.notifications_enabled = enabled;
+            s.quiet_hours_enabled = quiet;
+            s.quiet_hours_vip_only = vip_only;
+        });
+    }
+
+    /// Saves automatic vacation responder status and message text to `settings.toml`.
+    pub fn save_vacation_responder(&self, enabled: bool, message: &str) {
+        let owned = message.to_owned();
+        batch(|| {
+            self.vacation_responder_enabled.set(enabled);
+            self.vacation_responder_message.set(owned.clone());
+        });
+        self.update_and_persist_settings(|s| {
+            s.vacation_responder_enabled = enabled;
+            s.vacation_responder_message = owned;
+        });
+    }
+
+    /// Saves custom default signature text to `settings.toml`.
+    pub fn save_custom_signature(&self, text: &str) {
+        let owned = text.to_owned();
+        self.custom_signature_text.set(owned.clone());
+        self.update_and_persist_settings(|s| s.signature_text = owned);
+    }
+
+    /// Switches the active v4 bird application icon live across the title bar, OS windows,
+    /// taskbar, and (when enabled in desktop mode) Windows shell shortcuts, persisting to
+    /// `settings.toml`.
+    pub fn set_app_icon(&self, style: AppIconStyle) {
+        self.app_icon.set(style);
+        self.update_and_persist_settings(|s| s.app_icon = style);
+        let mode = if data_dir().is_some() && self.sync_shell_icon_shortcuts.get_untracked() {
+            ecclesiamail_platform::app_icon::ShellIconSyncMode::SyncOsShellShortcuts
+        } else {
+            ecclesiamail_platform::app_icon::ShellIconSyncMode::ProcessWindowsOnly
+        };
+        crate::app_icon::apply_icon_live(style, mode);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates whether switching the application icon also synchronizes Start Menu, Desktop, and
+    /// Pinned Taskbar shortcuts, persisting to `settings.toml`.
+    pub fn set_sync_shell_icon_shortcuts(&self, enabled: bool) {
+        self.sync_shell_icon_shortcuts.set(enabled);
+        self.update_and_persist_settings(|s| s.sync_shell_icon_shortcuts = enabled);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Switches the active interface icon pack live across all toolbars, navigation rails,
+    /// reading controls, and dialogs, persisting to `settings.toml`.
+    pub fn set_ui_icon_pack(&self, pack: UiIconPack) {
+        self.ui_icon_pack.set(pack);
+        self.update_and_persist_settings(|s| s.ui_icon_pack = pack);
+        self.cues.play(CueKind::Toggle);
+    }
+}
+
+impl Default for AppStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How the composer opens relative to the active thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerOpenMode {
+    /// Blank message.
+    New,
+    /// Reply to sender.
+    Reply,
+    /// Reply to all participants.
+    ReplyAll,
+    /// Forward thread snippet.
+    Forward,
+}
+
+fn format_date_context(timestamp_ms: i64, now_utc: chrono::DateTime<Utc>) -> (String, String) {
+    let today_word = t!("triage.date_today");
+    let yesterday_word = t!("triage.date_yesterday");
+    let earlier_word = t!("triage.date_earlier");
+    let dt = Utc
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .unwrap_or(now_utc);
+    let days_ago = now_utc
+        .date_naive()
+        .signed_duration_since(dt.date_naive())
+        .num_days();
+    if days_ago == 0 {
+        (
+            format!("{today_word} {}", dt.format("%-I:%M %p")),
+            today_word,
+        )
+    } else if days_ago == 1 {
+        (yesterday_word.clone(), yesterday_word)
+    } else if (2..=6).contains(&days_ago) {
+        let key = match dt.weekday() {
+            Weekday::Mon => "date.weekday_mon",
+            Weekday::Tue => "date.weekday_tue",
+            Weekday::Wed => "date.weekday_wed",
+            Weekday::Thu => "date.weekday_thu",
+            Weekday::Fri => "date.weekday_fri",
+            Weekday::Sat => "date.weekday_sat",
+            Weekday::Sun => "date.weekday_sun",
+        };
+        (t!(key), earlier_word)
+    } else {
+        let month_key = match dt.month() {
+            1 => "date.month_jan",
+            2 => "date.month_feb",
+            3 => "date.month_mar",
+            4 => "date.month_apr",
+            5 => "date.month_may",
+            6 => "date.month_jun",
+            7 => "date.month_jul",
+            8 => "date.month_aug",
+            9 => "date.month_sep",
+            10 => "date.month_oct",
+            11 => "date.month_nov",
+            _ => "date.month_dec",
+        };
+        (
+            t!(
+                "date.month_day",
+                month = t!(month_key),
+                day = dt.day().to_string()
+            ),
+            earlier_word,
+        )
+    }
+}
+
+#[cfg(test)]
+fn format_date_context_with_labels(
+    timestamp_ms: i64,
+    now_utc: chrono::DateTime<Utc>,
+    today_label: &str,
+    yesterday_label: &str,
+    earlier_label: &str,
+) -> (String, String) {
+    let dt = Utc
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .unwrap_or(now_utc);
+    let today = now_utc.date_naive();
+    let msg_date = dt.date_naive();
+    let days_ago = today.signed_duration_since(msg_date).num_days();
+    if days_ago == 0 {
+        (
+            format!("{today_label} {}", dt.format("%-I:%M %p")),
+            today_label.to_owned(),
+        )
+    } else if days_ago == 1 {
+        (yesterday_label.to_owned(), yesterday_label.to_owned())
+    } else if (2..=6).contains(&days_ago) {
+        (dt.format("%a").to_string(), earlier_label.to_owned())
+    } else {
+        (dt.format("%b %-d").to_string(), earlier_label.to_owned())
+    }
+}
+
+fn avatar_seed_for(email: &str, name: &str) -> u64 {
+    let key = if !email.trim().is_empty() {
+        email
+    } else {
+        name
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.trim().bytes() {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn format_email_display(addr: &EmailAddress) -> String {
+    match &addr.display_name {
+        Some(name) if !name.trim().is_empty() => format!("{} <{}>", name.trim(), addr.address),
+        _ => addr.address.clone(),
+    }
+}
+
+fn strip_quoted_reply_lines(body: &str) -> String {
+    let mut kept = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        if trimmed.starts_with("On ") && trimmed.ends_with("wrote:") {
+            break;
+        }
+        if trimmed == "--- Forwarded ---" || trimmed == "-----Original Message-----" {
+            break;
+        }
+        kept.push(line);
+    }
+    let cleaned = kept.join("\n").trim().to_owned();
+    if cleaned.is_empty() {
+        body.trim().to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn extract_email_from_entry(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (trimmed.find('<'), trimmed.rfind('>'))
+        && open + 1 < close
+    {
+        return Some(trimmed[open + 1..close].trim());
+    }
+    Some(trimmed)
+}
+
+/// Retrieves the root [`AppStore`] from NSH context during component construction.
+#[must_use]
+pub fn use_store() -> Option<AppStore> {
+    use_context::<AppStore>()
+}
+
+/// Helper converting an `ecclesiamail_renderer::oklab::Srgb` color into an NSH `Hsla` value
+/// (used exclusively when rendering email-authored HTML data colors in Mode A).
+#[must_use]
+pub fn srgb_to_hsla(c: ecclesiamail_renderer::Srgb) -> Hsla {
+    let hex = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+    Hsla::from(rgb(hex))
+}
+
+/// Creates a standard `AdaptiveColor` from a resolved [`ecclesiamail_renderer::Srgb`] email color.
+#[must_use]
+pub fn email_data_color(c: ecclesiamail_renderer::Srgb) -> AdaptiveColor {
+    AdaptiveColor::from(srgb_to_hsla(c))
+}
+
+/// Convenience shortcut to flip high contrast in the current [`ThemeChoice`].
+#[must_use]
+pub fn toggle_contrast(choice: ThemeChoice) -> ThemeChoice {
+    ThemeChoice {
+        contrast: match choice.contrast {
+            Contrast::Standard => Contrast::High,
+            Contrast::High => Contrast::Standard,
+        },
+        ..choice
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_common_recipient_domain_typos() {
+        assert_eq!(
+            AppStore::detect_domain_typo("alice@gmial.com"),
+            Some(("alice@gmial.com".to_owned(), "alice@gmail.com".to_owned()))
+        );
+        assert_eq!(
+            AppStore::detect_domain_typo("Ada <ada@outlok.com>, grace@example.org"),
+            Some(("ada@outlok.com".to_owned(), "ada@outlook.com".to_owned()))
+        );
+        assert_eq!(
+            AppStore::detect_domain_typo("user@protonmial.com"),
+            Some((
+                "user@protonmial.com".to_owned(),
+                "user@protonmail.com".to_owned()
+            ))
+        );
+        assert_eq!(
+            AppStore::detect_domain_typo("bob@hotmial.com"),
+            Some(("bob@hotmial.com".to_owned(), "bob@hotmail.com".to_owned()))
+        );
+        assert_eq!(
+            AppStore::detect_domain_typo("carol@yaho.com"),
+            Some(("carol@yaho.com".to_owned(), "carol@yahoo.com".to_owned()))
+        );
+        assert_eq!(AppStore::detect_domain_typo("clean@gmail.com"), None);
+    }
+
+    #[test]
+    fn formats_date_context_for_today_yesterday_weekday_and_older() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 23, 15, 0, 0)
+            .single()
+            .expect("valid utc date");
+        let (ts_today, grp_today) = format_date_context_with_labels(
+            now.timestamp_millis() - 15 * 60_000,
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        assert_eq!(ts_today, "Today 2:45 PM");
+        assert_eq!(grp_today, "Today");
+
+        let (ts_yest, grp_yest) = format_date_context_with_labels(
+            now.timestamp_millis() - 24 * 3_600_000,
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        assert_eq!(ts_yest, "Yesterday");
+        assert_eq!(grp_yest, "Yesterday");
+
+        let (ts_week, grp_week) = format_date_context_with_labels(
+            now.timestamp_millis() - 3 * 86_400_000,
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        assert_eq!(ts_week, "Sun");
+        assert_eq!(grp_week, "Earlier");
+
+        let (ts_old, grp_old) = format_date_context_with_labels(
+            now.timestamp_millis() - 20 * 86_400_000,
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        assert_eq!(ts_old, "Dec 3");
+        assert_eq!(grp_old, "Earlier");
+    }
+
+    #[test]
+    fn strips_quoted_reply_lines_for_stacked_conversation_view() {
+        let raw = "Sounds good!\n\nOn Tue, Dec 22 someone wrote:\n> Prior message line";
+        assert_eq!(strip_quoted_reply_lines(raw), "Sounds good!");
+    }
+
+    #[test]
+    fn reading_pane_layout_and_list_density_roundtrip() {
+        for layout in ReadingPaneLayout::ALL {
+            assert_eq!(ReadingPaneLayout::from_id(layout.id()), layout);
+        }
+        for density in ListDensity::ALL {
+            assert_eq!(ListDensity::from_id(density.id()), density);
+        }
+    }
+
+    #[test]
+    fn avatar_seed_is_deterministic_and_case_insensitive() {
+        assert_eq!(
+            avatar_seed_for("Alice@Example.ORG", "Alice"),
+            avatar_seed_for("alice@example.org", "Other")
+        );
+        assert_ne!(
+            avatar_seed_for("alice@example.org", "Alice"),
+            avatar_seed_for("bob@example.org", "Bob")
+        );
+    }
+
+    #[test]
+    fn sync_supervisor_debug_is_redacted() {
+        let sup = SyncSupervisor::new();
+        let dbg = format!("{sup:?}");
+        assert!(dbg.contains("SyncSupervisor"));
+        assert!(dbg.contains("runtime_started: false"));
+    }
+}

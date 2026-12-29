@@ -1,0 +1,540 @@
+//! 120Hz virtualized conversation thread list built on `nsh_core::list`.
+//!
+//! Recycled cells keep zero per-row signals; all per-item state lives in [`AppStore`] keyed by
+//! stable [`ThreadId`] so live top-of-inbox sync insertions never shift keyboard focus or archive
+//! targets onto the wrong thread. Rows show unread dots with clear bold/regular hierarchy,
+//! per-sender tinted avatars, inline date grouping headers, conversation message counts, density
+//! adaptation (Comfortable / Compact), zero-layout-shift quick actions on the selected row,
+//! responsive mobile navigation, and a calm Inbox Zero state.
+
+use ecclesiamail_core::MailboxRole;
+use nsh_base::theme;
+use nsh_core::geometry::Percentage;
+use nsh_core::prelude::*;
+
+use crate::state::{AppStore, ListDensity, ThreadRow};
+use crate::theme::vip;
+use crate::ui::{
+    ButtonVariant, ControlSize, UiIcon, icon, ui_avatar_tinted, ui_button, ui_context_menu,
+    ui_empty_state, ui_icon_button, ui_menu_item, ui_menu_separator, ui_unread_dot,
+    with_row_motion,
+};
+
+/// Renders the virtualized thread list panel (`120Hz` recycling, `tabular_nums()` timestamps,
+/// `thread_id`-anchored selection, `scroll_to_index` tracking, and focus-visible rows).
+pub fn thread_list_view(store: AppStore) -> impl IntoElement {
+    let list_ref = element_ref();
+
+    // Keep the keyboard-selected row scrolled into view on `j`/`k` navigation.
+    effect(move || {
+        let Some(sel) = store.selected_thread_id.get() else {
+            return;
+        };
+        let idx = store
+            .threads
+            .with_untracked(|rows| rows.iter().position(|r| r.thread_id == sel));
+        if let Some(pos) = idx {
+            list_ref.scroll_to_index(pos as u32, Percentage(0.5), px(0.0), !reduce_motion());
+        }
+    });
+
+    let is_compact = computed(move || store.list_density.get() == ListDensity::Compact);
+    // Single list-level hovered thread tracker (zero per-row signals inside recycled cells).
+    let hovered_thread_id: Signal<Option<ecclesiamail_core::ThreadId>> = signal(None);
+
+    list(
+        move || store.threads.with(Vec::len),
+        move |at| {
+            let row = computed(move || store.threads.with(|rows| rows.get(at.index()).cloned()));
+            let is_selected = computed(move || {
+                let Some(sel) = store.selected_thread_id.get() else {
+                    return false;
+                };
+                row.with(|r| r.as_ref().is_some_and(|item| item.thread_id == sel))
+            });
+            let is_hovered = computed(move || {
+                let Some(hov) = hovered_thread_id.get() else {
+                    return false;
+                };
+                row.with(|r| r.as_ref().is_some_and(|item| item.thread_id == hov))
+            });
+            let show_quick_actions = computed(move || is_selected.get() || is_hovered.get());
+            let is_multi = computed(move || {
+                row.with(|r| {
+                    r.as_ref().is_some_and(|item| {
+                        store
+                            .multi_selected
+                            .with(|set| set.contains(&item.thread_id))
+                    })
+                })
+            });
+            let is_unread =
+                computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.unread)));
+            let is_flagged =
+                computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)));
+            let show_date_header = computed(move || {
+                let idx = at.index();
+                store.threads.with(|rows| {
+                    let Some(curr) = rows.get(idx) else {
+                        return false;
+                    };
+                    if idx == 0 {
+                        return true;
+                    }
+                    rows.get(idx - 1)
+                        .is_none_or(|prev| prev.date_group != curr.date_group)
+                })
+            });
+
+            let select_this_row = move || {
+                if let Some(item) = row.get_untracked() {
+                    store.select_thread(item.thread_id);
+                }
+            };
+
+            let row_surface = view()
+                .w_full()
+                .min_w(px(0.0))
+                .relative()
+                .border_b_1()
+                .border_color(move || theme().border.opacity(0.65))
+                .hover(|s| s.bg(move || theme().accent.opacity(0.50)))
+                .style_when(is_selected, |s| s.bg(move || theme().accent))
+                .style_when(is_multi, |s| s.bg(move || theme().primary.opacity(0.14)))
+                .on_mouse_enter(move |_: &MouseEvent| {
+                    if let Some(item) = row.get_untracked() {
+                        hovered_thread_id.set(Some(item.thread_id));
+                    }
+                })
+                .on_mouse_leave(move |_: &MouseEvent| {
+                    if let Some(item) = row.get_untracked()
+                        && hovered_thread_id.with_untracked(|cur| cur.as_ref() == Some(&item.thread_id))
+                    {
+                        hovered_thread_id.set(None);
+                    }
+                })
+                .child(with_row_motion(
+                    view()
+                        .focusable(true)
+                        .role(AccessibilityRole::Button)
+                        .label(move || {
+                            row.with(|r| {
+                                r.as_ref()
+                                    .map(|item| item.subject.clone())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .on_press(move || {
+                            if let Some(item) = row.get_untracked() {
+                                store.select_thread(item.thread_id);
+                                if store.window_width.get_untracked() < 900.0 {
+                                    store.mobile_reader_open.set(true);
+                                }
+                            }
+                        })
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px_3()
+                        .py_2p5()
+                        .style_when(is_compact, |s| s.py_1p5())
+                        .gap_1()
+                        .active(|s| s.bg(move || theme().accent.opacity(0.85)))
+                        .focus_visible(|s| {
+                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                        })
+                        .child(thread_row_header(row, is_selected, is_unread))
+                        .child(
+                            text(move || {
+                                row.with(|r| {
+                                    r.as_ref()
+                                        .map(|item| item.subject.clone())
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .number_of_lines(1)
+                            .text_sm()
+                            .font_weight(FontWeight::NORMAL)
+                            .style_when(is_unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+                            .style_when(
+                                move || show_quick_actions.get() && is_compact.get(),
+                                |s| s.pe(px(120.0)),
+                            )
+                            .text_color(move || {
+                                if is_selected.get() {
+                                    theme().accent_foreground
+                                } else {
+                                    theme().foreground
+                                }
+                            }),
+                        )
+                        .child(when(
+                            move || !is_compact.get(),
+                            move || {
+                                text(move || {
+                                    row.with(|r| {
+                                        r.as_ref()
+                                            .map(|item| item.snippet.clone())
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .number_of_lines(1)
+                                .text_xs()
+                                .style_when(show_quick_actions, |s| s.pe(px(120.0)))
+                                .text_color(move || theme().muted_foreground)
+                            },
+                        )),
+                ))
+                // Quick row actions on the selected or hovered row, anchored logically at
+                // end+bottom as a sibling outside the pressable row target for zero layout shift
+                // and valid non-nested interactive accessibility roles.
+                .child(when(show_quick_actions, move || {
+                    view()
+                        .test_id("row-quick-actions")
+                        .absolute()
+                        .end(px(8.0))
+                        .bottom(px(5.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(move || theme().accent)
+                        .border_1()
+                        .border_color(move || theme().border.opacity(0.65))
+                        .child(
+                            ui_icon_button(
+                                UiIcon::Archive,
+                                move || Some(SharedString::from(t!("command.archive"))),
+                                ControlSize::Sm,
+                                || false,
+                                move || {
+                                    select_this_row();
+                                    store.move_selected_thread(MailboxRole::Archive);
+                                },
+                            )
+                            .test_id("row-quick-archive-btn"),
+                        )
+                        .child(
+                            ui_icon_button(
+                                UiIcon::Clock,
+                                move || Some(SharedString::from(t!("triage.snooze"))),
+                                ControlSize::Sm,
+                                || false,
+                                move || {
+                                    select_this_row();
+                                    store.open_snooze_picker();
+                                },
+                            )
+                            .test_id("row-quick-snooze-btn"),
+                        )
+                        .child(
+                            ui_icon_button(
+                                UiIcon::Star,
+                                move || Some(SharedString::from(t!("triage.quick_star"))),
+                                ControlSize::Sm,
+                                move || is_flagged.get(),
+                                move || {
+                                    select_this_row();
+                                    store.toggle_star_selected();
+                                },
+                            )
+                            .test_id("row-quick-star-btn"),
+                        )
+                        .child(
+                            ui_icon_button(
+                                UiIcon::Trash,
+                                move || Some(SharedString::from(t!("command.delete"))),
+                                ControlSize::Sm,
+                                || false,
+                                move || {
+                                    select_this_row();
+                                    store.move_selected_thread(MailboxRole::Trash);
+                                },
+                            )
+                            .test_id("row-quick-trash-btn"),
+                        )
+                }));
+
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .child(when(show_date_header, move || {
+                    view()
+                        .w_full()
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .bg(move || theme().muted.opacity(0.45))
+                        .border_b_1()
+                        .border_color(move || theme().border.opacity(0.55))
+                        .child(
+                            text(move || {
+                                row.with(|r| {
+                                    r.as_ref()
+                                        .map(|item| item.date_group.clone())
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .role(AccessibilityRole::Header)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().muted_foreground),
+                        )
+                }))
+                .child(
+                    ui_context_menu(row_surface)
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("command.reply")),
+                            Some(UiIcon::Reply),
+                            Some(SharedString::from("r")),
+                            move || {
+                                select_this_row();
+                                store.open_composer(crate::state::ComposerOpenMode::Reply);
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("command.archive")),
+                            Some(UiIcon::Archive),
+                            Some(SharedString::from("e")),
+                            move || {
+                                select_this_row();
+                                store.move_selected_thread(MailboxRole::Archive);
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.snooze")),
+                            Some(UiIcon::Clock),
+                            Some(SharedString::from("h")),
+                            move || {
+                                select_this_row();
+                                store.open_snooze_picker();
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.move_to")),
+                            Some(UiIcon::Folder),
+                            Some(SharedString::from("v")),
+                            move || {
+                                select_this_row();
+                                store.open_move_to();
+                            },
+                        ))
+                        .child(ui_menu_separator())
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("command.star")),
+                            Some(UiIcon::Star),
+                            Some(SharedString::from("s")),
+                            move || {
+                                select_this_row();
+                                store.toggle_star_selected();
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("command.mark_unread")),
+                            Some(UiIcon::MailOpen),
+                            None,
+                            move || {
+                                select_this_row();
+                                store.toggle_read_selected();
+                            },
+                        ))
+                        .child(ui_menu_separator())
+                        .child(ui_menu_item(
+                            move || {
+                                SharedString::from(
+                                    if store.active_mailbox.get() == MailboxRole::Spam {
+                                        t!("triage.not_spam")
+                                    } else {
+                                        t!("triage.report_spam")
+                                    },
+                                )
+                            },
+                            Some(UiIcon::AlertOctagon),
+                            None,
+                            move || {
+                                select_this_row();
+                                if store.active_mailbox.get_untracked() == MailboxRole::Spam {
+                                    store.mark_not_spam_selected();
+                                } else {
+                                    store.report_spam_selected();
+                                }
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("command.delete")),
+                            Some(UiIcon::Trash),
+                            Some(SharedString::from("#")),
+                            move || {
+                                select_this_row();
+                                store.move_selected_thread(MailboxRole::Trash);
+                            },
+                        )),
+                )
+        },
+    )
+    .keys(move || {
+        store.threads.with(|rows| {
+            rows.iter()
+                .map(|r| r.thread_id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        })
+    })
+    .estimated_item_size(px(76.0))
+    .empty(
+        when(
+            move || {
+                !store.search_query.with(String::is_empty)
+                    || store.search_filter_unread.get()
+                    || store.search_filter_has_attachment.get()
+            },
+            move || {
+                view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(ui_empty_state(
+                        UiIcon::Search,
+                        move || SharedString::from(t!("triage.no_search_results")),
+                        move || SharedString::from(t!("triage.no_search_hint")),
+                    ))
+                    .child(ui_button(
+                        move || SharedString::from(t!("triage.clear_search")),
+                        ButtonVariant::Outline,
+                        ControlSize::Sm,
+                        Some(UiIcon::Close),
+                        move || {
+                            batch(|| {
+                                store.search_query.set(String::new());
+                                store.search_filter_unread.set(false);
+                                store.search_filter_has_attachment.set(false);
+                            });
+                        },
+                    ))
+            },
+        )
+        .otherwise(move || {
+            ui_empty_state(
+                UiIcon::Inbox,
+                move || SharedString::from(t!("triage.empty_title")),
+                move || SharedString::from(t!("triage.inbox_zero_calm")),
+            )
+        }),
+    )
+    .test_id("thread-list")
+    .flex_1()
+    .element_ref(&list_ref)
+}
+
+fn thread_row_header(
+    row: Memo<Option<ThreadRow>>,
+    is_selected: Memo<bool>,
+    is_unread: Memo<bool>,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_w(px(0.0))
+        .child(
+            view()
+                .w(px(6.0))
+                .items_center()
+                .justify_center()
+                .flex_shrink(0.0)
+                .child(when(is_unread, ui_unread_dot)),
+        )
+        .child(ui_avatar_tinted(
+            move || {
+                row.with(|r| {
+                    r.as_ref()
+                        .map(|item| initials_for(&item.sender_name))
+                        .unwrap_or_else(|| SharedString::from("E"))
+                })
+            },
+            move || row.with(|r| r.as_ref().map_or(0, |i| i.avatar_seed)),
+            24.0,
+        ))
+        .child(
+            text(move || {
+                row.with(|r| {
+                    r.as_ref()
+                        .map(|item| item.sender_name.clone())
+                        .unwrap_or_default()
+                })
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .number_of_lines(1)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .style_when(is_unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+            .text_color(move || {
+                if is_selected.get() {
+                    theme().accent_foreground
+                } else {
+                    theme().foreground
+                }
+            }),
+        )
+        .child(when(
+            move || row.with(|r| r.as_ref().is_some_and(|item| item.message_count > 1)),
+            move || {
+                view()
+                    .px_1p5()
+                    .py_0p5()
+                    .flex_shrink(0.0)
+                    .rounded_full()
+                    .bg(move || theme().muted)
+                    .child(
+                        text(move || {
+                            row.with(|r| {
+                                r.as_ref()
+                                    .map(|item| item.message_count.to_string())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+        .child(when(
+            move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)),
+            move || icon(UiIcon::StarFilled, 12.0, vip),
+        ))
+        .child(when(
+            move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
+            move || icon(UiIcon::Paperclip, 12.0, move || theme().muted_foreground),
+        ))
+        .child(
+            text(move || {
+                row.with(|r| {
+                    r.as_ref()
+                        .map(|item| item.timestamp_label.clone())
+                        .unwrap_or_default()
+                })
+            })
+            .flex_shrink(0.0)
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn initials_for(name: &str) -> SharedString {
+    let mut chars = name
+        .split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .take(2);
+    let first = chars.next();
+    let second = chars.next();
+    match (first, second) {
+        (Some(a), Some(b)) => format!("{}{}", a.to_uppercase(), b.to_uppercase()).into(),
+        (Some(a), None) => a.to_uppercase().to_string().into(),
+        _ => "E".into(),
+    }
+}
