@@ -2964,7 +2964,11 @@ fn migrate_plaintext_sqlite_to_sqlcipher(
         return Ok(());
     }
 
-    let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // Include `SQLITE_OPEN_CREATE` because SQLite inherits the main connection's `openFlags`
+    // when executing `ATTACH DATABASE`, which must create the new encrypted temp file on disk.
+    let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let plain_conn = Connection::open_with_flags(db_path, rw_flags)?;
     // Verify the vault key against the existing plaintext DB BEFORE migrating so an incorrect
     // key fails with `StoreError::InvalidVaultKey` and never mutates the file on disk.
@@ -2982,15 +2986,18 @@ fn migrate_plaintext_sqlite_to_sqlcipher(
     let tmp_enc = parent.join(format!(".{fname}.{}.sqlcipher.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp_enc);
 
-    let escaped_path = tmp_enc.to_string_lossy().replace('\'', "''");
+    let tmp_enc_str = tmp_enc.to_string_lossy().into_owned();
     let key_hex = vault_key.to_hex_zeroizing();
-    let attach_sql = Zeroizing::new(format!(
-        "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{}'\";",
-        key_hex.as_str()
-    ));
+    let mut pragma_key = Zeroizing::new(String::with_capacity(key_hex.len() + 3));
+    pragma_key.push_str("x'");
+    pragma_key.push_str(key_hex.as_str());
+    pragma_key.push('\'');
 
     let export_res: Result<(), StoreError> = (|| {
-        plain_conn.execute_batch(attach_sql.as_str())?;
+        plain_conn.execute(
+            "ATTACH DATABASE ?1 AS encrypted KEY ?2;",
+            params![tmp_enc_str, pragma_key.as_str()],
+        )?;
         plain_conn.execute_batch("PRAGMA encrypted.cipher_compatibility = 4;")?;
         plain_conn.query_row("SELECT sqlcipher_export('encrypted');", [], |_| Ok(()))?;
         plain_conn.execute_batch("DETACH DATABASE encrypted;")?;
