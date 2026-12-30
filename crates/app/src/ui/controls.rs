@@ -41,11 +41,12 @@ use nsh_ui::{
     spinner as nsh_ui_spinner, switch as nsh_ui_switch, textarea as nsh_ui_textarea,
 };
 
+use crate::state::AppStore;
 use crate::theme::{
     Contrast, ThemeFamily, destructive_foreground, encrypted, encrypted_foreground, theme_of, vip,
     vip_foreground,
 };
-use crate::ui::icons::{UiIcon, icon, icon_in_pack};
+use crate::ui::icons::{UiIcon, icon, monochrome_icon, sized_icon, sized_icon_in_pack};
 use crate::ui::motion::{with_press_motion, with_row_motion};
 use crate::ui::overlays::ui_tooltip;
 
@@ -173,11 +174,18 @@ pub fn ui_button(
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     let fg = move || button_fg(variant);
+    let solid_fill = matches!(variant, ButtonVariant::Primary | ButtonVariant::Danger);
     nsh_ui_button()
         .variant(variant.to_nsh_ui())
         .size(size.to_nsh_ui())
         .on_press(move |_: &nsh_ui::PressEvent| on_press())
-        .children(leading_icon.map(|k| icon(k, size.icon_pt(), fg)))
+        .children(leading_icon.map(|k| {
+            if solid_fill {
+                monochrome_icon(k, size.icon_pt(), fg).into_element()
+            } else {
+                icon(k, size.icon_pt(), fg).into_element()
+            }
+        }))
         .child(text(label))
 }
 
@@ -367,8 +375,8 @@ fn badge_icon_tint(tone: BadgeTone) -> AdaptiveColor {
         BadgeTone::Success => crate::theme::success(),
         BadgeTone::Warning => crate::theme::warning(),
         BadgeTone::Danger => destructive_foreground(),
-        BadgeTone::Encrypted => encrypted(),
-        BadgeTone::Vip => vip(),
+        BadgeTone::Encrypted => encrypted_foreground(),
+        BadgeTone::Vip => vip_foreground(),
     }
 }
 
@@ -391,7 +399,7 @@ pub fn ui_badge_reactive(
     let icon_fg = move || badge_icon_tint(tone());
     let base = nsh_ui_badge()
         .variant(move || badge_variant_for(tone()))
-        .children(leading_icon.map(|k| icon(k, 12.0, icon_fg)))
+        .children(leading_icon.map(|k| monochrome_icon(k, 12.0, icon_fg)))
         .child(text(label));
     // Preserve distinctive encrypted/VIP semantic colors when requested while keeping nsh-ui
     // pill geometry, typography, and truncation intact.
@@ -670,6 +678,8 @@ pub fn ui_icon_pack_tile(
     on_press: impl Fn() + 'static,
 ) -> BaseButtonElement {
     let t = nsh_ui_theme();
+    let icon_size_sig = use_context::<AppStore>().map(|s| s.ui_icon_size);
+    let icon_size = move || icon_size_sig.map_or(26.0, |sig| sig.get());
     let preview_tint = move || {
         if selected() {
             theme().primary
@@ -728,11 +738,36 @@ pub fn ui_icon_pack_tile(
                     .items_center()
                     .gap_3()
                     .py_1()
-                    .child(icon_in_pack(pack, UiIcon::Inbox, 28.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Mail, 28.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Folder, 28.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Lock, 28.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Star, 28.0, preview_tint)),
+                    .child(sized_icon_in_pack(
+                        pack,
+                        UiIcon::Inbox,
+                        icon_size,
+                        preview_tint,
+                    ))
+                    .child(sized_icon_in_pack(
+                        pack,
+                        UiIcon::Mail,
+                        icon_size,
+                        preview_tint,
+                    ))
+                    .child(sized_icon_in_pack(
+                        pack,
+                        UiIcon::Folder,
+                        icon_size,
+                        preview_tint,
+                    ))
+                    .child(sized_icon_in_pack(
+                        pack,
+                        UiIcon::Lock,
+                        icon_size,
+                        preview_tint,
+                    ))
+                    .child(sized_icon_in_pack(
+                        pack,
+                        UiIcon::Star,
+                        icon_size,
+                        preview_tint,
+                    )),
             )
             .child(
                 text(description)
@@ -901,9 +936,9 @@ pub fn ui_section_header(title: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-/// Consistent navigation rail row with 28px icon slot, label, optional count badge, and active
-/// tint aligned to `nsh-ui` radius and sidebar tokens (shared by the main left rail and Settings
-/// sidebar).
+/// Consistent navigation rail row with user-configurable icon size (`26px` default), label,
+/// optional count badge, and active tint aligned to `nsh-ui` radius and sidebar tokens (shared by
+/// the main left rail and Settings sidebar).
 pub fn ui_nav_row(
     kind: UiIcon,
     label: impl IntoReactive<SharedString>,
@@ -912,6 +947,8 @@ pub fn ui_nav_row(
     on_press: impl Fn() + 'static,
 ) -> BaseButtonElement {
     let t = nsh_ui_theme();
+    let icon_size_sig = use_context::<AppStore>().map(|s| s.ui_icon_size);
+    let icon_size = move || icon_size_sig.map_or(26.0, |sig| sig.get());
     let fg = move || {
         if selected() {
             theme().sidebar_accent_foreground
@@ -924,7 +961,7 @@ pub fn ui_nav_row(
             .on_press(on_press)
             .selected(selected)
             .w_full()
-            .min_h(px(40.0))
+            .min_h(move || px((icon_size() + 14.0).max(34.0)))
             .px_2p5()
             .py_1p5()
             .flex_row()
@@ -941,12 +978,12 @@ pub fn ui_nav_row(
             })
             .child(
                 view()
-                    .w(px(30.0))
-                    .h(px(30.0))
+                    .w(move || px(icon_size() + 4.0))
+                    .h(move || px(icon_size() + 4.0))
                     .flex_shrink(0.0)
                     .items_center()
                     .justify_center()
-                    .child(icon(kind, 28.0, fg)),
+                    .child(sized_icon(kind, icon_size, fg)),
             )
             .child(
                 text(label)

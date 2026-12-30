@@ -76,6 +76,10 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     assert!(app.screen().shows("Active"));
     app.press("id:app-icon-tile-01")?;
     assert!(app.screen().shows("Interface icons"));
+    assert!(app.screen().shows("Colored icons"));
+    assert!(app.screen().shows("App and sidebar icon size"));
+    assert!(app.screen().shows("Overall font size"));
+    assert!(app.screen().shows("Scrollbar width"));
     assert!(app.screen().shows("Kubai Line"));
     assert!(app.screen().shows("Kubai Duotone"));
     assert!(app.screen().shows("Kubai Layered"));

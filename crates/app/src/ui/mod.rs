@@ -22,7 +22,10 @@ pub use controls::{
 };
 pub use feedback::{CueKind, StudioCues};
 pub use glass::{floating_popup_style, opaque_canvas, shell_rail_surface};
-pub use icons::{UiIcon, brand_mark, dynamic_icon, icon, icon_in_pack};
+pub use icons::{
+    UiIcon, brand_mark, dynamic_icon, icon, icon_in_pack, monochrome_icon, semantic_icon_color,
+    sized_icon, sized_icon_in_pack,
+};
 pub use list_dialog::{
     BACKDROP_TEST_ID, DialogPlacement, PALETTE_TOP_OFFSET, PALETTE_WIDTH, dialog_card,
     dismissible_dialog, list_dialog_lazy, style_command,

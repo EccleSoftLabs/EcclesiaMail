@@ -7,11 +7,104 @@
 use std::sync::OnceLock;
 
 use ecclesiamail_core::UiIconPack;
-use kubai_icons_nsh::{LineVariant, duotone, duotone_icon, layered, layered_icon, line, line_icon};
+use kubai_icons_nsh::{
+    LayeredVariant, LineVariant, duotone, duotone_icon, layered, layered_icon, line, line_icon,
+};
 use nsh_core::element::{ImageSrc, svg};
 use nsh_core::prelude::*;
 
 use crate::state::AppStore;
+
+/// Vibrant semantic category color for each [`UiIcon`] when **Colored icons** is enabled,
+/// calibrated per Light & Dark surface polarity for crisp contrast on neutral surfaces.
+#[must_use]
+pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
+    let pair = |h_deg: f32, s: f32, l_light: f32, l_dark: f32| {
+        let h = h_deg / 360.0;
+        AdaptiveColor::new(hsla(h, s, l_light, 1.0), hsla(h, s, l_dark, 1.0))
+    };
+    match kind {
+        // Primary mail & layout: crisp Azure Blue
+        UiIcon::Inbox
+        | UiIcon::Mail
+        | UiIcon::Columns
+        | UiIcon::PanelBottom
+        | UiIcon::LayoutGrid => pair(212.0, 0.90, 0.46, 0.64),
+        // Outbound, verified, security & protection: vivid Emerald Green
+        UiIcon::Send
+        | UiIcon::Check
+        | UiIcon::CheckSquare
+        | UiIcon::ShieldCheck
+        | UiIcon::Shield
+        | UiIcon::UserCheck
+        | UiIcon::Save
+        | UiIcon::Lock => pair(152.0, 0.72, 0.37, 0.56),
+        // Drafts, favorites, daytime & schedule: warm Amber Gold
+        UiIcon::Star
+        | UiIcon::StarFilled
+        | UiIcon::Draft
+        | UiIcon::Compose
+        | UiIcon::Sun
+        | UiIcon::Clock
+        | UiIcon::Bell => pair(36.0, 0.92, 0.44, 0.62),
+        // Calendar, AI, shortcuts & crypto keys: vibrant Royal Violet
+        UiIcon::Calendar | UiIcon::Sparkles | UiIcon::Command | UiIcon::Moon | UiIcon::Key => {
+            pair(262.0, 0.80, 0.52, 0.70)
+        }
+        // Folders, archive & package updates: rich Teal / Cyan
+        UiIcon::Archive
+        | UiIcon::Folder
+        | UiIcon::FolderOpen
+        | UiIcon::FolderPlus
+        | UiIcon::Package
+        | UiIcon::Download
+        | UiIcon::Upload => pair(186.0, 0.76, 0.38, 0.58),
+        // Trash, spam, alerts & warnings: vivid Coral / Crimson Red
+        UiIcon::Trash
+        | UiIcon::AlertOctagon
+        | UiIcon::AlertTriangle
+        | UiIcon::ShieldAlert
+        | UiIcon::UserX
+        | UiIcon::WifiOff
+        | UiIcon::BellOff => pair(354.0, 0.82, 0.49, 0.66),
+        // People, reading, attachments, info & links: bright Cobalt / Sky Blue
+        UiIcon::Users
+        | UiIcon::BookOpen
+        | UiIcon::Info
+        | UiIcon::HelpCircle
+        | UiIcon::Link
+        | UiIcon::ExternalLink
+        | UiIcon::Paperclip
+        | UiIcon::FileText
+        | UiIcon::Copy
+        | UiIcon::Reply
+        | UiIcon::ReplyAll
+        | UiIcon::Forward => pair(199.0, 0.86, 0.43, 0.63),
+        // Rules, collaboration, newsletters & tags: warm Tangerine / Rose-Orange
+        UiIcon::Sliders | UiIcon::MessageSquare | UiIcon::Tag | UiIcon::MailOpen | UiIcon::Undo => {
+            pair(20.0, 0.88, 0.48, 0.64)
+        }
+        // System utilities, settings & navigation controls: crisp Indigo-Slate
+        UiIcon::Settings
+        | UiIcon::Search
+        | UiIcon::Refresh
+        | UiIcon::Printer
+        | UiIcon::Code
+        | UiIcon::Sidebar
+        | UiIcon::Menu
+        | UiIcon::EyeOff
+        | UiIcon::GitBranch
+        | UiIcon::Minimize
+        | UiIcon::Maximize
+        | UiIcon::Plus
+        | UiIcon::Minus
+        | UiIcon::Close
+        | UiIcon::ChevronDown
+        | UiIcon::ChevronRight
+        | UiIcon::MoreHorizontal
+        | UiIcon::ArrowLeft => pair(224.0, 0.44, 0.46, 0.68),
+    }
+}
 
 /// Every geometric vector icon used across the EcclesiaMail shell and feature surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -717,25 +810,34 @@ impl UiIcon {
     }
 }
 
-/// Renders a single [`UiIcon`] using the explicitly requested [`UiIconPack`] (used both by
-/// reactive [`icon`] and by live pack-preview tiles in Settings).
-pub fn icon_in_pack(
+/// Renders a single [`UiIcon`] using the explicitly requested [`UiIconPack`] and `colored` mode.
+pub fn icon_in_pack_styled(
     pack: UiIconPack,
     kind: UiIcon,
     size_pt: f32,
+    colored: bool,
     tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> AnyElement {
+    let resolved = move || {
+        if colored {
+            semantic_icon_color(kind)
+        } else {
+            tint()
+        }
+    };
     match pack {
         UiIconPack::Classic => svg(kind.svg_source())
             .w(px(size_pt))
             .h(px(size_pt))
             .flex_shrink(0.0)
-            .text_color(tint)
+            .text_color(resolved)
             .accessibility_elements_hidden(true)
             .into_element(),
         UiIconPack::KubaiLine => {
             let variant = if matches!(kind, UiIcon::StarFilled) {
                 LineVariant::Fill
+            } else if colored {
+                LineVariant::LineDuo
             } else {
                 LineVariant::Outline
             };
@@ -745,50 +847,115 @@ pub fn icon_in_pack(
                 .stroke_width(1.5)
                 .variant(variant)
                 .semantic_badge(true)
-                .color(move || Some(color(tint())))
+                .color(move || Some(color(resolved())))
                 .into_element()
         }
         UiIconPack::KubaiDuotone => duotone_icon()
             .icon(kind.kubai_duotone())
             .size(size_pt)
-            .color(move || Some(color(tint())))
+            .color(move || Some(color(resolved())))
             .into_element(),
         UiIconPack::KubaiLayered => layered_icon()
             .icon(kind.kubai_layered())
             .size(size_pt)
+            .variant(if colored {
+                LayeredVariant::Color
+            } else {
+                LayeredVariant::Soft
+            })
             .semantic_badge(true)
             .active(matches!(kind, UiIcon::StarFilled))
-            .color(move || Some(color(tint())))
+            .color(move || Some(color(resolved())))
             .into_element(),
     }
 }
 
-/// Renders a crisp vector [`UiIcon`] at `size_pt` bound to the active [`UiIconPack`] from
-/// [`AppStore`] (swapping live across Classic, Kubai Line, Kubai Duotone, and Kubai Layered) and
-/// a reactive theme `tint`.
+/// Renders a single [`UiIcon`] using the explicitly requested [`UiIconPack`], following the active
+/// `store.colored_icons` preference when mounted inside an [`AppStore`] context.
+pub fn icon_in_pack(
+    pack: UiIconPack,
+    kind: UiIcon,
+    size_pt: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> AnyElement {
+    let colored_sig = use_context::<AppStore>().map(|s| s.colored_icons);
+    dynamic(move || {
+        let colored = colored_sig.map_or(true, |sig| sig.get());
+        icon_in_pack_styled(pack, kind, size_pt, colored, tint)
+    })
+    .into_element()
+}
+
+/// Renders a single [`UiIcon`] using the explicitly requested [`UiIconPack`] at a reactive size.
+pub fn sized_icon_in_pack(
+    pack: UiIconPack,
+    kind: UiIcon,
+    size_pt: impl Fn() -> f32 + Copy + 'static,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let colored_sig = use_context::<AppStore>().map(|s| s.colored_icons);
+    dynamic(move || {
+        let colored = colored_sig.map_or(true, |sig| sig.get());
+        icon_in_pack_styled(pack, kind, size_pt(), colored, tint)
+    })
+}
+
+/// Renders a crisp vector [`UiIcon`] at `size_pt` bound to both the active [`UiIconPack`] and
+/// `colored_icons` toggle from [`AppStore`].
 pub fn icon(
     kind: UiIcon,
     size_pt: f32,
     tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> impl IntoElement {
-    let pack = use_context::<AppStore>().map(|s| s.ui_icon_pack);
+    let store = use_context::<AppStore>();
     dynamic(move || {
-        let active = pack.map_or_else(UiIconPack::default, |sig| sig.get());
-        icon_in_pack(active, kind, size_pt, tint)
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.map_or(true, |s| s.colored_icons.get());
+        icon_in_pack_styled(active, kind, size_pt, colored, tint)
     })
 }
 
-/// Renders a reactive vector icon whose [`UiIcon`] variant and active [`UiIconPack`] both follow
-/// signals or closures.
+/// Renders a vector [`UiIcon`] whose size tracks a reactive closure (for example
+/// `store.ui_icon_size`) alongside active [`UiIconPack`] and `colored_icons`.
+pub fn sized_icon(
+    kind: UiIcon,
+    size_pt: impl Fn() -> f32 + Copy + 'static,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_context::<AppStore>();
+    dynamic(move || {
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.map_or(true, |s| s.colored_icons.get());
+        icon_in_pack_styled(active, kind, size_pt(), colored, tint)
+    })
+}
+
+/// Renders a monochrome [`UiIcon`] strictly in `tint` (ignoring `colored_icons`) for solid-filled
+/// buttons where high-contrast foreground polarity is mandatory.
+pub fn monochrome_icon(
+    kind: UiIcon,
+    size_pt: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_context::<AppStore>();
+    dynamic(move || {
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        icon_in_pack_styled(active, kind, size_pt, false, tint)
+    })
+}
+
+/// Renders a reactive vector icon whose [`UiIcon`] variant, active [`UiIconPack`], and
+/// `colored_icons` toggle all follow signals or closures.
 pub fn dynamic_icon(
     kind: impl Fn() -> UiIcon + 'static,
     size_pt: f32,
     tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> impl IntoElement {
-    let pack = use_context::<AppStore>().map(|s| s.ui_icon_pack);
+    let store = use_context::<AppStore>();
     dynamic(move || {
-        let active = pack.map_or_else(UiIconPack::default, |sig| sig.get());
-        icon_in_pack(active, kind(), size_pt, tint)
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.map_or(true, |s| s.colored_icons.get());
+        icon_in_pack_styled(active, kind(), size_pt, colored, tint)
     })
 }
 

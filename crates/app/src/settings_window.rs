@@ -31,7 +31,7 @@ use crate::theme::{Contrast, FAMILIES, LookConfig, ReadingFont, ThemeChoice, fin
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
+    dismissible_dialog, sized_icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
     ui_icon_pack_tile, ui_input, ui_nav_row, ui_progress, ui_section_header, ui_select,
     ui_separator, ui_spinner, ui_switch, ui_textarea, ui_theme_family_preview,
 };
@@ -83,7 +83,7 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner menu accent icon icons kubai line duotone layered animated bird dove swallow bluebird oriole badge theme color contrast dark light system language arabic font zoom scale layout density focus pane"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane"
             }
             Self::Accounts => {
                 "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
@@ -414,6 +414,42 @@ fn appearance_tab(store: AppStore) -> View {
             t!("settings.density_comfortable"),
         ),
         SelectItem::new(ListDensity::Compact.id(), t!("settings.density_compact")),
+    ];
+    const ICON_SIZE_PRESETS: [(&str, f32); 8] = [
+        ("16", 16.0),
+        ("18", 18.0),
+        ("20", 20.0),
+        ("22", 22.0),
+        ("24", 24.0),
+        ("26", 26.0),
+        ("28", 28.0),
+        ("32", 32.0),
+    ];
+    let icon_size_items: Vec<SelectItem> = ICON_SIZE_PRESETS
+        .iter()
+        .map(|&(id, _)| SelectItem::new(id, format!("{id} px")))
+        .collect();
+    const APP_FONT_SIZE_PRESETS: [(&str, f32); 8] = [
+        ("11", 11.0),
+        ("12", 12.0),
+        ("13", 13.0),
+        ("14", 14.0),
+        ("15", 15.0),
+        ("16", 16.0),
+        ("18", 18.0),
+        ("20", 20.0),
+    ];
+    let app_font_size_items: Vec<SelectItem> = APP_FONT_SIZE_PRESETS
+        .iter()
+        .map(|&(id, _)| SelectItem::new(id, format!("{id} px")))
+        .collect();
+    const SCROLLBAR_WIDTH_PRESETS: [(&str, f32); 4] =
+        [("8", 8.0), ("12", 12.0), ("16", 16.0), ("20", 20.0)];
+    let scrollbar_width_items = vec![
+        SelectItem::new("8", t!("settings.scrollbar_slim")),
+        SelectItem::new("12", t!("settings.scrollbar_standard")),
+        SelectItem::new("16", t!("settings.scrollbar_wide")),
+        SelectItem::new("20", t!("settings.scrollbar_extra_wide")),
     ];
     const ZOOM_PRESETS: [(&str, f32); 7] = [
         ("85", 0.85),
@@ -819,6 +855,75 @@ fn appearance_tab(store: AppStore) -> View {
                         )
                         .test_id(&format!("ui-icon-pack-tile-{}", pack.id()))
                     }),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.colored_icons_title")),
+                    move || SharedString::from(t!("settings.colored_icons_desc")),
+                    ui_switch(
+                        move || store.colored_icons.get(),
+                        move || Some(SharedString::from(t!("settings.colored_icons_title"))),
+                        move |on: &bool| store.set_colored_icons(*on),
+                    )
+                    .test_id("settings-colored-icons-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.icon_size_title")),
+                    move || SharedString::from(t!("settings.icon_size_desc")),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            ui_select(
+                                icon_size_items,
+                                move || {
+                                    let cur = store.ui_icon_size.get().round() as i32;
+                                    let nearest = ICON_SIZE_PRESETS
+                                        .iter()
+                                        .min_by_key(|&&(_, s)| (s as i32 - cur).abs())
+                                        .map_or("26", |&(id, _)| id);
+                                    Some(SharedString::from(nearest))
+                                },
+                                move || {
+                                    SharedString::from(format!(
+                                        "{} px",
+                                        store.ui_icon_size.get().round() as i32
+                                    ))
+                                },
+                                move || Some(SharedString::from(t!("settings.icon_size_title"))),
+                                move |next: &Option<SharedString>| {
+                                    if let Some(id) = next
+                                        && let Some(&(_, sz)) = ICON_SIZE_PRESETS
+                                            .iter()
+                                            .find(|&&(k, _)| k == id.as_ref())
+                                    {
+                                        store.set_ui_icon_size(sz);
+                                    }
+                                },
+                            )
+                            .min_w(px(110.0))
+                            .test_id("settings-ui-icon-size-select"),
+                        )
+                        .child(ui_icon_button(
+                            UiIcon::Minus,
+                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || {
+                                store.set_ui_icon_size(store.ui_icon_size.get_untracked() - 2.0);
+                            },
+                        ))
+                        .child(ui_icon_button(
+                            UiIcon::Plus,
+                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || {
+                                store.set_ui_icon_size(store.ui_icon_size.get_untracked() + 2.0);
+                            },
+                        )),
                 )),
         )
         .child(
@@ -879,6 +984,40 @@ fn appearance_tab(store: AppStore) -> View {
                 ))
                 .child(ui_separator())
                 .child(setting_row(
+                    move || SharedString::from(t!("settings.scrollbar_width_title")),
+                    move || SharedString::from(t!("settings.scrollbar_width_desc")),
+                    ui_select(
+                        scrollbar_width_items,
+                        move || {
+                            let cur = store.scrollbar_width.get().round() as i32;
+                            let nearest = SCROLLBAR_WIDTH_PRESETS
+                                .iter()
+                                .min_by_key(|&&(_, w)| (w as i32 - cur).abs())
+                                .map_or("12", |&(id, _)| id);
+                            Some(SharedString::from(nearest))
+                        },
+                        move || {
+                            SharedString::from(format!(
+                                "{} px",
+                                store.scrollbar_width.get().round() as i32
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.scrollbar_width_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(&(_, w)) = SCROLLBAR_WIDTH_PRESETS
+                                    .iter()
+                                    .find(|&&(k, _)| k == id.as_ref())
+                            {
+                                store.set_scrollbar_width(w);
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-scrollbar-width-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
                     move || SharedString::from(t!("viewport.focus_mode")),
                     move || SharedString::from(t!("nav.collapse_sidebar")),
                     ui_switch(
@@ -909,6 +1048,66 @@ fn appearance_tab(store: AppStore) -> View {
                         },
                     )
                     .min_w(px(184.0)),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.app_font_size_title")),
+                    move || SharedString::from(t!("settings.app_font_size_desc")),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            ui_select(
+                                app_font_size_items,
+                                move || {
+                                    let cur = store.app_font_size.get().round() as i32;
+                                    let nearest = APP_FONT_SIZE_PRESETS
+                                        .iter()
+                                        .min_by_key(|&&(_, s)| (s as i32 - cur).abs())
+                                        .map_or("14", |&(id, _)| id);
+                                    Some(SharedString::from(nearest))
+                                },
+                                move || {
+                                    SharedString::from(format!(
+                                        "{} px",
+                                        store.app_font_size.get().round() as i32
+                                    ))
+                                },
+                                move || {
+                                    Some(SharedString::from(t!("settings.app_font_size_title")))
+                                },
+                                move |next: &Option<SharedString>| {
+                                    if let Some(id) = next
+                                        && let Some(&(_, sz)) = APP_FONT_SIZE_PRESETS
+                                            .iter()
+                                            .find(|&&(k, _)| k == id.as_ref())
+                                    {
+                                        store.set_app_font_size(sz);
+                                    }
+                                },
+                            )
+                            .min_w(px(110.0))
+                            .test_id("settings-app-font-size-select"),
+                        )
+                        .child(ui_icon_button(
+                            UiIcon::Minus,
+                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || {
+                                store.set_app_font_size(store.app_font_size.get_untracked() - 1.0);
+                            },
+                        ))
+                        .child(ui_icon_button(
+                            UiIcon::Plus,
+                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || {
+                                store.set_app_font_size(store.app_font_size.get_untracked() + 1.0);
+                            },
+                        )),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -1485,7 +1684,11 @@ fn packs_tab(store: AppStore) -> View {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Key, 28.0, move || theme().primary))
+                                .child(sized_icon(
+                                    UiIcon::Key,
+                                    move || store.ui_icon_size.get(),
+                                    move || theme().primary,
+                                ))
                                 .child(ui_badge(
                                     move || {
                                         SharedString::from(if key_present {

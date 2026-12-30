@@ -57,7 +57,9 @@ use crate::i18n::{AppLanguage, apply_language};
 use crate::persistence::{
     AppSettings, VaultKeyMaterial, append_redacted_diagnostic, scrub_orphaned_ephemeral_files,
 };
-use crate::theme::{Contrast, ReadingFont, ThemeChoice, apply_choice, apply_ui_zoom};
+use crate::theme::{
+    Contrast, ReadingFont, ThemeChoice, apply_app_font_scale, apply_choice, apply_scrollbar_width,
+};
 use crate::ui::feedback::{CueKind, StudioCues};
 use crate::ui::overlays::ToastController;
 use crate::updater::{
@@ -1502,6 +1504,14 @@ pub struct AppStore {
     pub app_icon: Signal<AppIconStyle>,
     /// Active interface icon pack (Ecclesia Classic or Kubai Line/Duotone/Layered).
     pub ui_icon_pack: Signal<UiIconPack>,
+    /// Whether UI icons render with semantic per-category colors (`true` by default).
+    pub colored_icons: Signal<bool>,
+    /// Preferred icon size in logical points for the left rail, title bar, and Settings (`26.0` default).
+    pub ui_icon_size: Signal<f32>,
+    /// Overall application base font size in logical points (`14.0` default, `11.0..=22.0`).
+    pub app_font_size: Signal<f32>,
+    /// Desktop scrollbar width in logical points (`12.0` default, `6.0..=24.0`).
+    pub scrollbar_width: Signal<f32>,
     /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: Signal<bool>,
     /// Current interface language.
@@ -1693,17 +1703,24 @@ impl AppStore {
         cues.set_enabled(loaded_settings.cues_enabled);
         let toasts = ToastController::new();
 
-        // Apply saved theme & zoom cleanly when running in persistent desktop mode.
+        let initial_zoom = loaded_settings.ui_zoom.clamp(0.85, 1.50);
+        let initial_app_font_size = loaded_settings.app_font_size.clamp(11.0, 22.0);
+        let initial_colored_icons = loaded_settings.colored_icons;
+        let initial_ui_icon_size = loaded_settings.ui_icon_size.clamp(16.0, 36.0);
+        let initial_scrollbar_width = loaded_settings.scrollbar_width.clamp(6.0, 24.0);
+
+        // Apply saved theme, font scale, and desktop scrollbar width when running in persistent
+        // desktop mode.
         if data_dir().is_some() {
             apply_choice(initial_choice);
-            apply_ui_zoom(loaded_settings.ui_zoom);
+            apply_app_font_scale(initial_app_font_size, initial_zoom);
+            apply_scrollbar_width(initial_scrollbar_width);
         }
 
         let initial_shared_text = "Drafting sovereign privacy summary together.".to_owned();
 
         let initial_font = loaded_settings.font();
         let initial_font_size = loaded_settings.reading_font_size.clamp(14.0, 24.0);
-        let initial_zoom = loaded_settings.ui_zoom.clamp(0.85, 1.50);
         let initial_ohttp_policy = loaded_settings.ohttp_policy;
         let initial_ohttp_relay = loaded_settings.ohttp_relay_url.clone();
         let initial_sender_gate_enabled = loaded_settings.sender_gate_enabled;
@@ -1792,6 +1809,10 @@ impl AppStore {
             theme_choice: signal(initial_choice),
             app_icon: signal(initial_app_icon),
             ui_icon_pack: signal(initial_ui_icon_pack),
+            colored_icons: signal(initial_colored_icons),
+            ui_icon_size: signal(initial_ui_icon_size),
+            app_font_size: signal(initial_app_font_size),
+            scrollbar_width: signal(initial_scrollbar_width),
             sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
             language: signal(initial_lang),
             ui_zoom: signal(initial_zoom),
@@ -3531,8 +3552,40 @@ impl AppStore {
     pub fn set_ui_zoom(&self, zoom: f32) {
         let clamped = zoom.clamp(0.85, 1.50);
         self.ui_zoom.set(clamped);
-        apply_ui_zoom(clamped);
+        apply_app_font_scale(self.app_font_size.get_untracked(), clamped);
         self.update_and_persist_settings(|s| s.ui_zoom = clamped);
+    }
+
+    /// Toggles semantic per-icon colors on/off live and persists to `settings.toml`.
+    pub fn set_colored_icons(&self, enabled: bool) {
+        self.colored_icons.set(enabled);
+        self.update_and_persist_settings(|s| s.colored_icons = enabled);
+    }
+
+    /// Adjusts the app / sidebar / Settings icon size (`16.0..=36.0`, default `26.0`) live and
+    /// persists to `settings.toml`.
+    pub fn set_ui_icon_size(&self, size_pt: f32) {
+        let clamped = size_pt.round().clamp(16.0, 36.0);
+        self.ui_icon_size.set(clamped);
+        self.update_and_persist_settings(|s| s.ui_icon_size = clamped);
+    }
+
+    /// Adjusts the overall application base font size (`11.0..=22.0`, default `14.0`) live and
+    /// persists to `settings.toml`.
+    pub fn set_app_font_size(&self, size_pt: f32) {
+        let clamped = size_pt.round().clamp(11.0, 22.0);
+        self.app_font_size.set(clamped);
+        apply_app_font_scale(clamped, self.ui_zoom.get_untracked());
+        self.update_and_persist_settings(|s| s.app_font_size = clamped);
+    }
+
+    /// Adjusts the desktop scrollbar thickness (`6.0..=24.0`, default `12.0`) live and persists to
+    /// `settings.toml`.
+    pub fn set_scrollbar_width(&self, width_px: f32) {
+        let clamped = width_px.round().clamp(6.0, 24.0);
+        self.scrollbar_width.set(clamped);
+        apply_scrollbar_width(clamped);
+        self.update_and_persist_settings(|s| s.scrollbar_width = clamped);
     }
 
     /// Updates Editorial Reader font family and persists to disk.
@@ -5366,7 +5419,8 @@ impl AppStore {
              Theme: {} ({:?})\n\
              UI Look: {} / radius={} / density={} / menu={} ({})\n\
              App Icon: {}\n\
-             Interface Icons: {}\n\
+             Interface Icons: {} (colored={}, size={}px)\n\
+             Font Size: {}px (zoom={:.0}%), Scrollbar: {}px\n\
              Vault Enclave: {}\n\
              Configured Accounts: {}\n\
              Update Channel: {} ({:?})",
@@ -5380,6 +5434,11 @@ impl AppStore {
             theme.look.menu_accent.id(),
             app_icon.id(),
             icon_pack.id(),
+            self.colored_icons.get_untracked(),
+            self.ui_icon_size.get_untracked().round() as i32,
+            self.app_font_size.get_untracked().round() as i32,
+            self.ui_zoom.get_untracked() * 100.0,
+            self.scrollbar_width.get_untracked().round() as i32,
             if enclave { "enabled" } else { "ephemeral" },
             account_count,
             channel.id(),

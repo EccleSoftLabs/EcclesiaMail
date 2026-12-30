@@ -122,6 +122,14 @@ pub struct AppSettings {
     pub app_icon: AppIconStyle,
     /// Selected interface UI icon pack (Kubai Line by default; Classic, Duotone, and Layered optional).
     pub ui_icon_pack: UiIconPack,
+    /// Whether UI icons render with vivid semantic category colors (`true` by default).
+    pub colored_icons: bool,
+    /// Preferred icon size in logical points for the left navigation rail, title bar, and Settings (`26.0` default).
+    pub ui_icon_size: f32,
+    /// Overall application base font size in logical points (`14.0` default, `11.0..=22.0`).
+    pub app_font_size: f32,
+    /// Desktop scrollbar thickness in logical points (`12.0` default, `6.0..=24.0`).
+    pub scrollbar_width: f32,
     /// Whether changing the application icon also refreshes Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: bool,
     /// Whether the user dismissed the compact keyboard shortcuts coach tip in the triage list.
@@ -174,6 +182,10 @@ impl Default for AppSettings {
             quiet_hours_vip_only: false,
             app_icon: AppIconStyle::CarrierDove,
             ui_icon_pack: UiIconPack::KubaiLine,
+            colored_icons: true,
+            ui_icon_size: 26.0,
+            app_font_size: 14.0,
+            scrollbar_width: 12.0,
             sync_shell_icon_shortcuts: true,
             tip_dismissed: false,
             auto_check_updates: true,
@@ -620,6 +632,10 @@ mod tests {
             quiet_hours_vip_only: true,
             app_icon: AppIconStyle::BarnSwallow,
             ui_icon_pack: UiIconPack::Classic,
+            colored_icons: false,
+            ui_icon_size: 22.0,
+            app_font_size: 16.0,
+            scrollbar_width: 16.0,
             sync_shell_icon_shortcuts: false,
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
@@ -665,6 +681,10 @@ mod tests {
         assert!(loaded.quiet_hours_vip_only);
         assert_eq!(loaded.app_icon, AppIconStyle::BarnSwallow);
         assert_eq!(loaded.ui_icon_pack, UiIconPack::Classic);
+        assert!(!loaded.colored_icons);
+        assert!((loaded.ui_icon_size - 22.0).abs() < f32::EPSILON);
+        assert!((loaded.app_font_size - 16.0).abs() < f32::EPSILON);
+        assert!((loaded.scrollbar_width - 16.0).abs() < f32::EPSILON);
         assert!(!loaded.sync_shell_icon_shortcuts);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.update_channel, "beta");

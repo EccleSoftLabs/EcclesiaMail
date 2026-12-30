@@ -8,9 +8,14 @@
 pub mod look;
 pub mod palette;
 
-use nsh_base::{Theme, theme};
-use nsh_core::element::{AdaptiveColor, Tokens, set_color_scheme, set_font_scale, set_tokens};
+use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarTheme, Theme, set_scrollbar_theme, theme};
+use nsh_core::element::{
+    AdaptiveColor, SharedString, Style, StyleRefinement, Tokens, set_color_scheme, set_font_scale,
+    set_tokens,
+};
+use nsh_core::geometry::px;
 use nsh_core::platform::Appearance;
+use nsh_core::prelude::Styled;
 
 pub use look::LookConfig;
 pub use palette::Contrast;
@@ -275,6 +280,43 @@ pub fn apply_choice(choice: ThemeChoice) {
 /// Applies a user interface text zoom factor (`0.85..=1.50`).
 pub fn apply_ui_zoom(scale: f32) {
     set_font_scale(Some(scale.clamp(0.85, 1.50)));
+}
+
+/// Applies the combined overall application font size (`11.0..=22.0`, baseline `14.0`) and
+/// interface zoom (`0.85..=1.50`) cleanly across every text element in the running NSH surface.
+pub fn apply_app_font_scale(app_font_size: f32, ui_zoom: f32) {
+    let base_ratio = app_font_size.clamp(11.0, 22.0) / 14.0;
+    let combined = (base_ratio * ui_zoom.clamp(0.85, 1.50)).clamp(0.75, 1.95);
+    set_font_scale(Some(combined));
+}
+
+/// Installs a desktop-grade built-in scrollbar theme across every scroll view and virtual list,
+/// replacing NSH's default 3px overlay indicator with a comfortable grabbable scrollbar at
+/// `width_px` (`6.0..=24.0`, default `12.0`).
+pub fn apply_scrollbar_width(width_px: f32) {
+    let w = width_px.round().clamp(6.0, 24.0);
+    let pad = if w >= 12.0 { 2.0 } else { 1.0 };
+
+    let mut vertical = ScrollbarLook::default();
+    vertical.class = Some(SharedString::from("absolute inset-y-0 end-0"));
+    vertical.style = Style::from(StyleRefinement::default().w(px(w)).p(px(pad)));
+    vertical.thumb_class = Some(SharedString::from(
+        "w-full rounded-full bg-muted-foreground/45 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-150",
+    ));
+
+    let mut horizontal = ScrollbarLook::default();
+    horizontal.class = Some(SharedString::from("absolute inset-x-0 bottom-0"));
+    horizontal.style = Style::from(StyleRefinement::default().h(px(w)).p(px(pad)));
+    horizontal.thumb_class = Some(SharedString::from(
+        "h-full rounded-full bg-muted-foreground/45 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-150",
+    ));
+
+    let mut sb = ScrollbarTheme::default();
+    sb.mode = ScrollbarMode::Always;
+    sb.min_thumb_length = px(48.0);
+    sb.vertical = Some(vertical);
+    sb.horizontal = Some(horizontal);
+    set_scrollbar_theme(Some(sb));
 }
 
 /// Returns the default startup NSH token map (`silver_blue`, `Showcase` style, `Large` 16px

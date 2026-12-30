@@ -635,5 +635,17 @@
   "style.shadcn": "shadcn",
   "style.shadcn_desc": "Compact proportions with delicate hairline borders",
   "style.console": "Console",
-  "style.console_desc": "Clean panels with semantic color reserved for key signals"
+  "style.console_desc": "Clean panels with semantic color reserved for key signals",
+  "settings.colored_icons_title": "Colored icons",
+  "settings.colored_icons_desc": "Give each sidebar, toolbar, and settings icon its own semantic color instead of monochrome.",
+  "settings.icon_size_title": "App and sidebar icon size",
+  "settings.icon_size_desc": "Resize the title-bar app icon, left sidebar icons, and settings icons.",
+  "settings.app_font_size_title": "Overall font size",
+  "settings.app_font_size_desc": "Adjust base text size across the entire application.",
+  "settings.scrollbar_width_title": "Scrollbar width",
+  "settings.scrollbar_width_desc": "Adjust scrollbar thickness across lists, panes, and settings.",
+  "settings.scrollbar_slim": "Slim (8 px)",
+  "settings.scrollbar_standard": "Standard (12 px)",
+  "settings.scrollbar_wide": "Wide (16 px)",
+  "settings.scrollbar_extra_wide": "Extra wide (20 px)"
 }

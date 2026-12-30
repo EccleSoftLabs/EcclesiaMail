@@ -635,5 +635,17 @@
   "style.shadcn": "shadcn",
   "style.shadcn_desc": "نسب مدمجة مع حدود دقيقة للغاية",
   "style.console": "لوحة تحكم (Console)",
-  "style.console_desc": "لوحات نظيفة وألوان دلالية مخصصة للإشارات المهمة"
+  "style.console_desc": "لوحات نظيفة وألوان دلالية مخصصة للإشارات المهمة",
+  "settings.colored_icons_title": "أيقونات ملونة",
+  "settings.colored_icons_desc": "منح كل أيقونة في الشريط الجانبي وشريط الأدوات والإعدادات لونًا دلاليًا مميزًا بدل اللون الأحادي.",
+  "settings.icon_size_title": "حجم أيقونة التطبيق والشريط الجانبي",
+  "settings.icon_size_desc": "تغيير حجم أيقونة التطبيق وأيقونات الشريط الجانبي والإعدادات.",
+  "settings.app_font_size_title": "حجم الخط العام",
+  "settings.app_font_size_desc": "ضبط حجم النص الأساسي في كامل التطبيق.",
+  "settings.scrollbar_width_title": "عرض شريط التمرير",
+  "settings.scrollbar_width_desc": "ضبط سماكة شريط التمرير عبر القوائم واللوحات والإعدادات.",
+  "settings.scrollbar_slim": "رفيع (8 px)",
+  "settings.scrollbar_standard": "قياسي (12 px)",
+  "settings.scrollbar_wide": "عريض (16 px)",
+  "settings.scrollbar_extra_wide": "عريض جدًا (20 px)"
 }
