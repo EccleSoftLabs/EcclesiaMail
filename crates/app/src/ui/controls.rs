@@ -189,10 +189,12 @@ pub fn ui_button(
         .child(text(label))
 }
 
-/// Square icon-only button backed by `nsh_ui::button().variant(Ghost).icon_only(true)` with
-/// mandatory `accessibility_label` and automatic `nsh_ui::tooltip()` hover hint.
-pub fn ui_icon_button(
+/// Square icon-only button with an explicit glyph size (`icon_pt`) backed by
+/// `nsh_ui::button().variant(Ghost).icon_only(true)` with mandatory `accessibility_label` and
+/// automatic `nsh_ui::tooltip()` hover hint.
+pub fn ui_icon_button_sized(
     kind: UiIcon,
+    icon_pt: f32,
     a11y_label: impl Fn() -> Option<SharedString> + 'static,
     size: ControlSize,
     selected: impl Fn() -> bool + Copy + 'static,
@@ -210,7 +212,7 @@ pub fn ui_icon_button(
         .selected(selected)
         .accessibility_label(move || label_a11y())
         .on_press(move |_: &nsh_ui::PressEvent| on_press())
-        .child(icon(kind, size.icon_pt(), move || {
+        .child(icon(kind, icon_pt, move || {
             if selected() {
                 theme().accent_foreground
             } else {
@@ -222,6 +224,18 @@ pub fn ui_icon_button(
     } else {
         btn
     }
+}
+
+/// Square icon-only button backed by `nsh_ui::button().variant(Ghost).icon_only(true)` with
+/// mandatory `accessibility_label` and automatic `nsh_ui::tooltip()` hover hint.
+pub fn ui_icon_button(
+    kind: UiIcon,
+    a11y_label: impl Fn() -> Option<SharedString> + 'static,
+    size: ControlSize,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    ui_icon_button_sized(kind, size.icon_pt(), a11y_label, size, selected, on_press)
 }
 
 /// Styled single-line controlled text input backed by `nsh_ui::input()`.

@@ -116,7 +116,7 @@ pub fn ui_submenu(label: impl IntoReactive<SharedString>) -> SubmenuElement {
                     .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
             })
             .child(text(label).text_sm())
-            .child(icon(UiIcon::ChevronRight, 14.0, move || {
+            .child(icon(UiIcon::ChevronRight, 22.0, move || {
                 t.color(MENU_ITEM_ICON_FOREGROUND)
             })),
     )

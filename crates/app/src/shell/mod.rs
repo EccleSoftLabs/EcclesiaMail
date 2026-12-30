@@ -32,8 +32,8 @@ use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, shell_rail_surface,
-    ui_alert, ui_button, ui_card, ui_icon_button, ui_input, ui_nav_row, ui_section_header,
-    ui_separator,
+    ui_alert, ui_button, ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_nav_row,
+    ui_section_header, ui_separator,
 };
 use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
@@ -166,6 +166,25 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
                                         && !store.focus_mode.get()
                                 },
                                 move || navigation_rail(store),
+                            ))
+                            .child(when(
+                                move || {
+                                    let welcome_shown = !store.has_connected_external_account()
+                                        && !store.welcome_dismissed.get();
+                                    !welcome_shown
+                                        && !store.focus_mode.get()
+                                        && (is_compact() || store.sidebar_collapsed.get())
+                                },
+                                move || {
+                                    view()
+                                        .h_full()
+                                        .pt_2()
+                                        .px_1p5()
+                                        .bg(move || theme().sidebar)
+                                        .border_e(px(1.0))
+                                        .border_e_color(move || theme().sidebar_border)
+                                        .child(sidebar_toggle_button(store))
+                                },
                             ))
                             .child(
                                 view()
@@ -667,12 +686,39 @@ fn horizontal_pane_divider(list_height: Signal<f32>) -> impl IntoElement {
         )
 }
 
+fn sidebar_toggle_button(store: AppStore) -> impl IntoElement {
+    let is_compact = move || store.window_width.get() < 1280.0;
+    ui_icon_button_sized(
+        UiIcon::Sidebar,
+        22.0,
+        move || Some(SharedString::from(t!("nav.collapse_sidebar"))),
+        ControlSize::Md,
+        move || {
+            if is_compact() {
+                store.sidebar_drawer_open.get()
+            } else {
+                store.sidebar_collapsed.get()
+            }
+        },
+        move || {
+            animate_structural_layout();
+            if store.window_width.get_untracked() < 1280.0 {
+                store.sidebar_drawer_open.update(|v| *v = !*v);
+            } else {
+                store.sidebar_collapsed.update(|v| *v = !*v);
+            }
+        },
+    )
+    .test_id("titlebar-sidebar-btn")
+}
+
 fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
     view()
         .test_id("first-run-welcome-banner")
         .w_full()
-        .px_4()
-        .py_2()
+        .ps_2()
+        .pe_4()
+        .py_1p5()
         .flex_row()
         .items_center()
         .justify_between()
@@ -688,6 +734,7 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .child(sidebar_toggle_button(store))
                 .child(icon(UiIcon::Mail, 15.0, move || theme().primary))
                 .child(
                     text(move || t!("onboarding.connect_banner"))
@@ -782,7 +829,6 @@ fn backup_reminder_strip(store: AppStore, dismissed: Signal<bool>) -> impl IntoE
 
 fn custom_title_bar(store: AppStore) -> impl IntoElement {
     let insets = move || desktop_title_bar_insets();
-    let is_compact = move || store.window_width.get() < 1280.0;
 
     view()
         .w_full()
@@ -805,29 +851,6 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .window_drag(false)
-                .child(
-                    ui_icon_button(
-                        UiIcon::Sidebar,
-                        move || Some(SharedString::from(t!("nav.collapse_sidebar"))),
-                        ControlSize::Sm,
-                        move || {
-                            if is_compact() {
-                                store.sidebar_drawer_open.get()
-                            } else {
-                                store.sidebar_collapsed.get()
-                            }
-                        },
-                        move || {
-                            animate_structural_layout();
-                            if store.window_width.get_untracked() < 1280.0 {
-                                store.sidebar_drawer_open.update(|v| *v = !*v);
-                            } else {
-                                store.sidebar_collapsed.update(|v| *v = !*v);
-                            }
-                        },
-                    )
-                    .test_id("titlebar-sidebar-btn"),
-                )
                 .child(titlebar_app_menu(store)),
         )
         .child(
@@ -942,9 +965,22 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                 .child(
                     view()
                         .gap_1()
-                        .child(ui_section_header(move || {
-                            SharedString::from(t!("nav.accounts"))
-                        }))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(when(
+                                    move || {
+                                        store.has_connected_external_account()
+                                            || store.welcome_dismissed.get()
+                                    },
+                                    move || sidebar_toggle_button(store),
+                                ))
+                                .child(ui_section_header(move || {
+                                    SharedString::from(t!("nav.accounts"))
+                                })),
+                        )
                         .child(when(
                             move || store.has_connected_external_account(),
                             move || {
@@ -1095,10 +1131,11 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                     SharedString::from(t!("nav.folders"))
                                 }))
                                 .child(
-                                    ui_icon_button(
+                                    ui_icon_button_sized(
                                         UiIcon::FolderPlus,
+                                        22.0,
                                         move || Some(SharedString::from(t!("nav.new_folder"))),
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         move || show_new_folder.get(),
                                         move || show_new_folder.update(|v| *v = !*v),
                                     )

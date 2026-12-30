@@ -17,8 +17,8 @@ use crate::triage::keymap::{CommandAction, execute_command};
 use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_badge_reactive, ui_button,
-    ui_card, ui_empty_state, ui_icon_button, ui_input, ui_menu, ui_menu_item, ui_separator, ui_tab,
-    ui_tabs, ui_tooltip,
+    ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu, ui_menu_item,
+    ui_separator, ui_tab, ui_tabs, ui_tooltip,
 };
 
 /// Renders the persistent Outbox list when `MailboxRole::Outbox` is selected, exposing live
@@ -329,10 +329,11 @@ fn search_bar_row(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> i
                 .test_id("clear-search-btn")
             },
         ))
-        .child(ui_icon_button(
+        .child(ui_icon_button_sized(
             UiIcon::Command,
+            22.0,
             move || Some(SharedString::from(t!("command.palette"))),
-            ControlSize::Sm,
+            ControlSize::Md,
             move || store.palette_open.get(),
             move || store.open_palette(),
         ))
@@ -429,8 +430,8 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
 fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
     let more_trigger = view()
         .test_id("more-streams-btn")
-        .w(px(26.0))
-        .h(px(26.0))
+        .w(px(32.0))
+        .h(px(32.0))
         .flex_shrink(0.0)
         .items_center()
         .justify_center()
@@ -442,7 +443,7 @@ fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
         .tooltip(ui_tooltip(move || {
             SharedString::from(t!("triage.more_streams"))
         }))
-        .child(icon(UiIcon::MoreHorizontal, 14.0, move || {
+        .child(icon(UiIcon::MoreHorizontal, 22.0, move || {
             theme().foreground
         }));
 
@@ -505,11 +506,12 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
                 .min_w(px(0.0))
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::CheckSquare,
+                        21.0,
                         move || {
                             Some(SharedString::from(t!(
                                 "triage.selected_count",
@@ -523,8 +525,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     .test_id("toolbar-select-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Archive,
+                        21.0,
                         move || Some(SharedString::from(t!("command.archive"))),
                         ControlSize::Sm,
                         || false,
@@ -533,8 +536,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     .test_id("toolbar-archive-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Clock,
+                        21.0,
                         move || Some(SharedString::from(t!("triage.snooze"))),
                         ControlSize::Sm,
                         move || store.snooze_picker_open.get(),
@@ -543,8 +547,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     .test_id("toolbar-snooze-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Folder,
+                        21.0,
                         move || Some(SharedString::from(t!("triage.move_to"))),
                         ControlSize::Sm,
                         move || store.move_to_open.get(),
@@ -567,8 +572,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                         },
                     )
                     .otherwise(move || {
-                        ui_icon_button(
+                        ui_icon_button_sized(
                             UiIcon::AlertOctagon,
+                            21.0,
                             move || Some(SharedString::from(t!("triage.report_spam"))),
                             ControlSize::Sm,
                             || false,
@@ -578,8 +584,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     }),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Trash,
+                        21.0,
                         move || Some(SharedString::from(t!("command.delete"))),
                         ControlSize::Sm,
                         || false,
@@ -588,8 +595,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     .test_id("toolbar-trash-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Undo,
+                        21.0,
                         move || Some(SharedString::from(t!("command.undo"))),
                         ControlSize::Sm,
                         || false,
@@ -598,8 +606,9 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     .test_id("toolbar-undo-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Refresh,
+                        21.0,
                         move || Some(SharedString::from(t!("command.check_mail"))),
                         ControlSize::Sm,
                         || false,

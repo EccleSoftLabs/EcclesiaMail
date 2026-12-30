@@ -19,7 +19,7 @@ use crate::state::{AppStore, ListDensity, ThreadRow};
 use crate::theme::vip;
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, icon, ui_avatar_tinted, ui_button, ui_context_menu,
-    ui_empty_state, ui_icon_button, ui_menu_item, ui_menu_separator, with_row_motion,
+    ui_empty_state, ui_icon_button_sized, ui_menu_item, ui_menu_separator, with_row_motion,
 };
 
 /// Renders the virtualized thread list panel (`120Hz` recycling, `tabular_nums()` timestamps,
@@ -60,7 +60,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 };
                 row.with(|r| r.as_ref().is_some_and(|item| item.thread_id == hov))
             });
-            let show_quick_actions = computed(move || is_selected.get() || is_hovered.get());
+            let show_quick_actions = is_hovered;
             let is_multi = computed(move || {
                 row.with(|r| {
                     r.as_ref().is_some_and(|item| {
@@ -223,8 +223,9 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .border_1()
                         .border_color(move || theme().border.opacity(0.75))
                         .child(
-                            ui_icon_button(
+                            ui_icon_button_sized(
                                 UiIcon::Archive,
+                                21.0,
                                 move || Some(SharedString::from(t!("command.archive"))),
                                 ControlSize::Sm,
                                 || false,
@@ -236,8 +237,9 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                             .test_id("row-quick-archive-btn"),
                         )
                         .child(
-                            ui_icon_button(
+                            ui_icon_button_sized(
                                 UiIcon::Clock,
+                                21.0,
                                 move || Some(SharedString::from(t!("triage.snooze"))),
                                 ControlSize::Sm,
                                 || false,
@@ -249,8 +251,9 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                             .test_id("row-quick-snooze-btn"),
                         )
                         .child(
-                            ui_icon_button(
+                            ui_icon_button_sized(
                                 UiIcon::Star,
+                                21.0,
                                 move || Some(SharedString::from(t!("triage.quick_star"))),
                                 ControlSize::Sm,
                                 move || is_flagged.get(),
@@ -262,8 +265,9 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                             .test_id("row-quick-star-btn"),
                         )
                         .child(
-                            ui_icon_button(
+                            ui_icon_button_sized(
                                 UiIcon::Trash,
+                                21.0,
                                 move || Some(SharedString::from(t!("command.delete"))),
                                 ControlSize::Sm,
                                 || false,
@@ -415,6 +419,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
     .test_id("thread-list")
     .flex_1()
     .element_ref(&list_ref)
+    .on_mouse_leave(move |_: &MouseEvent| hovered_thread_id.set(None))
 }
 
 fn thread_row_line1(
@@ -464,7 +469,7 @@ fn thread_row_line1(
                 // Gold star inline right next to sender name when starred.
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)),
-                    move || icon(UiIcon::StarFilled, 13.0, vip),
+                    move || icon(UiIcon::StarFilled, 20.0, vip),
                 ))
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.message_count > 1)),
@@ -485,7 +490,7 @@ fn thread_row_line1(
                 ))
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
-                    move || icon(UiIcon::Paperclip, 12.0, move || theme().muted_foreground),
+                    move || icon(UiIcon::Paperclip, 19.0, move || theme().muted_foreground),
                 )),
         )
         .child(when(
@@ -529,7 +534,7 @@ fn thread_row_line3(
             .min_w(px(0.0))
             .number_of_lines(1)
             .text_xs()
-            .style_when(show_quick_actions, |s| s.pe(px(124.0)))
+            .style_when(show_quick_actions, |s| s.pe(px(148.0)))
             .text_color(move || theme().muted_foreground),
         )
         .child(when(

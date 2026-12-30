@@ -770,6 +770,7 @@
   "about.whats_new_v021_date": "Dec 30, 2026",
   "about.whats_new_v021_item_1": "Independent desktop Settings window so clicking either the main window or Settings brings it to the forefront",
   "about.whats_new_v021_item_2": "Updated Showcase default control height to 32 px and added a live Control height selector in Settings",
+  "about.whats_new_v021_item_3": "Enlarged toolbar, menu, folder, and email indicator icons by 50%+, relocated the sidebar toggle, and made row quick actions hover-only",
   "about.whats_new_v020_title": "Release v0.2.0",
   "about.whats_new_v020_date": "Dec 30, 2026",
   "about.whats_new_v020_item_1": "Centered Settings layout with tuned spacing, compact controls, and auto-dimming scrollbars",

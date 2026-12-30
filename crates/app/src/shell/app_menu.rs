@@ -182,7 +182,7 @@ pub fn titlebar_app_menu(store: AppStore) -> impl IntoElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || theme().sidebar_foreground),
             )
-            .child(icon(UiIcon::ChevronDown, 12.0, move || {
+            .child(icon(UiIcon::ChevronDown, 20.0, move || {
                 theme().muted_foreground
             })),
     )
