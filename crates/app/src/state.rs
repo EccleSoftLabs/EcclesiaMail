@@ -7063,8 +7063,9 @@ impl AppStore {
                                             s.error = None;
                                         });
                                         let current_snap = store.update_state.get_untracked();
-                                        let announced =
-                                            store.announced_update_version.with(Clone::clone);
+                                        let announced = store
+                                            .announced_update_version
+                                            .with(|slot| slot.clone());
                                         let skipped_opt =
                                             (!skipped.is_empty()).then_some(skipped.as_str());
                                         if !manual
