@@ -291,24 +291,28 @@ pub fn apply_app_font_scale(app_font_size: f32, ui_zoom: f32) {
 }
 
 /// Installs a desktop-grade built-in scrollbar theme across every scroll view and virtual list,
-/// replacing NSH's default 3px overlay indicator with a comfortable grabbable scrollbar at
+/// keeping the thumb whisper-faint when idle and smoothly brightening on hover or active drag at
 /// `width_px` (`6.0..=24.0`, default `12.0`).
 pub fn apply_scrollbar_width(width_px: f32) {
     let w = width_px.round().clamp(6.0, 24.0);
     let pad = if w >= 12.0 { 2.0 } else { 1.0 };
 
     let mut vertical = ScrollbarLook::default();
-    vertical.class = Some(SharedString::from("absolute inset-y-0 end-0"));
+    vertical.class = Some(SharedString::from(
+        "absolute inset-y-0 end-0 bg-transparent hover:bg-muted-foreground/8 transition-colors duration-200",
+    ));
     vertical.style = Style::from(StyleRefinement::default().w(px(w)).p(px(pad)));
     vertical.thumb_class = Some(SharedString::from(
-        "w-full rounded-full bg-muted-foreground/45 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-150",
+        "w-full rounded-full bg-muted-foreground/15 group-hover:bg-muted-foreground/55 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-200",
     ));
 
     let mut horizontal = ScrollbarLook::default();
-    horizontal.class = Some(SharedString::from("absolute inset-x-0 bottom-0"));
+    horizontal.class = Some(SharedString::from(
+        "absolute inset-x-0 bottom-0 bg-transparent hover:bg-muted-foreground/8 transition-colors duration-200",
+    ));
     horizontal.style = Style::from(StyleRefinement::default().h(px(w)).p(px(pad)));
     horizontal.thumb_class = Some(SharedString::from(
-        "h-full rounded-full bg-muted-foreground/45 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-150",
+        "h-full rounded-full bg-muted-foreground/15 group-hover:bg-muted-foreground/55 hover:bg-muted-foreground/70 active:bg-muted-foreground/85 transition-colors duration-200",
     ));
 
     let mut sb = ScrollbarTheme::default();

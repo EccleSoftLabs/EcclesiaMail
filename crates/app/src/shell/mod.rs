@@ -805,7 +805,6 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .window_drag(false)
-                .child(titlebar_update_pill(store))
                 .child(
                     ui_icon_button(
                         UiIcon::Sidebar,
@@ -937,7 +936,8 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
     .child(
         scroll().flex_1().min_h(px(0.0)).child(
             view()
-                .p_3()
+                .px_2()
+                .py_3()
                 .gap_3()
                 .child(
                     view()
@@ -1374,20 +1374,35 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                 UiIcon::Settings,
                                 move || SharedString::from(t!("nav.settings")),
                                 move || store.settings_open.get(),
-                                move || {
-                                    store.update_state.with(|u| {
-                                        matches!(
-                                            u.phase,
-                                            UpdatePhase::Available | UpdatePhase::Ready
-                                        )
-                                        .then_some(1usize)
-                                    })
-                                },
+                                || None,
                                 move || {
                                     close_drawer_if_compact();
                                     store.open_settings();
                                 },
                             )
+                            .child(when(
+                                move || {
+                                    let skipped = store.skipped_update_version.get();
+                                    store.update_state.with(|u| {
+                                        matches!(
+                                            u.phase,
+                                            UpdatePhase::Available | UpdatePhase::Ready
+                                        ) && u
+                                            .available_version
+                                            .as_deref()
+                                            .is_none_or(|v| skipped.is_empty() || v != skipped)
+                                    })
+                                },
+                                || {
+                                    view()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .flex_shrink(0.0)
+                                        .rounded_full()
+                                        .bg(move || theme().primary)
+                                        .accessibility_elements_hidden(true)
+                                },
+                            ))
                             .test_id("rail-settings-btn"),
                         )
                         .child(
@@ -1395,16 +1410,32 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                 UiIcon::Info,
                                 move || SharedString::from(t!("nav.about")),
                                 move || store.active_section.get() == WorkspaceSection::About,
-                                move || {
-                                    store
-                                        .update_state
-                                        .with(|u| u.is_offering().then_some(1usize))
-                                },
+                                || None,
                                 move || {
                                     close_drawer_if_compact();
                                     store.open_about();
                                 },
                             )
+                            .child(when(
+                                move || {
+                                    let skipped = store.skipped_update_version.get();
+                                    store.update_state.with(|u| {
+                                        u.is_offering()
+                                            && u.available_version
+                                                .as_deref()
+                                                .is_none_or(|v| skipped.is_empty() || v != skipped)
+                                    })
+                                },
+                                || {
+                                    view()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .flex_shrink(0.0)
+                                        .rounded_full()
+                                        .bg(move || theme().primary)
+                                        .accessibility_elements_hidden(true)
+                                },
+                            ))
                             .test_id("rail-about-btn"),
                         ),
                 ),

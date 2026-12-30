@@ -86,9 +86,9 @@ pub(crate) fn apply_look_tokens(
             theme_vars,
             &[
                 ("spacing", "3px"),
-                ("control-height", "28px"),
-                ("card-padding", "14px"),
-                ("card-gap", "12px"),
+                ("control-height", "26px"),
+                ("card-padding", "12px"),
+                ("card-gap", "4px"),
                 ("dialog-padding", "18px"),
             ],
         );
@@ -130,11 +130,11 @@ fn apply_style_preset(
             put(
                 theme_vars,
                 &[
-                    ("control-height", "36px"),
+                    ("control-height", "28px"),
                     ("button-padding-x-md", "16px"),
                     ("button-font-weight", "400"),
-                    ("card-padding", "28px"),
-                    ("card-gap", "20px"),
+                    ("card-padding", "14px"),
+                    ("card-gap", "6px"),
                     ("card-header-gap", "6px"),
                     ("card-title-font-size", "21px"),
                     ("card-shadow", "3"),

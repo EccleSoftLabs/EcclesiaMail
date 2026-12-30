@@ -112,7 +112,7 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     assert!(app.screen().shows("Check for updates"));
     app.press("id:settings-open-about-btn")?;
 
-    // Dedicated About page renders Argus-inspired hero, links, runtime details, and legal dialogs.
+    // Dedicated About page renders hero overview, links, runtime details, and legal dialogs.
     app.wait_for("Support, diagnostics, and legal")?;
     assert!(app.screen().shows("GitHub Repository"));
     assert!(app.screen().shows("Native Shell & Design Stack"));

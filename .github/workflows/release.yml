@@ -1,5 +1,6 @@
-# Automated GitHub Release workflow publishing Windows MSI installer, SHA-256 checksum,
-# and NSH-compatible `latest.json` update manifest for EcclesiaMail's in-app updater.
+# Automated GitHub Release workflow publishing Windows MSI installer, single-root portable ZIP,
+# SHA-256 checksums, and NSH-compatible `latest.json` update manifest with release date for
+# EcclesiaMail's in-app updater.
 name: release
 
 on:
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.2.0)'
         required: true
         type: string
       release_number:
@@ -23,7 +24,7 @@ permissions:
 
 jobs:
   windows-release:
-    name: build windows-x64 msi and manifest
+    name: build windows-x64 msi, zip, and manifest
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -31,48 +32,89 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-win-x64
+          cache-on-failure: true
+      - name: Configure Strawberry Perl for vendored OpenSSL/SQLCipher
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Strawberry\perl\bin\perl.exe") {
+            "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
+      - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --release --locked -p ecclesiamail-platform
+      - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
       - name: Build and verify Windows MSI
         shell: pwsh
         run: |
           $rel = if ("${{ inputs.release_number }}" -ne "") { "${{ inputs.release_number }}" } else { "1" }
           cargo xtask dist --release $rel
           cargo xtask test-msi
-      - name: Generate SHA-256 checksum and NSH latest.json manifest
+      - name: Package portable ZIP, SHA-256 checksums, and NSH latest.json
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart('v')
-          $msi = Get-ChildItem dist\*.msi | Sort-Object LastWriteTime | Select-Object -Last 1
-          if (-not $msi) { throw "No MSI produced in dist/" }
-          $sha = [System.Security.Cryptography.SHA256]::Create()
-          $stream = [IO.File]::OpenRead($msi.FullName)
-          try {
-            $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
-          } finally {
-            $stream.Dispose()
-            $sha.Dispose()
+          $repo = "${{ github.repository }}"
+
+          # Package single-root portable ZIP for in-place nsh-updater replacement.
+          $stageRoot = "stage-win-x64"
+          $appDir = "$stageRoot/EcclesiaMail"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+          Copy-Item "target/release/ecclesiamail.exe" "$appDir/"
+          Copy-Item "target/release/ecclesiamail-cli.exe" "$appDir/"
+          $crtDir = Get-ChildItem -Directory -ErrorAction SilentlyContinue -Path @(
+            "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT"
+          ) | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if ($crtDir) {
+            foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+              $src = Join-Path $crtDir $dll
+              if (Test-Path $src) { Copy-Item $src "$appDir/" }
+            }
           }
-          "$hash  $($msi.Name)" | Set-Content -Encoding ascii -NoNewline "$($msi.FullName).sha256"
+          Copy-Item "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" "$appDir/"
+          $zipName = "EcclesiaMail-$tag-win-x64.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path $appDir -DestinationPath $zipPath -Force
+
+          # Compute per-file SHA-256 sidecars and combined SHA256SUMS.txt.
+          $sumsLines = @()
+          foreach ($f in (Get-ChildItem "dist" -File | Where-Object { $_.Extension -in @(".msi", ".zip") } | Sort-Object Name)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            $line = "$hash  $($f.Name)"
+            Set-Content -Path "$($f.FullName).sha256" -Value $line -NoNewline -Encoding Ascii
+            $sumsLines += $line
+          }
+          Set-Content -Path "dist/SHA256SUMS.txt" -Value ($sumsLines -join "`n") -Encoding Ascii
+
+          $zipItem = Get-Item $zipPath
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipItem.FullName).Hash.ToLowerInvariant()
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $manifest = [ordered]@{
-            id = "com.ecclesiamail.app"
-            version = $ver
-            notes = "EcclesiaMail $tag release. See https://github.com/${{ github.repository }}/releases/tag/$tag for full changelog."
+            id        = "com.ecclesiamail.app"
+            version   = $ver
+            pub_date  = $pubDate
+            notes     = "EcclesiaMail $tag release. See https://github.com/$repo/releases/tag/$tag for full changelog."
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
-                url = "https://github.com/${{ github.repository }}/releases/download/$tag/$($msi.Name)"
-                sha256 = $hash
-                size = $msi.Length
+                url    = "https://github.com/$repo/releases/download/$tag/$zipName"
+                sha256 = $zipHash
+                size   = [int64]$zipItem.Length
               }
             }
           }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 "dist/latest.json"
+          Get-ChildItem "dist" | Format-Table Name, Length -AutoSize
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64-release
           path: |
             dist/*.msi
-            dist/*.msi.sha256
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS.txt
             dist/latest.json
           retention-days: 30
       - name: Publish GitHub Release
@@ -81,7 +123,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $assets = @(Get-ChildItem dist\*.msi, dist\*.msi.sha256, dist\latest.json | ForEach-Object { $_.FullName })
+          $assets = @(Get-ChildItem dist\*.msi, dist\*.zip, dist\*.sha256, dist\SHA256SUMS.txt, dist\latest.json | ForEach-Object { $_.FullName })
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber

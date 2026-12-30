@@ -125,13 +125,14 @@ try {
         Assert-True ($props['Manufacturer'] -eq 'EccleSoft Labs') "Expected Manufacturer='EccleSoft Labs', got '$($props['Manufacturer'])'"
         Assert-True ($props['UpgradeCode'] -eq $ExpectedUpgradeCode) "Expected UpgradeCode='$ExpectedUpgradeCode', got '$($props['UpgradeCode'])'"
         Assert-True ($props['ALLUSERS'] -eq '2') "Expected ALLUSERS=2, got '$($props['ALLUSERS'])'"
-        Assert-True (-not $props.ContainsKey('MSIINSTALLPERUSER') -or $props['MSIINSTALLPERUSER'] -eq '') "Expected MSIINSTALLPERUSER unset by default (per-machine Recommended default), got '$($props['MSIINSTALLPERUSER'])'"
-        Assert-True ($props['INSTALLSCOPE'] -eq 'PerMachine') "Expected INSTALLSCOPE='PerMachine' default, got '$($props['INSTALLSCOPE'])'"
+        Assert-True ($props['MSIINSTALLPERUSER'] -eq '1') "Expected MSIINSTALLPERUSER='1' default (Current User fallback when no existing install detected), got '$($props['MSIINSTALLPERUSER'])'"
+        Assert-True ($props['INSTALLSCOPE'] -eq 'PerUser') "Expected INSTALLSCOPE='PerUser' default, got '$($props['INSTALLSCOPE'])'"
         Assert-True ($props['REGISTERFILETYPES'] -eq '1') "Expected REGISTERFILETYPES=1, got '$($props['REGISTERFILETYPES'])'"
+        Assert-True ($props['AUTOCHECKUPDATES'] -eq '1') "Expected AUTOCHECKUPDATES=1, got '$($props['AUTOCHECKUPDATES'])'"
         Assert-True ($props['ARPPRODUCTICON'] -eq 'AppIcon.ico') "Expected ARPPRODUCTICON='AppIcon.ico'"
         Assert-True ($props['ErrorDialog'] -eq 'ErrorDialog') "Expected ErrorDialog='ErrorDialog'"
         Assert-True ($props['DefaultUIFont'] -eq 'DlgFont8') "Expected DefaultUIFont='DlgFont8'"
-        foreach ($sec in @('OLDERFOUND', 'NEWERFOUND', 'INSTALLDIR', 'ALLUSERS', 'MSIINSTALLPERUSER', 'REGISTERFILETYPES', 'OPENDEFAULTAPPS', 'DEFAULTAPPSURI', 'USERCUSTOMDIR')) {
+        foreach ($sec in @('OLDERFOUND', 'NEWERFOUND', 'INSTALLDIR', 'ALLUSERS', 'MSIINSTALLPERUSER', 'REGISTERFILETYPES', 'AUTOCHECKUPDATES', 'OPENDEFAULTAPPS', 'DEFAULTAPPSURI', 'USERCUSTOMDIR', 'EXISTINGUSERDIR', 'EXISTINGMACHINEDIR', 'EXISTINGUSERVER', 'EXISTINGMACHINEVER')) {
             Assert-True (($props['SecureCustomProperties'] -split ';') -contains $sec) "SecureCustomProperties missing $sec"
         }
 
@@ -169,6 +170,23 @@ try {
             $regs[$r.Registry] = $r
             Assert-True ([int]$r.Root -eq -1) "Registry '$($r.Registry)' Root must be -1 for dual-scope, got $($r.Root)"
         }
+        $autoUpdateReg = $regRows | Where-Object { $_.Registry -eq 'AutoCheckUpdatesPref' } | Select-Object -First 1
+        Assert-True ($null -ne $autoUpdateReg -and $autoUpdateReg.Name -eq 'AutoCheckUpdates') 'Missing AutoCheckUpdatesPref registry row'
+        $installVerReg = $regRows | Where-Object { $_.Registry -eq 'InstallVersion' } | Select-Object -First 1
+        Assert-True ($null -ne $installVerReg -and $installVerReg.Name -eq 'Version') 'Missing InstallVersion registry row'
+
+        # Existing installation detection (AppSearch + 64-bit RegLocator)
+        $appSearches = @{}
+        foreach ($r in (Read-Table 'AppSearch' @('Property', 'Signature_'))) { $appSearches[$r.Property] = $r.Signature_ }
+        Assert-True ($appSearches['EXISTINGUSERDIR'] -eq 'RegUserInstallDir') 'AppSearch missing EXISTINGUSERDIR -> RegUserInstallDir'
+        Assert-True ($appSearches['EXISTINGMACHINEDIR'] -eq 'RegMachineInstallDir') 'AppSearch missing EXISTINGMACHINEDIR -> RegMachineInstallDir'
+        Assert-True ($appSearches['EXISTINGUSERVER'] -eq 'RegUserInstallVer') 'AppSearch missing EXISTINGUSERVER -> RegUserInstallVer'
+        Assert-True ($appSearches['EXISTINGMACHINEVER'] -eq 'RegMachineInstallVer') 'AppSearch missing EXISTINGMACHINEVER -> RegMachineInstallVer'
+
+        $regLocators = @{}
+        foreach ($r in (Read-Table 'RegLocator' @('Signature_', 'Root', 'Key', 'Name', 'Type'))) { $regLocators[$r.Signature_] = $r }
+        Assert-True ($regLocators.ContainsKey('RegUserInstallDir') -and [int]$regLocators['RegUserInstallDir'].Root -eq 1 -and [int]$regLocators['RegUserInstallDir'].Type -eq 18) 'RegUserInstallDir must read 64-bit HKCU raw InstallDir'
+        Assert-True ($regLocators.ContainsKey('RegMachineInstallDir') -and [int]$regLocators['RegMachineInstallDir'].Root -eq 2 -and [int]$regLocators['RegMachineInstallDir'].Type -eq 18) 'RegMachineInstallDir must read 64-bit HKLM raw InstallDir'
 
         # Validate mailto:, Default Mail Client Capabilities, and .eml/.mbox/.ics ProgIDs
         $regAppRow = $regRows | Where-Object { $_.Key -eq 'Software\RegisteredApplications' -and $_.Name -eq 'EcclesiaMail' } | Select-Object -First 1
@@ -291,6 +309,7 @@ try {
         foreach ($r in (Read-Table 'CheckBox' @('Property', 'Value'))) { $checkboxes[$r.Property] = $r.Value }
         Assert-True ($checkboxes['LAUNCHAPP'] -eq '1') 'CheckBox LAUNCHAPP missing or != 1'
         Assert-True ($checkboxes['REGISTERFILETYPES'] -eq '1') 'CheckBox REGISTERFILETYPES missing or != 1'
+        Assert-True ($checkboxes['AUTOCHECKUPDATES'] -eq '1') 'CheckBox AUTOCHECKUPDATES missing or != 1'
         Assert-True ($checkboxes['OPENDEFAULTAPPS'] -eq '1') 'CheckBox OPENDEFAULTAPPS missing or != 1'
 
         $uiTextMap = @{}
@@ -337,6 +356,18 @@ try {
         Assert-True $hasElevationShield 'VerifyReadyDialog missing PushButton with ElevationShield (8388608)'
         Assert-True $hasPathEdit 'FolderDialog missing PathEdit bound to INSTALLDIR'
         Assert-True ($controlsByDialog['FolderDialog'].ContainsKey('FileAssocCheckBox') -and $controlsByDialog['FolderDialog']['FileAssocCheckBox'].Property -eq 'REGISTERFILETYPES') 'FolderDialog missing FileAssocCheckBox'
+        Assert-True ($controlsByDialog['FolderDialog'].ContainsKey('UpdateNotifyCheckBox') -and $controlsByDialog['FolderDialog']['UpdateNotifyCheckBox'].Property -eq 'AUTOCHECKUPDATES') 'FolderDialog missing UpdateNotifyCheckBox'
+        Assert-True ($controlsByDialog['ScopeDialog'].ContainsKey('ExistingGroup') -and $controlsByDialog['ScopeDialog']['ExistingGroup'].Type -eq 'GroupBox') 'ScopeDialog missing ExistingGroup GroupBox'
+        foreach ($dName in @('PrepareDialog', 'WelcomeDialog', 'ScopeDialog', 'FolderDialog', 'VerifyReadyDialog', 'ProgressDialog')) {
+            if ($controlsByDialog[$dName].ContainsKey('Back')) {
+                $bTxt = $controlsByDialog[$dName]['Back'].Text
+                Assert-True ($bTxt -eq ('{\NavBtnFont}' + ([char]0x276E) + '  &Back')) "PushButton '$dName.Back' should use 10pt wide left chevron label, got '$bTxt'"
+            }
+            if ($controlsByDialog[$dName].ContainsKey('Next')) {
+                $nTxt = $controlsByDialog[$dName]['Next'].Text
+                Assert-True ($nTxt -eq ('{\NavBtnFont}&Next  ' + ([char]0x276F))) "PushButton '$dName.Next' should use 10pt wide right chevron label, got '$nTxt'"
+            }
+        }
         Assert-True ($controlsByDialog['ExitDialog'].ContainsKey('DefaultAppsCheckBox') -and $controlsByDialog['ExitDialog']['DefaultAppsCheckBox'].Property -eq 'OPENDEFAULTAPPS') 'ExitDialog missing DefaultAppsCheckBox'
         Assert-True ($hasDirCombo -and $hasDirList) 'BrowseDialog missing DirectoryCombo / DirectoryList'
         Assert-True $hasProgressBar 'ProgressDialog missing ProgressBar'
@@ -370,6 +401,11 @@ try {
         Assert-True ($customActionRows.ContainsKey('RefreshShell') -and $customActionRows['RefreshShell'].Source -eq 'INSTALLDIR' -and $customActionRows['RefreshShell'].Target -eq '"[INSTALLDIR]ecclesiamail.exe" --refresh-shell') 'RefreshShell must invoke ecclesiamail.exe --refresh-shell instead of deprecated ie4uinit.exe'
         Assert-True ($customActions.ContainsKey('OpenDefaultApps') -and $customActions['OpenDefaultApps'] -eq 226) 'CustomAction OpenDefaultApps missing or not Type 226'
         Assert-True ($customActions.ContainsKey('LaunchApp') -and $customActions['LaunchApp'] -eq 226) 'CustomAction LaunchApp missing or not Type 226'
+        Assert-True ($customActions['AdoptExistingUserDir'] -eq 51) 'AdoptExistingUserDir must be Type 51'
+        Assert-True ($customActions['AdoptExistingMachineDir'] -eq 51) 'AdoptExistingMachineDir must be Type 51'
+        Assert-True ($customActions['DetectScopeMachine'] -eq 51) 'DetectScopeMachine must be Type 51'
+        Assert-True ($customActions['ClearPerUserOnMachine'] -eq 51) 'ClearPerUserOnMachine must be Type 51'
+        Assert-True ($customActions['SetInstallDirUser'] -eq 35) 'SetInstallDirUser must be Type 35'
 
         $execSeq = @{}
         $execCond = @{}

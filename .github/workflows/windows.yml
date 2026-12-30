@@ -54,6 +54,7 @@ jobs:
           }
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --release --locked -p ecclesiamail-platform
       - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi
@@ -101,9 +102,11 @@ jobs:
 
           $zipItem = Get-Item $zipPath
           $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipItem.FullName).Hash.ToLowerInvariant()
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $manifest = [ordered]@{
             id        = "com.ecclesiamail.app"
             version   = $ver
+            pub_date  = $pubDate
             notes     = "EcclesiaMail $tag desktop release for Windows."
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{

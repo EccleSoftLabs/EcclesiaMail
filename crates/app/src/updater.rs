@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use nsh_core::prelude::SharedString;
+use nsh_core::prelude::{SharedString, open_url, spawn};
 use nsh_updater::{
     Config as NshUpdaterConfig, Download as NshVerifiedDownload, notes_for, open_notes,
 };
@@ -52,6 +52,20 @@ pub const KUBAI_ICONS_URL: &str = "https://icons.kubai.design";
 
 /// Current compiled application version from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Release date (`YYYY-MM-DD`) for the current compiled version.
+pub const CURRENT_RELEASE_DATE: &str = "2026-12-30";
+
+/// Opens a verified external HTTPS URL using the platform launcher (`rundll32` on Windows for
+/// reliability across elevated/standard shells), falling back to NSH's `open_url`.
+pub fn open_browser_url(url: impl Into<String>) {
+    let target = url.into();
+    if ecclesiamail_platform::open_external_url(&target).is_ok() {
+        return;
+    }
+    spawn(async move {
+        let _ = open_url(target).await;
+    });
+}
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -324,6 +338,8 @@ pub struct UpdateSnapshot {
     pub phase: UpdatePhase,
     /// Detected newer version string (for example `"0.2.0"`).
     pub available_version: Option<SharedString>,
+    /// Human-readable release date (for example `"Dec 30, 2026"`) when reported by the feed.
+    pub release_date: Option<SharedString>,
     /// Release notes body from `latest.json` or GitHub Release notes.
     pub release_notes: Option<SharedString>,
     /// Canonical HTTPS release page URL on GitHub.
@@ -361,6 +377,7 @@ impl Default for UpdateSnapshot {
         Self {
             phase: UpdatePhase::Idle,
             available_version: None,
+            release_date: None,
             release_notes: None,
             release_url: SharedString::from(GITHUB_RELEASES_URL),
             download_url: None,
@@ -497,6 +514,8 @@ pub enum ReleaseCheckOutcome {
 pub struct AvailableRelease {
     /// Newer semver version string (without leading `v`).
     pub version: String,
+    /// Human-readable publication date (for example `"Dec 30, 2026"`) when provided by the feed.
+    pub release_date: Option<String>,
     /// Release notes body (localized when available in NSH manifest).
     pub notes: Option<String>,
     /// Canonical HTTPS GitHub release URL.
@@ -705,13 +724,16 @@ fn enrich_release_outcome(
             .asset_name
             .as_deref()
             .is_some_and(|n| !has_ext_ci(n, "msi"))
-        && let Some((msi_url, msi_name, msi_size, msi_sha)) =
+        && let Some((msi_url, msi_name, msi_size, msi_sha, msi_date)) =
             lookup_windows_msi_for_tag(agent, &rel.version, platform_key)
     {
         rel.download_url = Some(msi_url);
         rel.asset_name = Some(msi_name);
         rel.expected_size = msi_size.or(rel.expected_size);
         rel.expected_sha256 = msi_sha;
+        if rel.release_date.is_none() {
+            rel.release_date = msi_date;
+        }
         rel.can_install_in_place = false;
         rel.can_install_in_app = true;
     }
@@ -734,7 +756,7 @@ fn lookup_windows_msi_for_tag(
     agent: &ureq::Agent,
     version: &str,
     platform_key: &str,
-) -> Option<(String, String, Option<u64>, Option<String>)> {
+) -> Option<(String, String, Option<u64>, Option<String>, Option<String>)> {
     let clean = version.trim().trim_start_matches(['v', 'V']);
     let tag_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{clean}");
     let body = fetch_bytes_optional(agent, &tag_url).ok().flatten()?;
@@ -751,11 +773,16 @@ fn lookup_windows_msi_for_tag(
                 .flatten()
         })
         .and_then(|bytes| parse_sha256_sidecar(&bytes, &asset.name));
+    let published = release
+        .published_at
+        .as_deref()
+        .and_then(format_release_date);
     Some((
         asset.browser_download_url.clone(),
         safe_name,
         (asset.size > 0).then_some(asset.size),
         sha,
+        published,
     ))
 }
 
@@ -814,8 +841,11 @@ fn evaluate_nsh_manifest_with_caps(
             .is_some_and(asset_supports_installer_launch);
     let release_url = format!("{GITHUB_RELEASES_URL}/tag/v{}", avail.version);
 
+    let release_date = extract_manifest_release_date(manifest_bytes);
+
     Ok(ReleaseCheckOutcome::Available(AvailableRelease {
         version: avail.version,
+        release_date,
         notes,
         release_url,
         download_url: Some(avail.url),
@@ -828,9 +858,23 @@ fn evaluate_nsh_manifest_with_caps(
     }))
 }
 
+fn extract_manifest_release_date(manifest_bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(manifest_bytes).ok()?;
+    for key in ["pub_date", "published_at", "releasedAt", "release_date"] {
+        if let Some(raw) = value.get(key).and_then(serde_json::Value::as_str)
+            && let Some(formatted) = format_release_date(raw)
+        {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
+    #[serde(default)]
+    published_at: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -931,6 +975,7 @@ fn evaluate_github_releases(
 
     Ok(ReleaseCheckOutcome::Available(AvailableRelease {
         version,
+        release_date: rel.published_at.as_deref().and_then(format_release_date),
         notes: rel.body.clone().filter(|b| !b.trim().is_empty()),
         release_url,
         download_url,
@@ -1564,6 +1609,37 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Formats an ISO-8601 release date or timestamp (`"2026-12-30"` or `"2026-12-30T12:00:00Z"`)
+/// into a concise display date (`"Dec 30, 2026"`).
+#[must_use]
+pub fn format_release_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let date_part = trimmed.split(['T', ' ']).next()?;
+    let mut parts = date_part.split('-');
+    let year: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=31).contains(&day) || year < 2000 {
+        return None;
+    }
+    let month_name = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => return None,
+    };
+    Some(format!("{month_name} {day}, {year}"))
+}
+
 /// Formats byte sizes concisely for the update dialog, About, and Settings (`15.3 MB`, `512 KB`).
 #[must_use]
 pub fn format_byte_size(bytes: u64) -> String {
@@ -1615,6 +1691,7 @@ mod tests {
         let newer = serde_json::json!({
             "id": "com.ecclesiamail.app",
             "version": "0.2.0",
+            "pub_date": "2026-12-30T15:00:00Z",
             "notes": "In-place staging and visible download size.",
             "platforms": {
                 "windows-x86_64": {
@@ -1630,6 +1707,7 @@ mod tests {
         match outcome {
             ReleaseCheckOutcome::Available(rel) => {
                 assert_eq!(rel.version, "0.2.0");
+                assert_eq!(rel.release_date.as_deref(), Some("Dec 30, 2026"));
                 assert_eq!(
                     rel.asset_name.as_deref(),
                     Some("EcclesiaMail-v0.2.0-win-x64.zip")
@@ -1652,6 +1730,7 @@ mod tests {
     fn github_releases_fallback_prefers_zip_when_writable_and_msi_when_readonly() {
         let releases = vec![GitHubRelease {
             tag_name: "v0.2.0".to_owned(),
+            published_at: Some("2026-12-30T15:30:00Z".to_owned()),
             body: Some("Stable release".to_owned()),
             html_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/tag/v0.2.0"
                 .to_owned(),
@@ -1699,6 +1778,7 @@ mod tests {
                     rel.expected_sha256.as_deref(),
                     Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
                 );
+                assert_eq!(rel.release_date.as_deref(), Some("Dec 30, 2026"));
                 assert!(rel.can_install_in_place);
                 assert!(rel.can_install_in_app);
             }
@@ -1815,6 +1895,25 @@ mod tests {
         assert_eq!(
             should_announce_update(&snap, Some("0.1.5"), Some("0.1.5")),
             Some("0.2.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn release_date_formatting_handles_iso_timestamps_and_invalid_inputs() {
+        assert_eq!(
+            format_release_date("2026-12-30T15:04:05Z").as_deref(),
+            Some("Dec 30, 2026")
+        );
+        assert_eq!(
+            format_release_date("2026-01-05").as_deref(),
+            Some("Jan 5, 2026")
+        );
+        assert_eq!(format_release_date(""), None);
+        assert_eq!(format_release_date("2026-13-01"), None);
+        assert_eq!(format_release_date("not-a-date"), None);
+        assert_eq!(
+            format_release_date(CURRENT_RELEASE_DATE).as_deref(),
+            Some("Dec 30, 2026")
         );
     }
 

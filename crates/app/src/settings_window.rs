@@ -36,7 +36,8 @@ use crate::ui::{
     ui_separator, ui_spinner, ui_switch, ui_textarea, ui_theme_family_preview,
 };
 use crate::updater::{
-    CURRENT_VERSION, UpdateChannel, UpdatePhase, build_platform_label, format_byte_size,
+    CURRENT_RELEASE_DATE, CURRENT_VERSION, GITHUB_REPO, UpdateChannel, UpdatePhase,
+    build_platform_label, format_byte_size, format_release_date, open_browser_url,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,7 +273,8 @@ fn settings_content(
                 .w(px(244.0))
                 .h_full()
                 .min_h(px(0.0))
-                .p_3()
+                .px_2()
+                .py_3()
                 .gap_2()
                 .bg(move || theme().sidebar)
                 .border_e(px(1.0))
@@ -337,21 +339,24 @@ fn settings_content(
                 .min_h(px(0.0))
                 .element_ref(&detail_scroll)
                 .child(
-                    view()
-                        .p_6()
-                        .max_w(px(640.0))
-                        .gap_4()
-                        .child(dynamic(move || match active_tab.get() {
-                            SettingsTab::Appearance => appearance_tab(store).into_element(),
-                            SettingsTab::Accounts => accounts_tab(store).into_element(),
-                            SettingsTab::Privacy => privacy_tab(store).into_element(),
-                            SettingsTab::Shortcuts => shortcuts_tab(store).into_element(),
-                            SettingsTab::Packs => packs_tab(store).into_element(),
-                            SettingsTab::Portability => portability_tab(store).into_element(),
-                            SettingsTab::Intelligence => intelligence_tab(store).into_element(),
-                            SettingsTab::Feedback => feedback_tab(store).into_element(),
-                            SettingsTab::Updates => updates_tab(store, close).into_element(),
-                        })),
+                    view().w_full().items_center().px_6().py_6().child(
+                        view()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .min_w(px(0.0))
+                            .gap(px(10.0))
+                            .child(dynamic(move || match active_tab.get() {
+                                SettingsTab::Appearance => appearance_tab(store).into_element(),
+                                SettingsTab::Accounts => accounts_tab(store).into_element(),
+                                SettingsTab::Privacy => privacy_tab(store).into_element(),
+                                SettingsTab::Shortcuts => shortcuts_tab(store).into_element(),
+                                SettingsTab::Packs => packs_tab(store).into_element(),
+                                SettingsTab::Portability => portability_tab(store).into_element(),
+                                SettingsTab::Intelligence => intelligence_tab(store).into_element(),
+                                SettingsTab::Feedback => feedback_tab(store).into_element(),
+                                SettingsTab::Updates => updates_tab(store, close).into_element(),
+                            })),
+                    ),
                 ),
         )
 }
@@ -474,7 +479,7 @@ fn appearance_tab(store: AppStore) -> View {
         .collect();
 
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.appearance"))
         }))
@@ -930,6 +935,7 @@ fn appearance_tab(store: AppStore) -> View {
             ui_card()
                 .child(
                     text(move || t!("settings.layout_title"))
+                        .mb_1p5()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
@@ -1194,7 +1200,7 @@ fn accounts_tab(store: AppStore) -> View {
     let vacation_draft = signal(store.vacation_responder_message.get_untracked());
 
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.accounts"))
         }))
@@ -1386,7 +1392,7 @@ fn privacy_tab(store: AppStore) -> View {
     });
 
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.privacy"))
         }))
@@ -1745,7 +1751,7 @@ fn privacy_tab(store: AppStore) -> View {
 
 fn shortcuts_tab(store: AppStore) -> View {
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.shortcuts"))
         }))
@@ -1829,7 +1835,7 @@ fn packs_tab(store: AppStore) -> View {
     let verify_result = signal(None::<SharedString>);
 
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.packs"))
         }))
@@ -1924,7 +1930,7 @@ fn packs_tab(store: AppStore) -> View {
 
 fn portability_tab(store: AppStore) -> View {
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.portability"))
         }))
@@ -2023,7 +2029,7 @@ fn intelligence_tab(store: AppStore) -> View {
     });
 
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.intelligence"))
         }))
@@ -2111,7 +2117,7 @@ fn intelligence_tab(store: AppStore) -> View {
 
 fn feedback_tab(store: AppStore) -> View {
     view()
-        .gap_4()
+        .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.feedback"))
         }))
@@ -2132,14 +2138,62 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
         .map(|c| SelectItem::new(c.id(), t!(c.label_key())))
         .collect();
     let platform = build_platform_label();
+    let released_date = format_release_date(CURRENT_RELEASE_DATE)
+        .unwrap_or_else(|| CURRENT_RELEASE_DATE.to_owned());
 
     view()
-        .gap_4()
-        .child(ui_section_header(move || {
-            SharedString::from(t!("settings.updates"))
-        }))
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(ui_section_header(move || {
+                            SharedString::from(t!("settings.updates"))
+                        }))
+                        .child(ui_badge(
+                            move || {
+                                SharedString::from(t!(
+                                    "about.version_badge",
+                                    version = CURRENT_VERSION
+                                ))
+                            },
+                            BadgeTone::Neutral,
+                            None,
+                        )),
+                )
+                .child(
+                    text(move || t!("updates.source_label", repo = GITHUB_REPO))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
         .child(
             ui_card()
+                .style_when(
+                    move || {
+                        store.update_state.with(|s| {
+                            matches!(
+                                s.phase,
+                                UpdatePhase::Available
+                                    | UpdatePhase::Ready
+                                    | UpdatePhase::ScheduledOnQuit
+                            )
+                        })
+                    },
+                    |s| {
+                        s.border_1()
+                            .border_color(move || theme().primary.opacity(0.42))
+                            .bg(move || theme().primary.opacity(0.05))
+                    },
+                )
                 .child(
                     view()
                         .flex_row()
@@ -2153,46 +2207,93 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                 .min_w(px(200.0))
                                 .gap_0p5()
                                 .child(
-                                    text(move || {
-                                        let snap = store.update_state.get();
-                                        match snap.phase {
-                                            UpdatePhase::Idle => t!("updates.status_idle"),
-                                            UpdatePhase::Checking => t!("updates.checking"),
-                                            UpdatePhase::UpToDate => {
-                                                t!("updates.status_up_to_date")
-                                            }
-                                            UpdatePhase::Available => {
-                                                let v =
-                                                    snap.available_version.unwrap_or_else(|| {
-                                                        SharedString::from(CURRENT_VERSION)
-                                                    });
-                                                t!("updates.available_title", version = v.as_ref())
-                                            }
-                                            UpdatePhase::Downloading => t!("updates.downloading"),
-                                            UpdatePhase::Ready => t!("updates.ready_detail"),
-                                            UpdatePhase::ScheduledOnQuit => {
-                                                let v =
-                                                    snap.available_version.unwrap_or_else(|| {
-                                                        SharedString::from(CURRENT_VERSION)
-                                                    });
-                                                t!(
-                                                    "updates.scheduled_on_quit_title",
-                                                    version = v.as_ref()
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(move || {
+                                                let snap = store.update_state.get();
+                                                match snap.phase {
+                                                    UpdatePhase::Idle => t!("updates.status_idle"),
+                                                    UpdatePhase::Checking => {
+                                                        t!("updates.checking")
+                                                    }
+                                                    UpdatePhase::UpToDate => {
+                                                        t!("updates.status_up_to_date")
+                                                    }
+                                                    UpdatePhase::Available => {
+                                                        let v = snap
+                                                            .available_version
+                                                            .unwrap_or_else(|| {
+                                                                SharedString::from(CURRENT_VERSION)
+                                                            });
+                                                        t!(
+                                                            "updates.available_title",
+                                                            version = v.as_ref()
+                                                        )
+                                                    }
+                                                    UpdatePhase::Downloading => {
+                                                        t!("updates.downloading")
+                                                    }
+                                                    UpdatePhase::Ready => {
+                                                        t!("updates.ready_detail")
+                                                    }
+                                                    UpdatePhase::ScheduledOnQuit => {
+                                                        let v = snap
+                                                            .available_version
+                                                            .unwrap_or_else(|| {
+                                                                SharedString::from(CURRENT_VERSION)
+                                                            });
+                                                        t!(
+                                                            "updates.scheduled_on_quit_title",
+                                                            version = v.as_ref()
+                                                        )
+                                                    }
+                                                    UpdatePhase::Installing => {
+                                                        t!("updates.installing")
+                                                    }
+                                                    UpdatePhase::Error => {
+                                                        t!("updates.status_error")
+                                                    }
+                                                }
+                                            })
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().card_foreground),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                store
+                                                    .update_state
+                                                    .with(|s| s.release_date.is_some())
+                                            },
+                                            move || {
+                                                ui_badge(
+                                                    move || {
+                                                        let date = store
+                                                            .update_state
+                                                            .get()
+                                                            .release_date
+                                                            .unwrap_or_default();
+                                                        SharedString::from(t!(
+                                                            "updates.released_on",
+                                                            date = date.as_ref()
+                                                        ))
+                                                    },
+                                                    BadgeTone::Primary,
+                                                    None,
                                                 )
-                                            }
-                                            UpdatePhase::Installing => t!("updates.installing"),
-                                            UpdatePhase::Error => t!("updates.status_error"),
-                                        }
-                                    })
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().card_foreground),
+                                            },
+                                        )),
                                 )
                                 .child(
                                     text(move || {
                                         t!(
-                                            "updates.current_version_line",
+                                            "updates.current_version_dated",
                                             version = CURRENT_VERSION,
+                                            date = released_date.as_str(),
                                             platform = platform.as_str()
                                         )
                                     })
@@ -2334,10 +2435,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                     ControlSize::Sm,
                                                     Some(UiIcon::ExternalLink),
                                                     move || {
-                                                        let target = release_url.clone();
-                                                        spawn(async move {
-                                                            let _ = open_url(target).await;
-                                                        });
+                                                        open_browser_url(release_url.clone());
                                                     },
                                                 )
                                                 .test_id("settings-update-download-btn")
