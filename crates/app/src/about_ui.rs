@@ -1944,7 +1944,7 @@ fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>
                                                 )
                                                 .children(rel_date.map(|d| {
                                                     ui_badge(
-                                                        move || SharedString::from(d.as_ref()),
+                                                        move || d.clone(),
                                                         BadgeTone::Primary,
                                                         None,
                                                     )
