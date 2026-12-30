@@ -1779,7 +1779,10 @@ impl FromStr for SidebarColor {
             "cyan" => Ok(Self::Cyan),
             "rose" => Ok(Self::Rose),
             "slate" => Ok(Self::Slate),
-            other => Err(ParseEnumError::new("SidebarColor", other)),
+            other => Err(ParseEnumError {
+                kind: "SidebarColor",
+                value: other.to_owned(),
+            }),
         }
     }
 }
