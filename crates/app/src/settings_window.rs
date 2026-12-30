@@ -19,8 +19,13 @@ use ecclesiamail_core::{
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
 use nsh_base::{SelectItem, theme};
-use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
-use nsh_core::element::desktop::{OpenChange, current_window};
+use nsh_core::desktop::{
+    TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition,
+};
+use nsh_core::element::ImageSrc;
+use nsh_core::element::desktop::{
+    OpenChange, current_window, title_bar as desktop_title_bar_insets,
+};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::keymap::When;
 use nsh_core::platform::Appearance;
@@ -153,6 +158,9 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
             .default_position(WindowPosition::Center)
             .attributes(move || {
                 let mut attrs = WindowAttributes::default();
+                let mut title_bar = TitleBarOptions::default();
+                title_bar.style = TitleBarStyle::Hidden;
+                attrs.title_bar = Some(title_bar);
                 attrs.resizable = Some(true);
                 attrs.movable = Some(true);
                 attrs.minimizable = Some(true);
@@ -181,6 +189,8 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
                     .min_h(px(0.0))
                     .bg(move || theme().background)
                     .direction(current_direction)
+                    .child(settings_custom_title_bar(store))
+                    .child(ui_separator())
                     .child(settings_content(store, close, false))
             })
             .into_element()
@@ -194,17 +204,55 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
                     .w(px(860.0))
                     .h(px(600.0))
                     .min_h(px(0.0))
-                    .child(settings_content(store, close, false))
+                    .child(settings_content(store, close, true))
                     .child(dialog_close_button(close)),
             ),
         )
     }
 }
 
+fn settings_custom_title_bar(store: AppStore) -> impl IntoElement {
+    let insets = move || desktop_title_bar_insets();
+
+    view()
+        .test_id("settings-title-bar")
+        .w_full()
+        .min_h(move || {
+            let h = insets().top.0;
+            px(if h > 34.0 { h } else { 38.0 })
+        })
+        .ps(move || px(10.0 + insets().left.0))
+        .pe(move || px(12.0 + insets().right.0))
+        .py_1()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .bg(move || theme().sidebar)
+        .window_drag(true)
+        .child(
+            image(move || {
+                ImageSrc::from(SharedString::from(preview_data_uri(store.app_icon.get())))
+            })
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded_sm()
+            .flex_shrink(0.0)
+            .object_fit(ResizeMode::Contain)
+            .accessibility_elements_hidden(true),
+        )
+        .child(
+            text(move || t!("settings.title"))
+                .role(AccessibilityRole::Header)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().sidebar_foreground),
+        )
+}
+
 fn settings_content(
     store: AppStore,
     close: impl Fn() + Copy + 'static,
-    show_inline_close: bool,
+    show_sidebar_title: bool,
 ) -> View {
     let active_tab = signal(SettingsTab::Appearance);
     let filter = signal(String::new());
@@ -296,28 +344,14 @@ fn settings_content(
                 .bg(move || theme().sidebar)
                 .border_e(px(1.0))
                 .border_e_color(move || theme().sidebar_border)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(move || t!("settings.title"))
-                                .role(AccessibilityRole::Header)
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().sidebar_foreground),
-                        )
-                        .children(show_inline_close.then(|| {
-                            ui_icon_button(
-                                UiIcon::Close,
-                                move || Some(SharedString::from(t!("viewport.close"))),
-                                ControlSize::Sm,
-                                || false,
-                                close,
-                            )
-                        })),
-                )
+                .children(show_sidebar_title.then(|| {
+                    text(move || t!("settings.title"))
+                        .role(AccessibilityRole::Header)
+                        .ps(px(6.0))
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().sidebar_foreground)
+                }))
                 .child(
                     ui_input(
                         filter,
