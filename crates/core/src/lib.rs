@@ -47,7 +47,7 @@ pub use models::{
     CanonicalMessageId, ContactId, EmailAddress, EventId, ICON_VARIANT_COUNT, MailboxId,
     MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
     ParseEnumError, ProviderKind, RuleId, SenderDecision, StreamCategory, ThreadId, ThreadSummary,
-    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 pub use rules::{
     AutomationEngine, MAX_RULES_PER_EVALUATION, Rule, RuleAction, RuleCondition, RuleEvalOutcome,

@@ -1701,6 +1701,9 @@ pub struct AppStore {
     pub onboarding_open: Signal<bool>,
     /// Standalone Settings window open flag.
     pub settings_open: Signal<bool>,
+    /// Live handle to the independent desktop Settings window when open (used to re-focus it
+    /// cleanly when clicked from the main window).
+    settings_window_ref: Stored<Option<nsh_core::element::desktop::WindowRef>>,
     /// True while Settings shortcut recorder captures a keystroke (pauses app menu shortcuts).
     pub shortcut_recording: Signal<bool>,
     /// Command currently being rebound inside Settings Shortcuts tab.
@@ -2071,6 +2074,7 @@ impl AppStore {
             theme_picker_open: signal(false),
             onboarding_open: signal(false),
             settings_open: signal(false),
+            settings_window_ref: stored(None),
             shortcut_recording: signal(false),
             recording_command_id: signal(None),
             custom_shortcuts: signal(initial_shortcuts),
@@ -2229,15 +2233,18 @@ impl AppStore {
         });
     }
 
-    /// Returns `true` when any modal overlay or detail dialog is open (used to suppress global
-    /// single-key triage shortcuts behind modals).
+    /// Returns `true` when any in-window modal overlay or detail dialog is open (used to suppress
+    /// global single-key triage shortcuts behind modals while still allowing main-window
+    /// interaction when Settings is open in its own peer desktop window).
     #[must_use]
     pub fn any_modal_open(&self) -> bool {
+        let settings_is_in_window_modal =
+            self.settings_open.get_untracked() && self.settings_window_ref.with(Option::is_none);
         (self.composer_open.get_untracked() && !self.composer_minimized.get_untracked())
             || self.palette_open.get_untracked()
             || self.theme_picker_open.get_untracked()
             || self.onboarding_open.get_untracked()
-            || self.settings_open.get_untracked()
+            || settings_is_in_window_modal
             || self.update_dialog_open.get_untracked()
             || self.raw_source_open.get_untracked()
             || self.shortcuts_help_open.get_untracked()
@@ -2259,6 +2266,7 @@ impl AppStore {
             self.palette_open.set(false);
             self.theme_picker_open.set(false);
             self.onboarding_open.set(false);
+            self.settings_window_ref.with(|slot| *slot = None);
             self.settings_open.set(false);
             self.update_dialog_open.set(false);
             self.raw_source_open.set(false);
@@ -2356,8 +2364,25 @@ impl AppStore {
         self.theme_picker_open.set(true);
     }
 
-    /// Opens Settings after closing any other floating modal.
+    /// Stores the live desktop Settings [`nsh_core::element::desktop::WindowRef`] so subsequent
+    /// [`Self::open_settings`] calls bring the existing peer window cleanly to the forefront.
+    pub fn register_settings_window(&self, win: nsh_core::element::desktop::WindowRef) {
+        self.settings_window_ref.with(|slot| *slot = Some(win));
+    }
+
+    /// Clears the cached Settings window handle when Settings closes.
+    pub fn clear_settings_window(&self) {
+        self.settings_window_ref.with(|slot| *slot = None);
+    }
+
+    /// Opens Settings or brings the already-open desktop Settings window cleanly to the forefront.
     pub fn open_settings(&self) {
+        if self.settings_open.get_untracked()
+            && let Some(win) = self.settings_window_ref.with(|slot| slot.clone())
+        {
+            win.focus();
+            return;
+        }
         self.close_all_modals();
         self.settings_open.set(true);
     }

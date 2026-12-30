@@ -1332,6 +1332,104 @@ impl UiDensity {
     }
 }
 
+/// Optional explicit base height (`control-height` token) for buttons, inputs, and dropdowns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiControlHeight {
+    /// Inherit the active [`UiStyle`] and [`UiDensity`] control height (`32px` for Showcase).
+    #[default]
+    StyleDefault,
+    /// Tight `26px` base control height.
+    Px26,
+    /// Compact `28px` base control height.
+    Px28,
+    /// Crisp `30px` base control height.
+    Px30,
+    /// Balanced `32px` base control height.
+    Px32,
+    /// Roomy `34px` base control height.
+    Px34,
+    /// Generous `36px` base control height.
+    Px36,
+    /// Large `40px` base control height.
+    Px40,
+}
+
+impl UiControlHeight {
+    /// All selectable control height options in Settings display order.
+    pub const ALL: [Self; 8] = [
+        Self::StyleDefault,
+        Self::Px26,
+        Self::Px28,
+        Self::Px30,
+        Self::Px32,
+        Self::Px34,
+        Self::Px36,
+        Self::Px40,
+    ];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::StyleDefault => "style_default",
+            Self::Px26 => "px_26",
+            Self::Px28 => "px_28",
+            Self::Px30 => "px_30",
+            Self::Px32 => "px_32",
+            Self::Px34 => "px_34",
+            Self::Px36 => "px_36",
+            Self::Px40 => "px_40",
+        }
+    }
+
+    /// Explicit pixel height (`None` inherits the active [`UiStyle`] and [`UiDensity`]).
+    #[must_use]
+    pub const fn height_px(self) -> Option<u16> {
+        match self {
+            Self::StyleDefault => None,
+            Self::Px26 => Some(26),
+            Self::Px28 => Some(28),
+            Self::Px30 => Some(30),
+            Self::Px32 => Some(32),
+            Self::Px34 => Some(34),
+            Self::Px36 => Some(36),
+            Self::Px40 => Some(40),
+        }
+    }
+
+    /// Parses a persisted control height identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "style_default" | "style-default" | "default" | "auto" => Some(Self::StyleDefault),
+            "px_26" | "26" | "26px" => Some(Self::Px26),
+            "px_28" | "28" | "28px" => Some(Self::Px28),
+            "px_30" | "30" | "30px" => Some(Self::Px30),
+            "px_32" | "32" | "32px" => Some(Self::Px32),
+            "px_34" | "34" | "34px" => Some(Self::Px34),
+            "px_36" | "36" | "36px" => Some(Self::Px36),
+            "px_40" | "40" | "40px" => Some(Self::Px40),
+            _ => None,
+        }
+    }
+
+    /// Localization key in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::StyleDefault => "look.control_height_style",
+            Self::Px26 => "look.control_height_26",
+            Self::Px28 => "look.control_height_28",
+            Self::Px30 => "look.control_height_30",
+            Self::Px32 => "look.control_height_32",
+            Self::Px34 => "look.control_height_34",
+            Self::Px36 => "look.control_height_36",
+            Self::Px40 => "look.control_height_40",
+        }
+    }
+}
+
 /// Floating menu and popover surface treatment matching `nsh-ui` Theme Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

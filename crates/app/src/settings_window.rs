@@ -1,18 +1,20 @@
-//! Movable standalone Settings OS dialog (`WindowKind::Dialog` non-modal on desktops so Windows
-//! omits the application menu bar and Escape closes cleanly, with a centered modal fallback on
-//! headless/mobile) covering Appearance (16 OKLCH themes with miniature 3-pane previews, High
-//! Contrast, Layout & Density, Focus mode, fonts, zoom, EN/AR), Accounts (connected accounts,
-//! default signature, auto-reply vacation responder), Privacy (remote image loading, notifications
-//! & quiet hours, Recovery Key & backup confirmation, Default Apps), Keyboard Shortcuts (all
-//! commands + live recorder), Add-ons (`.expack` verification), Import & Export (`.mbox`/`.eml`/
-//! `.pst`), Smart Features (Offline default, custom endpoint, Follow-Up Guard), and Sound &
-//! Haptics.
+//! Movable standalone Settings OS window (`WindowKind::Normal` peer window on desktops with no
+//! forced owner Z-order lock so clicking either the main window or Settings brings that window
+//! cleanly to the forefront, with a centered modal fallback on headless/mobile) covering
+//! Appearance (17 OKLCH themes with miniature 3-pane previews, High Contrast, Layout & Density,
+//! Control Height, Focus mode, fonts, zoom, EN/AR), Accounts (connected accounts, default
+//! signature, auto-reply vacation responder), Privacy (remote image loading, notifications &
+//! quiet hours, Recovery Key & backup confirmation, Default Apps), Keyboard Shortcuts (all
+//! commands + live recorder), Add-ons (`.expack` verification), Import & Export
+//! (`.mbox`/`.eml`/`.pst`), Smart Features (Offline default, custom endpoint, Follow-Up Guard),
+//! and Sound & Haptics.
 
 use std::time::Duration;
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AppIconStyle, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -84,7 +86,7 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane"
             }
             Self::Accounts => {
                 "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
@@ -118,31 +120,32 @@ impl SettingsTab {
     }
 }
 
-/// Hosts Settings in a dedicated non-modal OS dialog window on desktop platforms (eliminating
-/// duplicate app menu bars and inline close controls) or a centered modal fallback on
-/// headless/mobile surfaces.
+/// Hosts Settings in an independent peer top-level OS window on desktop platforms (no owner
+/// Z-order lock, so clicking either the main window or Settings activates and brings that window
+/// to the forefront) or a centered modal fallback on mobile/terminal surfaces.
 pub fn settings_window_host(store: AppStore) -> impl IntoElement {
     let close = move || {
         store.shortcut_recording.set(false);
         store.recording_command_id.set(None);
+        store.clear_settings_window();
         store.settings_open.set(false);
     };
 
     if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
-        let parent_id = current_window().id().to_owned();
-
         nsh_core::element::desktop::window()
             .id("settings")
-            .kind(WindowKind::Dialog)
+            .kind(WindowKind::Normal)
             .modal(false)
-            .parent(parent_id)
             .title(t!("settings.title"))
-            .default_size(size(px(880.0), px(620.0)))
-            .default_position(WindowPosition::ParentCenter)
+            .default_size(size(px(900.0), px(640.0)))
+            .default_position(WindowPosition::Center)
             .attributes(move || {
                 let mut attrs = WindowAttributes::default();
                 attrs.resizable = Some(true);
                 attrs.movable = Some(true);
+                attrs.minimizable = Some(true);
+                attrs.maximizable = Some(true);
+                attrs.taskbar = Some(true);
                 attrs.min_size = Some(Some(size(px(680.0), px(480.0))));
                 attrs.close_on_escape = Some(!store.shortcut_recording.get());
                 attrs
@@ -154,6 +157,7 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
             })
             .content(move || {
                 provide_context(store);
+                store.register_settings_window(current_window());
                 refresh_open_window_icons();
                 effect(move || {
                     if current_window().state().is_some() {
@@ -382,6 +386,10 @@ fn appearance_tab(store: AppStore) -> View {
     let density_items: Vec<SelectItem> = UiDensity::ALL
         .iter()
         .map(|d| SelectItem::new(d.id(), t!(d.label_key())))
+        .collect();
+    let control_height_items: Vec<SelectItem> = UiControlHeight::ALL
+        .iter()
+        .map(|h| SelectItem::new(h.id(), t!(h.label_key())))
         .collect();
     let menu_style_items: Vec<SelectItem> = UiMenuStyle::ALL
         .iter()
@@ -689,6 +697,44 @@ fn appearance_tab(store: AppStore) -> View {
                     )
                     .min_w(px(184.0))
                     .test_id("settings-density-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.control_height_label")),
+                    move || SharedString::from(t!("look.control_height_desc")),
+                    ui_select(
+                        control_height_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.theme_choice.get().look.control_height.id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store
+                                .theme_choice
+                                .get()
+                                .look
+                                .control_height
+                                .label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.control_height_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(control_height) = UiControlHeight::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig {
+                                        control_height,
+                                        ..now.look
+                                    },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-control-height-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(

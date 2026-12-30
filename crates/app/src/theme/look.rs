@@ -5,7 +5,7 @@
 //! `(Color Theme, Visual Style, Corner Radius, Control Density, Menu Style, Menu Accent, Contrast)`
 //! parses into zero-ignored `nsh_base::Theme` design tokens at runtime.
 
-use ecclesiamail_core::{UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle};
+use ecclesiamail_core::{UiControlHeight, UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle};
 use serde_json::{Map, Value};
 
 use crate::theme::palette::Contrast;
@@ -19,6 +19,8 @@ pub struct LookConfig {
     pub radius: UiRadius,
     /// Control height & spacing density (`Default` or `Compact`).
     pub density: UiDensity,
+    /// Optional explicit base control height (`StyleDefault` = `32px` for Showcase).
+    pub control_height: UiControlHeight,
     /// Floating menu & popover surface treatment (`Solid`, `Inverted`, `Translucent`, etc.).
     pub menu_style: UiMenuStyle,
     /// Menu focus/hover accent emphasis (`Subtle` or `Bold`).
@@ -86,11 +88,18 @@ pub(crate) fn apply_look_tokens(
             theme_vars,
             &[
                 ("spacing", "3px"),
-                ("control-height", "26px"),
+                ("control-height", "28px"),
                 ("card-padding", "12px"),
                 ("card-gap", "4px"),
                 ("dialog-padding", "18px"),
             ],
+        );
+    }
+
+    if let Some(height_px) = look.control_height.height_px() {
+        theme_vars.insert(
+            "control-height".to_owned(),
+            Value::String(format!("{height_px}px")),
         );
     }
 
@@ -130,7 +139,7 @@ fn apply_style_preset(
             put(
                 theme_vars,
                 &[
-                    ("control-height", "28px"),
+                    ("control-height", "32px"),
                     ("button-padding-x-md", "16px"),
                     ("button-font-weight", "400"),
                     ("card-padding", "14px"),

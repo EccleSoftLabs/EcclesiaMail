@@ -591,7 +591,9 @@ mod tests {
 
     #[test]
     fn every_nsh_ui_look_combination_parses_without_ignored_tokens() {
-        use ecclesiamail_core::{UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle};
+        use ecclesiamail_core::{
+            UiControlHeight, UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+        };
 
         let sample_family = &FAMILIES[0];
         for style in UiStyle::ALL {
@@ -614,6 +616,19 @@ mod tests {
                     }
                 }
             }
+        }
+        for control_height in UiControlHeight::ALL {
+            let look = LookConfig {
+                control_height,
+                ..LookConfig::default()
+            };
+            let (_theme, ignored) =
+                palette::build_with_look(sample_family.source, Contrast::Standard, look)
+                    .expect("control height look builds");
+            assert!(
+                ignored.is_empty(),
+                "control_height={control_height:?}: ignored {ignored:?}"
+            );
         }
         for menu_style in UiMenuStyle::ALL {
             for menu_accent in UiMenuAccent::ALL {

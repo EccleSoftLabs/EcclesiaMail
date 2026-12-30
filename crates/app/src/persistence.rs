@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AppIconStyle, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -60,6 +61,8 @@ pub struct AppSettings {
     pub ui_radius: UiRadius,
     /// Control spacing & height density (`Default` or `Compact`).
     pub ui_density: UiDensity,
+    /// Optional explicit base control height (`StyleDefault` = `32px` for Showcase).
+    pub ui_control_height: UiControlHeight,
     /// Floating menu & popover surface treatment (`Solid`, `Inverted`, `Translucent`, etc.).
     pub ui_menu_style: UiMenuStyle,
     /// Menu focus/hover accent strength (`Subtle` or `Bold`).
@@ -151,6 +154,7 @@ impl Default for AppSettings {
             ui_style: UiStyle::Showcase,
             ui_radius: UiRadius::Large,
             ui_density: UiDensity::Default,
+            ui_control_height: UiControlHeight::StyleDefault,
             ui_menu_style: UiMenuStyle::Solid,
             ui_menu_accent: UiMenuAccent::Subtle,
             language: "en".to_owned(),
@@ -219,6 +223,7 @@ impl AppSettings {
                 style: self.ui_style,
                 radius: self.ui_radius,
                 density: self.ui_density,
+                control_height: self.ui_control_height,
                 menu_style: self.ui_menu_style,
                 menu_accent: self.ui_menu_accent,
             },
@@ -240,6 +245,7 @@ impl AppSettings {
         self.ui_style = choice.look.style;
         self.ui_radius = choice.look.radius;
         self.ui_density = choice.look.density;
+        self.ui_control_height = choice.look.control_height;
         self.ui_menu_style = choice.look.menu_style;
         self.ui_menu_accent = choice.look.menu_accent;
     }
