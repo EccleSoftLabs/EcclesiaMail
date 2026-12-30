@@ -456,6 +456,7 @@ fn earlier_message_card(msg: &ConversationMessage) -> View {
         .join(", ");
     let body_summary = msg.rendered_body_summary.clone();
     let date_detail = date_label.clone();
+    let attachment_names = msg.attachments.clone();
     let a11y_label: SharedString = format!("{} - {}", msg.sender_name, msg.date_label).into();
 
     view()
@@ -542,6 +543,7 @@ fn earlier_message_card(msg: &ConversationMessage) -> View {
             let cc_line = cc_joined.clone();
             let date_str = date_detail.clone();
             let body_str = body_summary.clone();
+            let atts = attachment_names.clone();
             view()
                 .w_full()
                 .min_w(px(0.0))
@@ -580,6 +582,13 @@ fn earlier_message_card(msg: &ConversationMessage) -> View {
                         .line_height(px(21.0))
                         .text_color(move || theme().card_foreground),
                 )
+                .children((!atts.is_empty()).then(move || {
+                    view().flex_row().flex_wrap().gap_1p5().children(
+                        atts.into_iter().map(|fname| {
+                            ui_badge(fname, BadgeTone::Neutral, Some(UiIcon::Paperclip))
+                        }),
+                    )
+                }))
         }))
 }
 

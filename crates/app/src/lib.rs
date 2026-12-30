@@ -12,6 +12,7 @@ pub mod collab_ui;
 pub mod composer;
 pub mod dossier_ui;
 pub mod i18n;
+pub mod mail_sync;
 pub mod onboarding;
 pub mod persistence;
 pub mod rules_ui;

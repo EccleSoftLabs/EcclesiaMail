@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use nsh_core::i18n::Translations;
 use nsh_core::platform::Locale;
-use nsh_core::prelude::{LayoutDirection, locale, set_locale};
+use nsh_core::prelude::{LayoutDirection, SharedString, locale, set_locale};
 
 /// Embedded built-in locale files (`tag`, `json`).
 pub const LOCALES: &[(&str, &str)] = &[

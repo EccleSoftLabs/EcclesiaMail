@@ -1209,13 +1209,21 @@ fn accounts_tab(store: AppStore) -> View {
                     store.accounts,
                     |a| a.id.as_str().to_owned(),
                     move |acc, _| {
+                        let acc_id_test = acc.get_untracked().id;
+                        let acc_id_rm = acc_id_test.clone();
+                        let is_external = move || {
+                            acc.with(|a| a.provider != ecclesiamail_core::ProviderKind::LocalOnly)
+                        };
                         view()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .py_1()
                             .child(
                                 view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .child(
                                         text(move || acc.get().display_name)
                                             .text_sm()
@@ -1228,11 +1236,53 @@ fn accounts_tab(store: AppStore) -> View {
                                             .text_color(move || theme().muted_foreground),
                                     ),
                             )
-                            .child(ui_badge(
-                                move || acc.get().provider.as_str(),
-                                BadgeTone::Neutral,
-                                Some(UiIcon::Lock),
-                            ))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(ui_badge(
+                                        move || {
+                                            SharedString::from(
+                                                crate::mail_sync::provider_display_label(
+                                                    acc.get().provider,
+                                                ),
+                                            )
+                                        },
+                                        BadgeTone::Neutral,
+                                        Some(UiIcon::Lock),
+                                    ))
+                                    .child(when(is_external, move || {
+                                        let id_test = acc_id_test.clone();
+                                        let id_rm = acc_id_rm.clone();
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(ui_button(
+                                                move || {
+                                                    SharedString::from(t!("settings.account_test"))
+                                                },
+                                                ButtonVariant::Outline,
+                                                ControlSize::Sm,
+                                                Some(UiIcon::Refresh),
+                                                move || {
+                                                    store.test_account_connection_live(&id_test)
+                                                },
+                                            ))
+                                            .child(ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "settings.account_remove"
+                                                    ))
+                                                },
+                                                ButtonVariant::Ghost,
+                                                ControlSize::Sm,
+                                                Some(UiIcon::Trash),
+                                                move || store.remove_account(&id_rm),
+                                            ))
+                                    })),
+                            )
                     },
                 ))
                 .child(ui_button(

@@ -1,25 +1,26 @@
 //! Three-step plain-language account onboarding and zero-configuration 5-tier provider discovery.
 //!
-//! Guides users through (1) entering an email address with automatic provider detection,
-//! (2) signing in safely (preserving PKCE verifiers across OAuth state without logging them,
-//! storing app passwords or tokens sealed into [`ecclesiamail_store::VaultPool`], and opening
-//! Proton's official browser verification flow when required), and (3) optionally importing
-//! `.mbox` or `.eml` mail archives locally.
+//! Guides users through (1) entering an email address with non-blocking 5-tier server discovery,
+//! (2) entering a masked password / app-password / OAuth token (sealed AEAD-encrypted into
+//! `VaultPool`) with optional manual IMAP/JMAP/SMTP server overrides and Proton's official
+//! visible verification handoff, and (3) optionally importing `.mbox` or `.eml` mail archives.
 
 use ecclesiamail_core::ProviderKind;
 use ecclesiamail_protocols::discovery::{
-    DiscoveryOptions, OAuthClientOverride, PkceChallenge, SystemDnsLookup, discover_account,
-    extract_domain, lookup_ispdb,
+    DiscoveredAccountConfig, DiscoveredTransport, DiscoveryOptions, IspdbKind, OAuthClientOverride,
+    PkceChallenge, SystemDnsLookup, discover_account, extract_domain, lookup_ispdb,
 };
-use nsh_base::theme;
+use nsh_base::{SelectItem, theme};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
+use crate::mail_sync::{AccountConnectionProfile, ManualServerOverrides};
 use crate::state::AppStore;
 use crate::theme::success;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_badge, ui_button, ui_card, ui_icon_button, ui_input, ui_separator,
+    dismissible_dialog, icon, ui_badge, ui_button, ui_card, ui_icon_button, ui_input, ui_select,
+    ui_separator, ui_spinner,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ struct DiscoveryPreview {
     is_proton: bool,
     is_expack: bool,
     pkce_badge: Option<SharedString>,
+    discovered_config: Option<DiscoveredAccountConfig>,
 }
 
 /// Renders the lazy-mounted Onboarding / Add Account wizard modal.
@@ -37,7 +39,7 @@ pub fn onboarding_modal(store: AppStore) -> impl IntoElement {
     let close = move || store.onboarding_open.set(false);
     dismissible_dialog(
         t!("onboarding.add_account"),
-        DialogPlacement::Centered { top: px(40.0) },
+        DialogPlacement::Centered { top: px(32.0) },
         close,
         dialog_card(onboarding_body(store, close)),
     )
@@ -90,18 +92,153 @@ fn step_pill(
         )
 }
 
+fn is_valid_email_addr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !trimmed.chars().any(char::is_whitespace)
+        && domain.contains('.')
+}
+
+fn provider_kind_from_str(value: &str) -> ProviderKind {
+    match value {
+        "jmap" => ProviderKind::Jmap,
+        "gmail" => ProviderKind::Gmail,
+        "microsoft_graph" => ProviderKind::MicrosoftGraph,
+        "pop3" => ProviderKind::Pop3,
+        "proton_direct" => ProviderKind::ProtonDirect,
+        _ => ProviderKind::Imap,
+    }
+}
+
 fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
     let email_input = signal(String::new());
+    let email_error = signal(None::<String>);
     let credential_input = signal(String::new());
     let byo_client_id = signal(String::new());
+    let selected_protocol = signal("imap".to_owned());
+    let inbound_host_input = signal(String::new());
+    let inbound_port_input = signal("993".to_owned());
+    let smtp_host_input = signal(String::new());
+    let smtp_port_input = signal("465".to_owned());
+    let discovering = signal(false);
     let preview = signal(None::<DiscoveryPreview>);
     let pkce_state: Stored<Option<PkceChallenge>> = stored(None);
     let proton_handoff_shown = signal(false);
     let import_completed = signal(false);
 
+    let protocol_items = vec![
+        SelectItem::new("imap", "IMAP + SMTP"),
+        SelectItem::new("jmap", "JMAP"),
+        SelectItem::new("gmail", "Gmail (OAuth2)"),
+        SelectItem::new("microsoft_graph", "Microsoft 365 (Graph)"),
+        SelectItem::new("pop3", "POP3 + SMTP"),
+        SelectItem::new("proton_direct", "Proton Mail (Direct)"),
+    ];
+
+    let apply_preview =
+        move |trimmed: String,
+              provider_name: String,
+              tier_label: String,
+              provider_kind: ProviderKind,
+              is_proton: bool,
+              is_expack: bool,
+              discovered_config: Option<DiscoveredAccountConfig>| {
+            let domain = extract_domain(&trimmed).unwrap_or("example.com");
+            selected_protocol.set(provider_kind.as_str().to_owned());
+
+            // Populate editable server fields from discovery / ISPDB so users can verify or adjust.
+            if let Some(cfg) = &discovered_config {
+                match &cfg.transport {
+                    DiscoveredTransport::ImapSmtp {
+                        imap_host,
+                        imap_port,
+                        smtp_host,
+                        smtp_port,
+                        ..
+                    } => {
+                        inbound_host_input.set(imap_host.clone());
+                        inbound_port_input.set(imap_port.to_string());
+                        smtp_host_input.set(smtp_host.clone());
+                        smtp_port_input.set(smtp_port.to_string());
+                    }
+                    DiscoveredTransport::Pop3Smtp {
+                        pop3_host,
+                        pop3_port,
+                        smtp_host,
+                        smtp_port,
+                        ..
+                    } => {
+                        inbound_host_input.set(pop3_host.clone());
+                        inbound_port_input.set(pop3_port.to_string());
+                        smtp_host_input.set(smtp_host.clone());
+                        smtp_port_input.set(smtp_port.to_string());
+                    }
+                    DiscoveredTransport::Jmap { session_url } => {
+                        inbound_host_input.set(session_url.clone());
+                        inbound_port_input.set("443".to_owned());
+                        smtp_host_input.set(String::new());
+                        smtp_port_input.set(String::new());
+                    }
+                    _ => {}
+                }
+            } else if let Some(entry) = lookup_ispdb(domain) {
+                inbound_host_input.set(entry.inbound_host.to_owned());
+                if entry.inbound_port > 0 {
+                    inbound_port_input.set(entry.inbound_port.to_string());
+                }
+                if !entry.smtp_host.is_empty() {
+                    smtp_host_input.set(entry.smtp_host.to_owned());
+                    smtp_port_input.set(entry.smtp_port.to_string());
+                }
+            } else if provider_kind == ProviderKind::Imap {
+                inbound_host_input.set(format!("imap.{domain}"));
+                inbound_port_input.set("993".to_owned());
+                smtp_host_input.set(format!("smtp.{domain}"));
+                smtp_port_input.set("465".to_owned());
+            }
+
+            let custom_client = byo_client_id.get_untracked();
+            let pkce_badge = if !custom_client.trim().is_empty()
+                || matches!(
+                    provider_kind,
+                    ProviderKind::Gmail | ProviderKind::MicrosoftGraph
+                ) {
+                let pkce = OAuthClientOverride::generate_pkce_s256();
+                let badge = SharedString::from(format!(
+                    "PKCE S256: {}...",
+                    &pkce.challenge[..pkce.challenge.len().min(12)]
+                ));
+                pkce_state.with(|slot| *slot = Some(pkce));
+                Some(badge)
+            } else {
+                pkce_state.with(|slot| *slot = None);
+                None
+            };
+
+            proton_handoff_shown.set(false);
+            preview.set(Some(DiscoveryPreview {
+                provider_name: provider_name.into(),
+                tier_label: tier_label.into(),
+                provider_kind,
+                is_proton,
+                is_expack,
+                pkce_badge,
+                discovered_config,
+            }));
+        };
+
     let run_discover = move || {
         let raw = email_input.get_untracked();
         let trimmed = raw.trim().to_ascii_lowercase();
+        if !is_valid_email_addr(&trimmed) {
+            email_error.set(Some(t!("onboarding.email_invalid")));
+            return;
+        }
+        email_error.set(None);
         let domain = extract_domain(&trimmed).unwrap_or("example.com");
 
         let is_proton = matches!(
@@ -113,108 +250,145 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
             "astermail.org" | "tuta.com" | "tutanota.com" | "tuta.io"
         );
 
-        let (provider_name, tier_label, provider_kind) = if is_proton {
-            (
+        if is_proton {
+            apply_preview(
+                trimmed,
                 "Proton Mail".to_owned(),
                 "Direct sign-in".to_owned(),
                 ProviderKind::ProtonDirect,
-            )
-        } else if domain == "astermail.org" {
-            (
+                true,
+                false,
+                None,
+            );
+            return;
+        }
+        if domain == "astermail.org" {
+            apply_preview(
+                trimmed,
                 "Aster Mail".to_owned(),
                 "Verified add-on".to_owned(),
                 ProviderKind::AsterPack,
-            )
-        } else if is_expack {
-            (
+                false,
+                true,
+                None,
+            );
+            return;
+        }
+        if is_expack {
+            apply_preview(
+                trimmed,
                 "Tuta".to_owned(),
                 "Verified add-on".to_owned(),
                 ProviderKind::TutaPack,
-            )
-        } else if let Some(entry) = lookup_ispdb(domain) {
-            let kind = if domain.contains("gmail") || domain.contains("googlemail") {
-                ProviderKind::Gmail
-            } else if domain.contains("outlook")
-                || domain.contains("hotmail")
-                || domain.contains("live.com")
-            {
-                ProviderKind::MicrosoftGraph
-            } else if domain.contains("fastmail") {
-                ProviderKind::Jmap
-            } else {
-                ProviderKind::Imap
+                false,
+                true,
+                None,
+            );
+            return;
+        }
+        if let Some(entry) = lookup_ispdb(domain) {
+            let kind = match entry.kind {
+                IspdbKind::Jmap => ProviderKind::Jmap,
+                IspdbKind::GmailRest => ProviderKind::Gmail,
+                IspdbKind::MicrosoftGraph => ProviderKind::MicrosoftGraph,
+                IspdbKind::ProtonDirect => ProviderKind::ProtonDirect,
+                IspdbKind::ImapSmtp => ProviderKind::Imap,
+                _ => ProviderKind::Imap,
             };
-            (
+            apply_preview(
+                trimmed,
                 entry.provider_name.to_owned(),
                 "Auto-detected".to_owned(),
                 kind,
-            )
-        } else {
-            // Invoke real async 5-tier `discover_account` on desktop when online, falling back
-            // gracefully when offline or in air-gapped tests.
-            let discovered = if data_dir().is_some() {
-                store.backend.with(|opt| {
-                    let rt = opt.as_ref()?.sync_supervisor.runtime()?;
-                    rt.block_on(async {
-                        let dns = SystemDnsLookup::from_system_conf().ok()?;
-                        discover_account(&trimmed, &dns, &DiscoveryOptions::default())
+                false,
+                false,
+                None,
+            );
+            return;
+        }
+
+        // Run live 5-tier DNS SRV / MX / Autodiscover / TLS probe asynchronously off the UI thread.
+        if data_dir().is_some() {
+            discovering.set(true);
+            let email_owned = trimmed.clone();
+            let domain_owned = domain.to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Option<DiscoveredAccountConfig>>();
+            let spawned = store.backend.with(|opt| {
+                let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+                let email_bg = email_owned.clone();
+                rt.spawn(async move {
+                    let found = match SystemDnsLookup::from_system_conf() {
+                        Ok(dns) => discover_account(&email_bg, &dns, &DiscoveryOptions::default())
                             .await
-                            .ok()
-                    })
-                })
-            } else {
-                None
-            };
-            if let Some(cfg) = discovered {
-                (
-                    cfg.provider_name,
-                    "Auto-detected".to_owned(),
-                    ProviderKind::Imap,
-                )
-            } else {
-                (
-                    format!("IMAP + TLS ({domain})"),
-                    "Auto-detected".to_owned(),
-                    ProviderKind::Imap,
-                )
+                            .ok(),
+                        Err(_) => None,
+                    };
+                    let _ = tx.send(found);
+                });
+                Some(())
+            });
+            if spawned.is_some() {
+                spawn(async move {
+                    let cfg = rx.await.ok().flatten();
+                    discovering.set(false);
+                    if let Some(found) = cfg {
+                        let kind = match &found.transport {
+                            DiscoveredTransport::Jmap { .. } => ProviderKind::Jmap,
+                            DiscoveredTransport::GmailRest { .. } => ProviderKind::Gmail,
+                            DiscoveredTransport::MicrosoftGraph { .. } => {
+                                ProviderKind::MicrosoftGraph
+                            }
+                            DiscoveredTransport::ExchangeEwsEas { .. } => ProviderKind::ExchangeEws,
+                            DiscoveredTransport::Pop3Smtp { .. } => ProviderKind::Pop3,
+                            DiscoveredTransport::ProtonDirect { .. } => ProviderKind::ProtonDirect,
+                            _ => ProviderKind::Imap,
+                        };
+                        let name = found.provider_name.clone();
+                        apply_preview(
+                            email_owned,
+                            name,
+                            "Auto-detected".to_owned(),
+                            kind,
+                            kind == ProviderKind::ProtonDirect,
+                            false,
+                            Some(found),
+                        );
+                    } else {
+                        apply_preview(
+                            email_owned,
+                            format!("IMAP + TLS ({domain_owned})"),
+                            "Manual / Default".to_owned(),
+                            ProviderKind::Imap,
+                            false,
+                            false,
+                            None,
+                        );
+                    }
+                });
+                return;
             }
-        };
+            discovering.set(false);
+        }
 
-        let custom_client = byo_client_id.get_untracked();
-        let pkce_badge = if !custom_client.trim().is_empty()
-            || matches!(
-                provider_kind,
-                ProviderKind::Gmail | ProviderKind::MicrosoftGraph
-            ) {
-            let pkce = OAuthClientOverride::generate_pkce_s256();
-            let badge = SharedString::from(format!(
-                "PKCE S256: {}...",
-                &pkce.challenge[..pkce.challenge.len().min(12)]
-            ));
-            // Keep verifier securely in Stored memory for OAuth token exchange (zeroized on drop).
-            pkce_state.with(|slot| *slot = Some(pkce));
-            Some(badge)
-        } else {
-            pkce_state.with(|slot| *slot = None);
-            None
-        };
-
-        proton_handoff_shown.set(false);
-        preview.set(Some(DiscoveryPreview {
-            provider_name: provider_name.into(),
-            tier_label: tier_label.into(),
-            provider_kind,
-            is_proton,
-            is_expack,
-            pkce_badge,
-        }));
+        apply_preview(
+            trimmed,
+            format!("IMAP + TLS ({domain})"),
+            "Auto-detected".to_owned(),
+            ProviderKind::Imap,
+            false,
+            false,
+            None,
+        );
     };
 
+    // Concrete height guarantees the inner `scroll().flex_1().min_h(px(0.0))` never collapses to 0px.
     view()
         .test_id("onboarding-modal")
-        .w(px(580.0))
-        .max_h(px(640.0))
-        .min_h(px(0.0))
+        .w(px(600.0))
+        .max_w(relative(1.0))
+        .h(px(610.0))
+        .max_h(px(660.0))
+        .min_h(px(440.0))
         .p_6()
         .gap_4()
         .child(
@@ -275,57 +449,105 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
             scroll().flex_1().min_h(px(0.0)).child(
                 view()
                     .gap_4()
+                    .pe_2()
                     .child(
+                        nsh_ui::field()
+                            .invalid(move || email_error.with(Option::is_some))
+                            .child(nsh_ui::field_label().child(text(move || {
+                                SharedString::from(t!("onboarding.email_label"))
+                            })))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        ui_input(
+                                            email_input,
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "onboarding.email_placeholder"
+                                                ))
+                                            },
+                                            ControlSize::Md,
+                                        )
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(t!("onboarding.email_label")))
+                                        })
+                                        .test_id("onboarding-email-input")
+                                        .flex_1(),
+                                    )
+                                    .child(ui_button(
+                                        move || SharedString::from(t!("onboarding.discover")),
+                                        ButtonVariant::Primary,
+                                        ControlSize::Md,
+                                        Some(UiIcon::Search),
+                                        run_discover,
+                                    )),
+                            )
+                            .child(nsh_ui::field_error().errors(move || {
+                                email_error
+                                    .get()
+                                    .into_iter()
+                                    .collect::<nsh_ui::FieldErrors>()
+                            })),
+                    )
+                    .child(when(discovering, move || {
                         view()
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .child(ui_spinner(ControlSize::Sm))
                             .child(
-                                ui_input(
-                                    email_input,
-                                    move || SharedString::from(t!("onboarding.email_placeholder")),
-                                    ControlSize::Md,
-                                )
-                                .test_id("onboarding-email-input")
-                                .flex_1(),
-                            )
-                            .child(ui_button(
-                                move || SharedString::from(t!("onboarding.discover")),
-                                ButtonVariant::Primary,
-                                ControlSize::Md,
-                                Some(UiIcon::Search),
-                                run_discover,
-                            )),
-                    )
-                    .child(
-                        view()
-                            .gap_1()
-                            .child(
-                                text(move || t!("onboarding.credential_label"))
+                                text(move || t!("onboarding.discovering"))
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || theme().muted_foreground),
                             )
+                    }))
+                    .child(
+                        nsh_ui::field()
+                            .child(nsh_ui::field_label().child(text(move || {
+                                SharedString::from(t!("onboarding.credential_label"))
+                            })))
                             .child(
-                                ui_input(
-                                    credential_input,
-                                    move || {
-                                        SharedString::from(t!("onboarding.credential_placeholder"))
-                                    },
-                                    ControlSize::Sm,
-                                )
-                                .test_id("onboarding-credential-input"),
-                            ),
+                                nsh_ui::input_group()
+                                    .size(nsh_ui::Size::Md)
+                                    .child(
+                                        nsh_ui::input()
+                                            .masked(true)
+                                            .value(move || {
+                                                Some(SharedString::from(credential_input.get()))
+                                            })
+                                            .on_change(move |next: &String| {
+                                                credential_input.set(next.clone());
+                                            })
+                                            .placeholder(move || {
+                                                Some(SharedString::from(t!(
+                                                    "onboarding.credential_placeholder"
+                                                )))
+                                            })
+                                            .accessibility_label(move || {
+                                                Some(SharedString::from(t!(
+                                                    "onboarding.credential_label"
+                                                )))
+                                            })
+                                            .test_id("onboarding-credential-input"),
+                                    )
+                                    .child(
+                                        nsh_ui::input_group_addon()
+                                            .align(nsh_ui::InputGroupAlign::InlineEnd)
+                                            .child(nsh_ui::input_group_password_toggle()),
+                                    ),
+                            )
+                            .child(nsh_ui::field_description().child(text(move || {
+                                SharedString::from(t!("onboarding.credential_help"))
+                            }))),
                     )
                     .child(
-                        view()
-                            .gap_1()
-                            .child(
-                                text(move || t!("onboarding.byo_oauth_title"))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().muted_foreground),
-                            )
+                        nsh_ui::field()
+                            .child(nsh_ui::field_label().child(text(move || {
+                                SharedString::from(t!("onboarding.byo_oauth_title"))
+                            })))
                             .child(
                                 ui_input(
                                     byo_client_id,
@@ -334,6 +556,9 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                     },
                                     ControlSize::Sm,
                                 )
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!("onboarding.byo_oauth_title")))
+                                })
                                 .test_id("onboarding-byo-oauth-input"),
                             ),
                     )
@@ -341,6 +566,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                         move || preview.with(Option::is_some),
                         move || {
                             let p_for_proton = preview;
+                            let items = protocol_items.clone();
                             ui_card()
                                 .child(
                                     view()
@@ -386,6 +612,99 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                 )
                                             },
                                         )),
+                                )
+                                .child(
+                                    view()
+                                        .gap_2()
+                                        .child(
+                                            text(move || t!("onboarding.server_settings_title"))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(ui_select(
+                                            items,
+                                            move || {
+                                                Some(SharedString::from(selected_protocol.get()))
+                                            },
+                                            move || {
+                                                SharedString::from(
+                                                    crate::mail_sync::provider_display_label(
+                                                        provider_kind_from_str(
+                                                            &selected_protocol.get(),
+                                                        ),
+                                                    ),
+                                                )
+                                            },
+                                            move || {
+                                                Some(SharedString::from(t!(
+                                                    "onboarding.provider_label"
+                                                )))
+                                            },
+                                            move |v: &Option<SharedString>| {
+                                                if let Some(val) = v {
+                                                    selected_protocol.set(val.to_string());
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .gap_2()
+                                                .child(
+                                                    ui_input(
+                                                        inbound_host_input,
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "onboarding.imap_host_label"
+                                                            ))
+                                                        },
+                                                        ControlSize::Sm,
+                                                    )
+                                                    .flex_1(),
+                                                )
+                                                .child(
+                                                    ui_input(
+                                                        inbound_port_input,
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "onboarding.imap_port_label"
+                                                            ))
+                                                        },
+                                                        ControlSize::Sm,
+                                                    )
+                                                    .w(px(76.0)),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .gap_2()
+                                                .child(
+                                                    ui_input(
+                                                        smtp_host_input,
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "onboarding.smtp_host_label"
+                                                            ))
+                                                        },
+                                                        ControlSize::Sm,
+                                                    )
+                                                    .flex_1(),
+                                                )
+                                                .child(
+                                                    ui_input(
+                                                        smtp_port_input,
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "onboarding.smtp_port_label"
+                                                            ))
+                                                        },
+                                                        ControlSize::Sm,
+                                                    )
+                                                    .w(px(76.0)),
+                                                ),
+                                        ),
                                 )
                                 .child(when(
                                     move || {
@@ -451,19 +770,54 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                     ControlSize::Sm,
                                     Some(UiIcon::Check),
                                     move || {
+                                        let email = email_input.get_untracked();
+                                        if !is_valid_email_addr(&email) {
+                                            email_error.set(Some(t!("onboarding.email_invalid")));
+                                            return;
+                                        }
                                         if let Some(info) = preview.get_untracked() {
-                                            let email = email_input.get_untracked();
-                                            let cred = credential_input.get_untracked();
-                                            let clean = if email.trim().is_empty() {
-                                                "account@example.org".to_owned()
+                                            let chosen_kind = if info.is_expack {
+                                                info.provider_kind
                                             } else {
-                                                email.trim().to_owned()
+                                                provider_kind_from_str(
+                                                    &selected_protocol.get_untracked(),
+                                                )
                                             };
-                                            store.add_account(
-                                                &clean,
+                                            let overrides = ManualServerOverrides {
+                                                inbound_host: Some(
+                                                    inbound_host_input.get_untracked(),
+                                                ),
+                                                inbound_port: inbound_port_input
+                                                    .get_untracked()
+                                                    .trim()
+                                                    .parse::<u16>()
+                                                    .ok(),
+                                                smtp_host: Some(smtp_host_input.get_untracked()),
+                                                smtp_port: smtp_port_input
+                                                    .get_untracked()
+                                                    .trim()
+                                                    .parse::<u16>()
+                                                    .ok(),
+                                                oauth_client_id: Some(
+                                                    byo_client_id.get_untracked(),
+                                                ),
+                                                use_xoauth2: matches!(
+                                                    chosen_kind,
+                                                    ProviderKind::Gmail
+                                                        | ProviderKind::MicrosoftGraph
+                                                ),
+                                            };
+                                            let profile = AccountConnectionProfile::build(
+                                                email.trim(),
+                                                chosen_kind,
+                                                info.discovered_config.as_ref(),
+                                                &credential_input.get_untracked(),
+                                                &overrides,
+                                            );
+                                            store.add_account_with_profile(
+                                                email.trim(),
                                                 info.provider_name.as_ref(),
-                                                info.provider_kind,
-                                                Some(&cred),
+                                                &profile,
                                             );
                                             close();
                                         }

@@ -1,0 +1,977 @@
+//! Real multi-protocol network bridge connecting `crates/app` to `crates/protocols`
+//! (`ImapAdapter`, `send_via_esmtp_tls13`, `JmapAdapter`, `GmailRestAdapter`,
+//! `GraphEwsEasAdapter`, `Pop3Adapter`, and bridgeless `ProtonDirectAdapter`).
+//!
+//! All credentials are stored AEAD-encrypted inside `VaultPool`'s `accounts.credentials_enc`
+//! column as JSON-encoded [`AccountConnectionProfile`] records, zeroized on drop, and redacted
+//! from `Debug` output and diagnostics.
+
+use std::fmt;
+
+use ecclesiamail_core::{AccountId, AccountRecord, MailboxRole, MessageFlags, ProviderKind};
+use ecclesiamail_protocols::discovery::{
+    DiscoveredAccountConfig, DiscoveredTransport, IspdbKind, TlsMode, extract_domain, lookup_ispdb,
+};
+use ecclesiamail_protocols::dispatch::{EsmtpConfig, SmtpAuth, send_via_esmtp_tls13};
+use ecclesiamail_protocols::gmail::{DEFAULT_GMAIL_API_BASE, GmailConfig, GmailRestAdapter};
+use ecclesiamail_protocols::graph_ews_eas::{
+    DEFAULT_GRAPH_API_BASE, GraphEwsEasAdapter, GraphEwsEasConfig,
+};
+use ecclesiamail_protocols::imap::{ImapAdapter, ImapAuth, ImapConfig};
+use ecclesiamail_protocols::jmap::{JmapAdapter, JmapConfig};
+use ecclesiamail_protocols::pop3::{LeaveOnServerPolicy, Pop3Adapter, Pop3Config, Pop3UidlLedger};
+use ecclesiamail_protocols::proton::{
+    ProtonAuthClient, ProtonDirectAdapter, ProtonDirectConfig, ProtonError, ProtonSession,
+};
+use ecclesiamail_protocols::{
+    EmailProvider, FlagSet, MailboxRole as ProtoMailboxRole, MessageFlag, OutboundMessage,
+    ProtocolError, SendReceipt, SyncCursor,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Default maximum messages fetched per mailbox on an interactive sync pass.
+pub const DEFAULT_SYNC_FETCH_LIMIT: usize = 30;
+
+/// Serializable mirror of [`ProtonSession`] kept inside the AEAD-encrypted account credential blob.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredProtonSession {
+    /// Session UID sent in `x-pm-uid`.
+    pub uid: String,
+    /// Bearer access token.
+    pub access_token: String,
+    /// Refresh token.
+    pub refresh_token: String,
+    /// Granted scopes.
+    pub scopes: Vec<String>,
+    /// Verified SRP server proof.
+    pub server_proof: String,
+}
+
+impl fmt::Debug for StoredProtonSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredProtonSession")
+            .field("uid", &self.uid)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StoredProtonSession {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+impl From<&ProtonSession> for StoredProtonSession {
+    fn from(s: &ProtonSession) -> Self {
+        Self {
+            uid: s.uid.clone(),
+            access_token: s.access_token.as_str().to_owned(),
+            refresh_token: s.refresh_token.as_str().to_owned(),
+            scopes: s.scopes.clone(),
+            server_proof: s.server_proof.clone(),
+        }
+    }
+}
+
+impl StoredProtonSession {
+    /// Converts this stored session back into a runtime [`ProtonSession`].
+    #[must_use]
+    pub fn to_runtime(&self) -> ProtonSession {
+        ProtonSession {
+            uid: self.uid.clone(),
+            access_token: Zeroizing::new(self.access_token.clone()),
+            refresh_token: Zeroizing::new(self.refresh_token.clone()),
+            scopes: self.scopes.clone(),
+            two_factor_pending: false,
+            server_proof: self.server_proof.clone(),
+        }
+    }
+}
+
+/// Complete server connection profile and secret material sealed into `accounts.credentials_enc`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountConnectionProfile {
+    /// Normalized account email address.
+    pub email: String,
+    /// Active protocol family.
+    pub provider: ProviderKind,
+    /// Inbound IMAP or POP3 hostname.
+    #[serde(default)]
+    pub inbound_host: Option<String>,
+    /// Inbound IMAP or POP3 port (`993` / `143` / `995` / `110`).
+    #[serde(default)]
+    pub inbound_port: Option<u16>,
+    /// Inbound TLS mode (`ImplicitTls` or `StartTls`).
+    #[serde(default)]
+    pub inbound_tls: Option<TlsMode>,
+    /// Outbound SMTP submission hostname.
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    /// Outbound SMTP submission port (`465` or `587`).
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    /// Outbound SMTP TLS mode.
+    #[serde(default)]
+    pub smtp_tls: Option<TlsMode>,
+    /// JMAP RFC 8620 session URL.
+    #[serde(default)]
+    pub jmap_session_url: Option<String>,
+    /// REST API root URL (Gmail / Microsoft Graph / Proton).
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    /// Optional Exchange EWS SOAP URL.
+    #[serde(default)]
+    pub ews_url: Option<String>,
+    /// Optional Exchange ActiveSync URL.
+    #[serde(default)]
+    pub eas_url: Option<String>,
+    /// Login username (defaults to `email` when omitted).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Password, app-specific password, or OAuth2 bearer access token.
+    #[serde(default)]
+    pub secret: String,
+    /// Whether `secret` is an OAuth2 bearer token (`AUTH XOAUTH2`) rather than a password.
+    #[serde(default)]
+    pub use_xoauth2: bool,
+    /// Optional Bring-Your-Own OAuth2 `client_id`.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    /// Cached Proton Direct session obtained via SRP-6a.
+    #[serde(default)]
+    pub proton_session: Option<StoredProtonSession>,
+}
+
+impl fmt::Debug for AccountConnectionProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountConnectionProfile")
+            .field("email", &self.email)
+            .field("provider", &self.provider)
+            .field("inbound_host", &self.inbound_host)
+            .field("inbound_port", &self.inbound_port)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("jmap_session_url", &self.jmap_session_url)
+            .field("secret", &"[REDACTED]")
+            .field("use_xoauth2", &self.use_xoauth2)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AccountConnectionProfile {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+/// Optional manual server overrides entered by the user in the Add Account form.
+#[derive(Debug, Clone, Default)]
+pub struct ManualServerOverrides {
+    /// Custom incoming server host or JMAP session URL.
+    pub inbound_host: Option<String>,
+    /// Custom incoming server port.
+    pub inbound_port: Option<u16>,
+    /// Custom outgoing SMTP server host.
+    pub smtp_host: Option<String>,
+    /// Custom outgoing SMTP server port.
+    pub smtp_port: Option<u16>,
+    /// Optional Bring-Your-Own OAuth `client_id`.
+    pub oauth_client_id: Option<String>,
+    /// Whether the provided credential should be treated as an OAuth2 bearer token.
+    pub use_xoauth2: bool,
+}
+
+impl AccountConnectionProfile {
+    /// Builds a complete [`AccountConnectionProfile`] from 5-tier discovery, embedded ISPDB
+    /// defaults, and optional manual user overrides.
+    #[must_use]
+    pub fn build(
+        email: &str,
+        provider: ProviderKind,
+        discovered: Option<&DiscoveredAccountConfig>,
+        secret: &str,
+        overrides: &ManualServerOverrides,
+    ) -> Self {
+        let clean_email = email.trim().to_ascii_lowercase();
+        let domain = extract_domain(&clean_email).unwrap_or("example.com");
+
+        let mut profile = Self {
+            email: clean_email.clone(),
+            provider,
+            inbound_host: None,
+            inbound_port: None,
+            inbound_tls: Some(TlsMode::ImplicitTls),
+            smtp_host: None,
+            smtp_port: None,
+            smtp_tls: Some(TlsMode::ImplicitTls),
+            jmap_session_url: None,
+            api_base_url: None,
+            ews_url: None,
+            eas_url: None,
+            username: Some(clean_email),
+            secret: secret.trim().to_owned(),
+            use_xoauth2: overrides.use_xoauth2
+                || matches!(provider, ProviderKind::Gmail | ProviderKind::MicrosoftGraph),
+            oauth_client_id: overrides
+                .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            proton_session: None,
+        };
+
+        if let Some(cfg) = discovered {
+            profile.apply_discovered_transport(&cfg.transport);
+        } else if let Some(entry) = lookup_ispdb(domain) {
+            profile.apply_ispdb_entry(entry);
+        }
+
+        // Fill sensible domain defaults when IMAP/POP3 hosts were not discovered.
+        match profile.provider {
+            ProviderKind::Imap => {
+                if profile.inbound_host.is_none() {
+                    profile.inbound_host = Some(format!("imap.{domain}"));
+                    profile.inbound_port = Some(993);
+                    profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                if profile.smtp_host.is_none() {
+                    profile.smtp_host = Some(format!("smtp.{domain}"));
+                    profile.smtp_port = Some(465);
+                    profile.smtp_tls = Some(TlsMode::ImplicitTls);
+                }
+            }
+            ProviderKind::Pop3 => {
+                if profile.inbound_host.is_none() {
+                    profile.inbound_host = Some(format!("pop.{domain}"));
+                    profile.inbound_port = Some(995);
+                    profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                if profile.smtp_host.is_none() {
+                    profile.smtp_host = Some(format!("smtp.{domain}"));
+                    profile.smtp_port = Some(465);
+                    profile.smtp_tls = Some(TlsMode::ImplicitTls);
+                }
+            }
+            ProviderKind::Jmap => {
+                if profile.jmap_session_url.is_none() {
+                    profile.jmap_session_url = Some(format!("https://{domain}/.well-known/jmap"));
+                }
+            }
+            ProviderKind::Gmail => {
+                if profile.api_base_url.is_none() {
+                    profile.api_base_url = Some(DEFAULT_GMAIL_API_BASE.to_owned());
+                }
+            }
+            ProviderKind::MicrosoftGraph => {
+                if profile.api_base_url.is_none() {
+                    profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
+                }
+            }
+            _ => {}
+        }
+
+        // Apply explicit manual user overrides last.
+        if let Some(host) = overrides
+            .inbound_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if profile.provider == ProviderKind::Jmap && host.starts_with("https://") {
+                profile.jmap_session_url = Some(host.to_owned());
+            } else {
+                profile.inbound_host = Some(host.to_owned());
+            }
+        }
+        if let Some(port) = overrides.inbound_port.filter(|&p| p > 0) {
+            profile.inbound_port = Some(port);
+            profile.inbound_tls = Some(if port == 143 || port == 110 {
+                TlsMode::StartTls
+            } else {
+                TlsMode::ImplicitTls
+            });
+        }
+        if let Some(host) = overrides
+            .smtp_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            profile.smtp_host = Some(host.to_owned());
+        }
+        if let Some(port) = overrides.smtp_port.filter(|&p| p > 0) {
+            profile.smtp_port = Some(port);
+            profile.smtp_tls = Some(if port == 587 || port == 25 {
+                TlsMode::StartTls
+            } else {
+                TlsMode::ImplicitTls
+            });
+        }
+
+        profile
+    }
+
+    fn apply_discovered_transport(&mut self, transport: &DiscoveredTransport) {
+        match transport {
+            DiscoveredTransport::ImapSmtp {
+                imap_host,
+                imap_port,
+                imap_tls,
+                smtp_host,
+                smtp_port,
+                smtp_tls,
+            } => {
+                self.inbound_host = Some(imap_host.clone());
+                self.inbound_port = Some(*imap_port);
+                self.inbound_tls = Some(*imap_tls);
+                self.smtp_host = Some(smtp_host.clone());
+                self.smtp_port = Some(*smtp_port);
+                self.smtp_tls = Some(*smtp_tls);
+            }
+            DiscoveredTransport::Pop3Smtp {
+                pop3_host,
+                pop3_port,
+                pop3_tls,
+                smtp_host,
+                smtp_port,
+                smtp_tls,
+            } => {
+                self.inbound_host = Some(pop3_host.clone());
+                self.inbound_port = Some(*pop3_port);
+                self.inbound_tls = Some(*pop3_tls);
+                self.smtp_host = Some(smtp_host.clone());
+                self.smtp_port = Some(*smtp_port);
+                self.smtp_tls = Some(*smtp_tls);
+            }
+            DiscoveredTransport::Jmap { session_url } => {
+                self.jmap_session_url = Some(session_url.clone());
+            }
+            DiscoveredTransport::GmailRest { api_base_url } => {
+                self.api_base_url = Some(api_base_url.clone());
+            }
+            DiscoveredTransport::MicrosoftGraph { api_base_url } => {
+                self.api_base_url = Some(api_base_url.clone());
+            }
+            DiscoveredTransport::ExchangeEwsEas { ews_url, eas_url } => {
+                self.ews_url = ews_url.clone();
+                self.eas_url = eas_url.clone();
+            }
+            DiscoveredTransport::ProtonDirect { api_base_url } => {
+                self.api_base_url = Some(api_base_url.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_ispdb_entry(&mut self, entry: &ecclesiamail_protocols::discovery::IspdbEntry) {
+        match entry.kind {
+            IspdbKind::Jmap => {
+                self.jmap_session_url = Some(entry.inbound_host.to_owned());
+            }
+            IspdbKind::GmailRest | IspdbKind::MicrosoftGraph | IspdbKind::ProtonDirect => {
+                self.api_base_url = Some(entry.inbound_host.to_owned());
+            }
+            IspdbKind::ImapSmtp => {
+                self.inbound_host = Some(entry.inbound_host.to_owned());
+                self.inbound_port = Some(entry.inbound_port);
+                self.inbound_tls = Some(entry.inbound_tls);
+                if !entry.smtp_host.is_empty() {
+                    self.smtp_host = Some(entry.smtp_host.to_owned());
+                    self.smtp_port = Some(entry.smtp_port);
+                    self.smtp_tls = Some(entry.smtp_tls);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Decodes a stored `accounts.credentials_enc` payload into an [`AccountConnectionProfile`],
+    /// supporting both JSON profiles and legacy raw-password byte slices.
+    #[must_use]
+    pub fn decode_from_vault_bytes(
+        email: &str,
+        provider: ProviderKind,
+        raw: Option<&[u8]>,
+    ) -> Self {
+        if let Some(bytes) = raw {
+            if let Ok(profile) = serde_json::from_slice::<Self>(bytes) {
+                return profile;
+            }
+            let legacy_secret = String::from_utf8_lossy(bytes).into_owned();
+            return Self::build(
+                email,
+                provider,
+                None,
+                &legacy_secret,
+                &ManualServerOverrides::default(),
+            );
+        }
+        Self::build(email, provider, None, "", &ManualServerOverrides::default())
+    }
+
+    /// Serializes this connection profile into a zeroizing JSON byte buffer for sealed storage.
+    #[must_use]
+    pub fn encode_to_vault_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+        serde_json::to_vec(self).ok().map(Zeroizing::new)
+    }
+
+    fn effective_username(&self) -> String {
+        self.username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.email)
+            .to_owned()
+    }
+}
+
+/// One raw RFC 5322 message downloaded during a live remote sync pass.
+#[derive(Debug, Clone)]
+pub struct FetchedRemoteMessage {
+    /// Server-native message identifier.
+    pub remote_id: String,
+    /// Optional server UID.
+    pub remote_uid: Option<u64>,
+    /// Target local mailbox role.
+    pub mailbox_role: MailboxRole,
+    /// Canonical RFC 5322 `Message-ID`.
+    pub canonical_msg_id: String,
+    /// Mapped message status flags.
+    pub flags: MessageFlags,
+    /// Complete raw RFC 5322 wire bytes.
+    pub raw_rfc5322: Vec<u8>,
+}
+
+/// Result of syncing one external account on the background Tokio runtime.
+#[derive(Debug, Clone)]
+pub struct SyncAccountOutcome {
+    /// Account that was synced.
+    pub account_id: AccountId,
+    /// Account email address.
+    pub account_email: String,
+    /// Newly downloaded raw RFC 5322 messages.
+    pub fetched: Vec<FetchedRemoteMessage>,
+    /// Refreshed Proton session tokens to persist when SRP login ran.
+    pub updated_proton_session: Option<StoredProtonSession>,
+}
+
+/// Returns a clear, human-friendly provider label suitable for Settings and badges.
+#[must_use]
+pub const fn provider_display_label(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::LocalOnly => "On this computer only",
+        ProviderKind::Imap => "IMAP + SMTP",
+        ProviderKind::Jmap => "JMAP",
+        ProviderKind::Gmail => "Gmail",
+        ProviderKind::MicrosoftGraph => "Microsoft 365",
+        ProviderKind::ExchangeEws => "Exchange (EWS)",
+        ProviderKind::ExchangeEas => "Exchange (ActiveSync)",
+        ProviderKind::Pop3 => "POP3 + SMTP",
+        ProviderKind::ProtonDirect => "Proton Mail",
+        ProviderKind::AsterPack => "Aster Mail (Add-on)",
+        ProviderKind::TutaPack => "Tuta (Add-on)",
+    }
+}
+
+/// Converts a [`ProtocolError`] into a plain-language diagnostic safe to show in the UI.
+#[must_use]
+pub fn plain_protocol_error(err: &ProtocolError) -> String {
+    match err {
+        ProtocolError::AuthenticationFailed(_) => {
+            "Sign-in was refused by the mail server. Check your password, app password, or token."
+                .to_owned()
+        }
+        ProtocolError::RateLimited { .. } => {
+            "The mail server asked us to slow down. Please try again in a moment.".to_owned()
+        }
+        ProtocolError::Transport(detail) => {
+            format!("Could not reach the mail server ({detail}).")
+        }
+        ProtocolError::LintFailed(detail) => {
+            format!("Message check failed before sending: {detail}")
+        }
+        ProtocolError::Proton(perr) => plain_proton_error(perr),
+        other => other.to_string(),
+    }
+}
+
+fn plain_proton_error(err: &ProtonError) -> String {
+    match err {
+        ProtonError::EntitlementRequired { required_plan, .. } => {
+            format!("Proton Mail direct sign-in requires a paid Proton plan ({required_plan}).")
+        }
+        ProtonError::HumanVerificationRequired {
+            verification_url, ..
+        } => format!(
+            "Proton asked for human verification. Complete verification at {verification_url} and try again."
+        ),
+        ProtonError::TwoFactorRequired => {
+            "Proton Mail two-factor authentication (2FA) is required for this account.".to_owned()
+        }
+        ProtonError::AuthenticationFailed(_) | ProtonError::ServerProofMismatch => {
+            "Proton Mail sign-in was refused. Check your address and password.".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+const fn map_proto_role(role: ProtoMailboxRole) -> MailboxRole {
+    match role {
+        ProtoMailboxRole::Inbox => MailboxRole::Inbox,
+        ProtoMailboxRole::Sent => MailboxRole::Sent,
+        ProtoMailboxRole::Drafts => MailboxRole::Drafts,
+        ProtoMailboxRole::Archive => MailboxRole::Archive,
+        ProtoMailboxRole::Trash => MailboxRole::Trash,
+        ProtoMailboxRole::Spam => MailboxRole::Spam,
+        ProtoMailboxRole::Flagged => MailboxRole::Starred,
+        ProtoMailboxRole::AllMail => MailboxRole::AllMail,
+        _ => MailboxRole::Custom,
+    }
+}
+
+fn map_proto_flags(flags: &FlagSet) -> MessageFlags {
+    let mut out = MessageFlags::empty();
+    if flags.contains(MessageFlag::Seen) {
+        out.insert(MessageFlags::SEEN);
+    }
+    if flags.contains(MessageFlag::Answered) {
+        out.insert(MessageFlags::ANSWERED);
+    }
+    if flags.contains(MessageFlag::Flagged) {
+        out.insert(MessageFlags::FLAGGED);
+    }
+    if flags.contains(MessageFlag::Deleted) {
+        out.insert(MessageFlags::DELETED);
+    }
+    if flags.contains(MessageFlag::Draft) {
+        out.insert(MessageFlags::DRAFT);
+    }
+    out
+}
+
+async fn sync_via_provider(
+    provider: &dyn EmailProvider,
+    max_messages: usize,
+) -> Result<Vec<FetchedRemoteMessage>, String> {
+    let mailboxes = provider
+        .list_mailboxes()
+        .await
+        .map_err(|e| plain_protocol_error(&e))?;
+
+    // Prioritize Inbox first, then Sent, up to `max_messages`.
+    let mut targets: Vec<(String, MailboxRole)> = Vec::new();
+    for mb in &mailboxes {
+        let role = map_proto_role(mb.role);
+        if role == MailboxRole::Inbox {
+            targets.push((mb.id.clone(), role));
+        }
+    }
+    for mb in &mailboxes {
+        let role = map_proto_role(mb.role);
+        if role == MailboxRole::Sent {
+            targets.push((mb.id.clone(), role));
+        }
+    }
+    if targets.is_empty()
+        && let Some(first) = mailboxes.first()
+    {
+        targets.push((first.id.clone(), MailboxRole::Inbox));
+    }
+
+    let mut fetched = Vec::new();
+    for (mb_id, role) in targets {
+        if fetched.len() >= max_messages {
+            break;
+        }
+        let cursor = SyncCursor {
+            mailbox_id: mb_id.clone(),
+            ..Default::default()
+        };
+        let delta = provider
+            .sync_delta(&cursor)
+            .await
+            .map_err(|e| plain_protocol_error(&e))?;
+        let remaining = max_messages.saturating_sub(fetched.len());
+        for env in delta.upserted.into_iter().take(remaining) {
+            match provider.fetch_message(&mb_id, &env.remote_id).await {
+                Ok(raw_msg) => {
+                    fetched.push(FetchedRemoteMessage {
+                        remote_id: env.remote_id,
+                        remote_uid: env.remote_uid,
+                        mailbox_role: role,
+                        canonical_msg_id: env.canonical_msg_id,
+                        flags: map_proto_flags(&env.flags),
+                        raw_rfc5322: raw_msg.raw_rfc5322,
+                    });
+                }
+                Err(err) => {
+                    log::warn!("skipping message {} during sync: {err}", env.remote_id);
+                }
+            }
+        }
+    }
+    Ok(fetched)
+}
+
+fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter, String> {
+    let host = profile
+        .inbound_host
+        .clone()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| "Missing IMAP server host for this account.".to_owned())?;
+    let port = profile.inbound_port.unwrap_or(993);
+    let tls_mode = profile.inbound_tls.unwrap_or(TlsMode::ImplicitTls);
+    if profile.secret.is_empty() {
+        return Err("Missing password or token for this account.".to_owned());
+    }
+    let auth = if profile.use_xoauth2 {
+        ImapAuth::XOAuth2 {
+            email: profile.email.clone(),
+            access_token: Zeroizing::new(profile.secret.clone()),
+        }
+    } else {
+        ImapAuth::Login {
+            username: profile.effective_username(),
+            password: Zeroizing::new(profile.secret.clone()),
+        }
+    };
+    Ok(ImapAdapter::new(ImapConfig {
+        host,
+        port,
+        tls_mode,
+        auth,
+        enable_compress_deflate: true,
+    }))
+}
+
+fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig, String> {
+    let host = profile
+        .smtp_host
+        .clone()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| "Missing SMTP server host for this account.".to_owned())?;
+    let port = profile.smtp_port.unwrap_or(465);
+    let tls_mode = profile.smtp_tls.unwrap_or(if port == 587 {
+        TlsMode::StartTls
+    } else {
+        TlsMode::ImplicitTls
+    });
+    if profile.secret.is_empty() {
+        return Err("Missing SMTP password or token for this account.".to_owned());
+    }
+    let ehlo_domain = extract_domain(&profile.email)
+        .filter(|d| !d.ends_with(".local") && *d != "localhost")
+        .unwrap_or("ecclesiamail.org")
+        .to_owned();
+    let auth = if profile.use_xoauth2 {
+        SmtpAuth::XOAuth2 {
+            email: profile.email.clone(),
+            access_token: Zeroizing::new(profile.secret.clone()),
+        }
+    } else {
+        SmtpAuth::Plain {
+            username: profile.effective_username(),
+            password: Zeroizing::new(profile.secret.clone()),
+        }
+    };
+    Ok(EsmtpConfig {
+        host,
+        port,
+        tls_mode,
+        ehlo_domain,
+        auth,
+    })
+}
+
+async fn resolve_proton_session(
+    profile: &AccountConnectionProfile,
+) -> Result<(ProtonSession, Option<StoredProtonSession>), String> {
+    if let Some(cached) = &profile.proton_session {
+        return Ok((cached.to_runtime(), None));
+    }
+    if profile.secret.is_empty() {
+        return Err("Missing Proton Mail password for this account.".to_owned());
+    }
+    let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
+        .map_err(|e| plain_proton_error(&e))?;
+    let session = auth_client
+        .login_srp(
+            &profile.effective_username(),
+            profile.secret.as_bytes(),
+            None,
+        )
+        .await
+        .map_err(|e| plain_proton_error(&e))?;
+    let stored = StoredProtonSession::from(&session);
+    Ok((session, Some(stored)))
+}
+
+/// Synchronizes one connected external account over its real protocol adapter.
+///
+/// # Errors
+/// Returns a plain-language error string when authentication, DNS/TLS, or protocol sync fails.
+pub async fn sync_account_live(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    max_messages: usize,
+) -> Result<SyncAccountOutcome, String> {
+    let mut updated_proton_session = None;
+    let fetched = match account.provider {
+        ProviderKind::LocalOnly => Vec::new(),
+        ProviderKind::Imap => {
+            let adapter = build_imap_adapter(profile)?;
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::Jmap => {
+            let session_url = profile
+                .jmap_session_url
+                .clone()
+                .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
+            if profile.secret.is_empty() {
+                return Err("Missing JMAP API token for this account.".to_owned());
+            }
+            let adapter = JmapAdapter::new(JmapConfig {
+                session_url,
+                bearer_token: Zeroizing::new(profile.secret.clone()),
+                account_id: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::Gmail => {
+            if profile.secret.is_empty() {
+                return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+            }
+            let adapter = GmailRestAdapter::new(GmailConfig {
+                api_base_url: profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                access_token: Zeroizing::new(profile.secret.clone()),
+                user_id: "me".to_owned(),
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
+            if profile.secret.is_empty() {
+                return Err("Missing Microsoft OAuth2 access token for this account.".to_owned());
+            }
+            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                graph_base_url: profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                ews_url: profile.ews_url.clone(),
+                eas_url: profile.eas_url.clone(),
+                access_token: Zeroizing::new(profile.secret.clone()),
+                shared_mailbox: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::Pop3 => {
+            let host = profile
+                .inbound_host
+                .clone()
+                .ok_or_else(|| "Missing POP3 server host for this account.".to_owned())?;
+            if profile.secret.is_empty() {
+                return Err("Missing POP3 password for this account.".to_owned());
+            }
+            let adapter = Pop3Adapter::new(
+                Pop3Config {
+                    host,
+                    port: profile.inbound_port.unwrap_or(995),
+                    tls_mode: profile.inbound_tls.unwrap_or(TlsMode::ImplicitTls),
+                    username: profile.effective_username(),
+                    password: Zeroizing::new(profile.secret.clone()),
+                    leave_policy: LeaveOnServerPolicy::AlwaysKeep,
+                },
+                Pop3UidlLedger::new(),
+            );
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::ProtonDirect => {
+            let (session, new_stored) = resolve_proton_session(profile).await?;
+            updated_proton_session = new_stored;
+            let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
+                .map_err(|e| plain_proton_error(&e))?;
+            let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+            sync_via_provider(&adapter, max_messages).await?
+        }
+        ProviderKind::AsterPack | ProviderKind::TutaPack => {
+            return Err(
+                "This provider requires its signed add-on pack, which is not yet enabled in this release."
+                    .to_owned(),
+            );
+        }
+    };
+
+    Ok(SyncAccountOutcome {
+        account_id: account.id.clone(),
+        account_email: account.email.clone(),
+        fetched,
+        updated_proton_session,
+    })
+}
+
+/// Dispatches an outbound RFC 5322 message over the account's live mail transport.
+///
+/// # Errors
+/// Returns a plain-language error string if submission fails or credentials are missing.
+pub async fn send_message_live(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    outbound: &OutboundMessage,
+) -> Result<SendReceipt, String> {
+    match account.provider {
+        ProviderKind::Imap | ProviderKind::Pop3 => {
+            let smtp = build_esmtp_config(profile)?;
+            send_via_esmtp_tls13(&smtp, outbound)
+                .await
+                .map_err(|e| plain_protocol_error(&e))
+        }
+        ProviderKind::Jmap => {
+            let session_url = profile
+                .jmap_session_url
+                .clone()
+                .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
+            if profile.secret.is_empty() {
+                return Err("Missing JMAP API token for this account.".to_owned());
+            }
+            let adapter = JmapAdapter::new(JmapConfig {
+                session_url,
+                bearer_token: Zeroizing::new(profile.secret.clone()),
+                account_id: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            adapter
+                .send_message(outbound)
+                .await
+                .map_err(|e| plain_protocol_error(&e))
+        }
+        ProviderKind::Gmail => {
+            if profile.secret.is_empty() {
+                return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+            }
+            let adapter = GmailRestAdapter::new(GmailConfig {
+                api_base_url: profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                access_token: Zeroizing::new(profile.secret.clone()),
+                user_id: "me".to_owned(),
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            adapter
+                .send_message(outbound)
+                .await
+                .map_err(|e| plain_protocol_error(&e))
+        }
+        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
+            if profile.secret.is_empty() {
+                return Err("Missing Microsoft OAuth2 access token for this account.".to_owned());
+            }
+            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                graph_base_url: profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                ews_url: profile.ews_url.clone(),
+                eas_url: profile.eas_url.clone(),
+                access_token: Zeroizing::new(profile.secret.clone()),
+                shared_mailbox: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            adapter
+                .send_message(outbound)
+                .await
+                .map_err(|e| plain_protocol_error(&e))
+        }
+        ProviderKind::ProtonDirect => {
+            let (session, _) = resolve_proton_session(profile).await?;
+            let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
+                .map_err(|e| plain_proton_error(&e))?;
+            let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+            adapter
+                .send_message(outbound)
+                .await
+                .map_err(|e| plain_protocol_error(&e))
+        }
+        ProviderKind::AsterPack | ProviderKind::TutaPack => Err(
+            "This provider requires its signed add-on pack, which is not yet enabled in this release."
+                .to_owned(),
+        ),
+        ProviderKind::LocalOnly => Err(
+            "No external email account is connected for sending. Add an account first.".to_owned(),
+        ),
+    }
+}
+
+/// Verifies live server connectivity and credentials for `account` without modifying local mail.
+///
+/// # Errors
+/// Returns a plain-language error string if the server is unreachable or credentials fail.
+pub async fn test_account_connection(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+) -> Result<String, String> {
+    match account.provider {
+        ProviderKind::LocalOnly => Ok("Local mailbox ready on this device.".to_owned()),
+        ProviderKind::Imap => {
+            let adapter = build_imap_adapter(profile)?;
+            let caps = adapter
+                .connect_and_probe_capabilities()
+                .await
+                .map_err(|e| plain_protocol_error(&e))?;
+            let host = profile.inbound_host.as_deref().unwrap_or("IMAP server");
+            let rev = if caps.imap4rev2 {
+                "IMAP4rev2"
+            } else {
+                "IMAP4rev1"
+            };
+            Ok(format!("Connected to {host} ({rev})."))
+        }
+        ProviderKind::Jmap => {
+            let session_url = profile
+                .jmap_session_url
+                .clone()
+                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+            if profile.secret.is_empty() {
+                return Err("Missing JMAP API token.".to_owned());
+            }
+            let adapter = JmapAdapter::new(JmapConfig {
+                session_url,
+                bearer_token: Zeroizing::new(profile.secret.clone()),
+                account_id: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            let session = adapter
+                .fetch_session()
+                .await
+                .map_err(|e| plain_protocol_error(&e))?;
+            Ok(format!("Connected as {} via JMAP.", session.username))
+        }
+        ProviderKind::Gmail
+        | ProviderKind::MicrosoftGraph
+        | ProviderKind::ExchangeEws
+        | ProviderKind::ExchangeEas
+        | ProviderKind::Pop3
+        | ProviderKind::ProtonDirect => {
+            let outcome = sync_account_live(account, profile, 1).await?;
+            Ok(format!(
+                "Connected cleanly to {} ({} recent message(s) checked).",
+                account.display_name,
+                outcome.fetched.len()
+            ))
+        }
+        ProviderKind::AsterPack | ProviderKind::TutaPack => {
+            Err("Signed add-on pack is required before connecting this provider.".to_owned())
+        }
+    }
+}

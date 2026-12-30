@@ -51,10 +51,16 @@ use nsh_core::desktop::WindowPlacement;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::cli_ipc::{LaunchIntent, drain_launch_intents};
 use crate::i18n::{AppLanguage, apply_language};
+use crate::mail_sync::{
+    AccountConnectionProfile, DEFAULT_SYNC_FETCH_LIMIT, FetchedRemoteMessage,
+    ManualServerOverrides, SyncAccountOutcome, send_message_live, sync_account_live,
+    test_account_connection,
+};
 use crate::persistence::{
     AppSettings, VaultKeyMaterial, append_redacted_diagnostic, desktop_support_dir,
     migrate_legacy_default_dir, scrub_orphaned_ephemeral_files,
@@ -204,6 +210,8 @@ pub struct ConversationMessage {
     pub is_latest: bool,
     /// Clean plain-text body summary with quoted reply lines trimmed.
     pub rendered_body_summary: SharedString,
+    /// Non-inline attachment filenames carried by this specific message.
+    pub attachments: Vec<SharedString>,
     /// Zero-based chronological position inside the thread.
     pub raw_index: usize,
 }
@@ -609,8 +617,8 @@ pub struct VaultBackend {
     pub primary_account_id: AccountId,
     /// Mailbox IDs keyed by [`MailboxRole`].
     pub mailbox_ids: HashMap<MailboxRole, MailboxId>,
-    /// In-memory LRU read cache of raw RFC 5322 bytes (backed durably by [`Self::blobs`]).
-    pub raw_messages: std::cell::RefCell<HashMap<ThreadId, Vec<u8>>>,
+    /// In-memory LRU read cache of raw RFC 5322 bytes keyed per message (backed durably by [`Self::blobs`]).
+    pub raw_messages: std::cell::RefCell<HashMap<MessageId, Vec<u8>>>,
     /// Cached compiled [`RenderedEmail`] keyed by `(ThreadId, SurfaceMode)`.
     pub rendered_cache: std::cell::RefCell<HashMap<(ThreadId, SurfaceMode), RenderedEmail>>,
     /// Cached transcoded RGBA images keyed by `(ThreadId, source_key)` for native `image()`.
@@ -951,52 +959,50 @@ impl VaultBackend {
             }
             self.raw_messages
                 .borrow_mut()
-                .insert(spec.thread_id, spec.raw_rfc5322);
+                .insert(msg.id, spec.raw_rfc5322);
         }
     }
 
-    /// Loads raw RFC 5322 bytes for `thread_id` from memory cache, encrypted [`BlobStore`], or
-    /// reconstructed [`VaultPool`] message fields so persisted emails NEVER open blank after restart.
+    /// Loads raw RFC 5322 bytes for a single [`MessageRecord`] from memory cache, encrypted
+    /// [`BlobStore`], or reconstructed SQLite columns without colliding across messages in the
+    /// same conversation thread.
     #[must_use]
-    pub fn load_raw_bytes_for_thread(&self, thread_id: &ThreadId) -> Option<Vec<u8>> {
-        if let Some(cached) = self.raw_messages.borrow().get(thread_id) {
+    pub fn load_raw_bytes_for_message(&self, msg: &MessageRecord) -> Option<Vec<u8>> {
+        if let Some(cached) = self.raw_messages.borrow().get(&msg.id) {
             return Some(cached.clone());
         }
-        let msgs = self.pool.get_thread_messages(thread_id).ok()?;
-        let latest = msgs.last()?;
-
-        if let Some(hash) = &latest.raw_blob_hash
+        if let Some(hash) = &msg.raw_blob_hash
             && let Ok(Some(bytes)) = self.blobs.get(hash)
         {
             let owned = bytes.to_vec();
             self.raw_messages
                 .borrow_mut()
-                .insert(thread_id.clone(), owned.clone());
+                .insert(msg.id.clone(), owned.clone());
             return Some(owned);
         }
 
         // Durable fallback reconstructed from encrypted SQLite columns if blob was evicted.
-        let plain = latest
+        let plain = msg
             .body_plain
             .clone()
-            .unwrap_or_else(|| latest.snippet.clone());
-        let html = latest
+            .unwrap_or_else(|| msg.snippet.clone());
+        let html = msg
             .body_html
             .clone()
             .unwrap_or_else(|| format!("<!DOCTYPE html><html><body><p>{plain}</p></body></html>"));
-        let from_str = match &latest.from.display_name {
-            Some(name) if !name.is_empty() => format!("{name} <{}>", latest.from.address),
-            _ => latest.from.address.clone(),
+        let from_str = match &msg.from.display_name {
+            Some(name) if !name.is_empty() => format!("{name} <{}>", msg.from.address),
+            _ => msg.from.address.clone(),
         };
-        let to_str = latest
+        let to_str = msg
             .to
             .first()
             .map_or_else(|| "me@ecclesiamail.local".to_owned(), |a| a.address.clone());
         let rebuilt = build_multipart_seed_eml(
             &from_str,
             &to_str,
-            &latest.subject,
-            "pass",
+            &msg.subject,
+            "none",
             &plain,
             &html,
             None,
@@ -1004,8 +1010,19 @@ impl VaultBackend {
         );
         self.raw_messages
             .borrow_mut()
-            .insert(thread_id.clone(), rebuilt.clone());
+            .insert(msg.id.clone(), rebuilt.clone());
         Some(rebuilt)
+    }
+
+    /// Loads raw RFC 5322 bytes for the newest message in `thread_id` from memory cache,
+    /// encrypted [`BlobStore`], or reconstructed [`VaultPool`] columns so persisted emails NEVER
+    /// open blank after restart.
+    #[must_use]
+    pub fn load_raw_bytes_for_thread(&self, thread_id: &ThreadId) -> Option<Vec<u8>> {
+        let mut msgs = self.pool.get_thread_messages(thread_id).ok()?;
+        msgs.sort_by_key(|m| m.date_ms);
+        let latest = msgs.last()?;
+        self.load_raw_bytes_for_message(latest)
     }
 
     /// Compiles (or retrieves from cache) a pure-Rust [`RenderedEmail`] for `thread_id` in
@@ -1585,6 +1602,10 @@ pub struct AppStore {
     pub draft_subject: Signal<String>,
     /// Composer body text.
     pub draft_body: Signal<String>,
+    /// Standard RFC 5322 `In-Reply-To` header carried when replying.
+    pub draft_in_reply_to: Signal<Option<String>>,
+    /// Standard RFC 5322 `References` header chain carried when replying.
+    pub draft_references: Signal<Vec<String>>,
     /// Selected outbound signature preset.
     pub draft_signature: Signal<SignaturePreset>,
     /// Attached draft files.
@@ -1938,6 +1959,8 @@ impl AppStore {
             draft_bcc: signal(String::new()),
             draft_subject: signal(String::new()),
             draft_body: signal(String::new()),
+            draft_in_reply_to: signal(None),
+            draft_references: signal(Vec::new()),
             draft_signature: signal(SignaturePreset::Standard),
             draft_attachments: signal(Vec::new()),
             draft_send_later: signal(None),
@@ -2490,9 +2513,158 @@ impl AppStore {
         });
     }
 
-    /// Commits a queued Outbox item (delivering locally to `Sent` for local-only accounts while
-    /// preserving full `To`, `Cc`, `Bcc`, body, and signature, and removing it from `mutation_queue`).
+    /// Dispatches a queued Outbox item over the real configured protocol for external accounts
+    /// (IMAP/SMTP, JMAP, Gmail, Microsoft Graph, POP3, Proton Direct), or commits locally when
+    /// running strictly in local-only mode.
     fn commit_outbox_item_by_id(&self, mutation_id: &MutationId) {
+        let item_opt = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .find(|it| &it.mutation_id == mutation_id)
+                .cloned()
+        });
+        let Some(item) = item_opt else {
+            return;
+        };
+
+        // Resolve the target account: match sender email first, then explicit account_id, then
+        // first connected external account if any.
+        let resolved_account = self.accounts.with_untracked(|accs| {
+            accs.iter()
+                .find(|a| a.email.eq_ignore_ascii_case(item.from.as_ref()))
+                .or_else(|| accs.iter().find(|a| a.id == item.account_id))
+                .or_else(|| accs.iter().find(|a| a.provider != ProviderKind::LocalOnly))
+                .cloned()
+        });
+
+        let external_dispatch = resolved_account
+            .filter(|a| a.provider != ProviderKind::LocalOnly)
+            .and_then(|acct| {
+                let cred_opt = self.backend.with(|opt| {
+                    opt.as_ref()
+                        .and_then(|b| b.pool.get_account_credentials(&acct.id).ok().flatten())
+                });
+                let profile = AccountConnectionProfile::decode_from_vault_bytes(
+                    &acct.email,
+                    acct.provider,
+                    cred_opt.as_ref().map(|z| z.as_slice()),
+                );
+                Some((acct, profile))
+            });
+
+        if let Some((acct, profile)) = external_dispatch {
+            // Mark item as actively transmitting before launching background network I/O.
+            self.pending_outbox.update(|items| {
+                if let Some(it) = items.iter_mut().find(|it| &it.mutation_id == mutation_id) {
+                    it.status = OutboxStatus::Sending;
+                    it.remaining_secs = 0;
+                }
+            });
+            self.sync_active_undo_banner();
+
+            let parse_proto_addrs = |raw: &str| -> Vec<ecclesiamail_protocols::EmailAddress> {
+                raw.split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|addr| ecclesiamail_protocols::EmailAddress::new(addr.to_owned(), None))
+                    .collect()
+            };
+            let mut recipients = parse_proto_addrs(&item.to);
+            recipients.extend(parse_proto_addrs(&item.cc));
+            recipients.extend(parse_proto_addrs(&item.bcc));
+            let outbound = OutboundMessage {
+                from: ecclesiamail_protocols::EmailAddress::new(
+                    acct.email.clone(),
+                    Some(acct.display_name.clone()),
+                ),
+                recipients,
+                message_id: format!("<{}@ecclesiamail.org>", item.mutation_id.as_str()),
+                subject: item.subject.to_string(),
+                raw_rfc5322: item.raw_rfc5322.clone(),
+                save_to_sent_mailbox: Some("Sent".to_owned()),
+            };
+
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+            let spawned = self.backend.with(|opt| {
+                let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+                rt.spawn(async move {
+                    let res = send_message_live(&acct, &profile, &outbound)
+                        .await
+                        .map(|r| r.transport_used);
+                    let _ = tx.send(res);
+                });
+                Some(())
+            });
+            if spawned.is_some() && self.root_owner.is_live() {
+                let store = *self;
+                let mid = mutation_id.clone();
+                self.root_owner.run(|| {
+                    spawn(async move {
+                        match rx.await {
+                            Ok(Ok(_transport)) => {
+                                store.finalize_sent_outbox_item(&mid, true);
+                            }
+                            Ok(Err(reason)) => {
+                                store.mark_outbox_item_failed(&mid, reason);
+                            }
+                            Err(_) => {
+                                store.mark_outbox_item_failed(
+                                    &mid,
+                                    "Background mail transport stopped unexpectedly.".to_owned(),
+                                );
+                            }
+                        }
+                    });
+                });
+                return;
+            }
+        }
+
+        // Local-only vault fallback (no external mail account connected).
+        self.finalize_sent_outbox_item(mutation_id, false);
+    }
+
+    fn mark_outbox_item_failed(&self, mutation_id: &MutationId, reason: String) {
+        let mut updated_payload: Option<Vec<u8>> = None;
+        self.pending_outbox.update(|items| {
+            if let Some(it) = items.iter_mut().find(|it| &it.mutation_id == mutation_id) {
+                it.status = OutboxStatus::Failed(SharedString::from(reason.clone()));
+                it.remaining_secs = 0;
+                let env = PersistedOutboxEnvelope {
+                    from: it.from.to_string(),
+                    to: it.to.to_string(),
+                    cc: it.cc.to_string(),
+                    bcc: it.bcc.to_string(),
+                    subject: it.subject.to_string(),
+                    body: it.body.to_string(),
+                    raw_rfc5322_b64: base64::engine::general_purpose::STANDARD
+                        .encode(&it.raw_rfc5322),
+                    scheduled_label: it.scheduled_label.as_ref().map(ToString::to_string),
+                    scheduled_at_ms: it.scheduled_at_ms,
+                    last_error: Some(reason.clone()),
+                };
+                updated_payload = serde_json::to_vec(&env).ok();
+            }
+        });
+        if let Some(bytes) = updated_payload {
+            let retry_at = Utc::now().timestamp_millis() + 60_000;
+            self.backend.with(|opt| {
+                if let Some(b) = opt.as_ref() {
+                    let _ = b
+                        .pool
+                        .update_mutation_schedule(mutation_id, retry_at, &bytes);
+                }
+            });
+        }
+        self.sync_active_undo_banner();
+        self.cues.play(CueKind::Warning);
+        self.toasts.push(
+            t!("composer.send_failed_toast", reason = reason),
+            Duration::from_secs(6),
+        );
+    }
+
+    fn finalize_sent_outbox_item(&self, mutation_id: &MutationId, delivered_remotely: bool) {
         let item_opt = self.pending_outbox.with_untracked(|items| {
             items
                 .iter()
@@ -2524,7 +2696,7 @@ impl AppStore {
             let msg = MessageRecord {
                 id: msg_id.clone(),
                 account_id: item.account_id.clone(),
-                thread_id: thread_id.clone(),
+                thread_id,
                 canonical_msg_id: CanonicalMessageId::new(format!(
                     "{}@ecclesiamail.local",
                     msg_id.as_str()
@@ -2565,9 +2737,7 @@ impl AppStore {
             );
             b.index_message_if_search_loaded(&msg, true);
             let _ = b.pool.complete_mutation(&item.mutation_id);
-            b.raw_messages
-                .borrow_mut()
-                .insert(thread_id, item.raw_rfc5322);
+            b.raw_messages.borrow_mut().insert(msg.id, item.raw_rfc5322);
             append_redacted_diagnostic(&b.support_dir, "outbound message committed to Sent");
         });
 
@@ -2575,8 +2745,16 @@ impl AppStore {
             .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
         self.sync_active_undo_banner();
         self.reload_threads();
-        self.toasts
-            .push(t!("composer.sent_toast"), Duration::from_secs(3));
+        let toast_msg = if delivered_remotely || !self.has_connected_external_account() {
+            if delivered_remotely {
+                t!("composer.sent_toast")
+            } else {
+                t!("composer.local_sent_toast")
+            }
+        } else {
+            t!("composer.sent_toast")
+        };
+        self.toasts.push(toast_msg, Duration::from_secs(3));
     }
 
     /// Immediately dispatches a waiting or scheduled Outbox item without waiting for its timer.
@@ -2649,31 +2827,162 @@ impl AppStore {
             .push(t!("composer.undo_recalled_toast"), Duration::from_secs(3));
     }
 
-    /// Runs a real local-vault sync & outbox drain pass on demand (never fabricates fake emails).
+    /// Runs a live protocol sync pass across all connected external accounts (IMAP4rev2, JMAP,
+    /// Gmail, Microsoft Graph, POP3, Proton Direct) on the background Tokio runtime, or honestly
+    /// reports local-only status when no external account is configured.
     pub fn check_mail(&self) {
-        self.sync_status.set(SyncStatus::Syncing);
-        let queued = self.backend.with(|opt| {
-            let Some(b) = opt.as_ref() else {
-                return 0usize;
-            };
-            let _ = b.sync_supervisor.runtime();
-            b.flush_search_if_loaded();
-            let now_ms = Utc::now().timestamp_millis();
-            b.pool
-                .lease_due_mutations(&b.primary_account_id, now_ms, 30_000, 32)
-                .map(|m| m.len())
-                .unwrap_or(0)
-        });
-        self.reload_threads();
-        if queued > 0 {
-            self.sync_status.set(SyncStatus::Offline { queued });
-        } else {
-            self.sync_status.set(SyncStatus::Synced);
+        let external_jobs: Vec<(AccountRecord, AccountConnectionProfile)> = self
+            .accounts
+            .with_untracked(|accs| {
+                accs.iter()
+                    .filter(|a| a.provider != ProviderKind::LocalOnly)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .map(|acct| {
+                let cred_opt = self.backend.with(|opt| {
+                    opt.as_ref()
+                        .and_then(|b| b.pool.get_account_credentials(&acct.id).ok().flatten())
+                });
+                let profile = AccountConnectionProfile::decode_from_vault_bytes(
+                    &acct.email,
+                    acct.provider,
+                    cred_opt.as_ref().map(|z| z.as_slice()),
+                );
+                (acct, profile)
+            })
+            .collect();
+
+        if external_jobs.is_empty() {
+            let pending = self.pending_outbox.with_untracked(Vec::len);
+            self.backend.with(|opt| {
+                if let Some(b) = opt.as_ref() {
+                    b.flush_search_if_loaded();
+                }
+            });
+            self.reload_threads();
+            if pending > 0 {
+                self.sync_status
+                    .set(SyncStatus::Offline { queued: pending });
+            } else {
+                self.sync_status.set(SyncStatus::Synced);
+            }
+            self.last_synced_label.set(SharedString::from(
+                Local::now().format("%-I:%M %p").to_string(),
+            ));
+            self.cues.play(CueKind::Commit);
+            self.toasts
+                .push(t!("sync.local_only_toast"), Duration::from_secs(4));
+            return;
         }
-        self.last_synced_label.set(SharedString::from(
-            Local::now().format("%-I:%M %p").to_string(),
-        ));
-        self.cues.play(CueKind::Commit);
+
+        self.sync_status.set(SyncStatus::Syncing);
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Vec<Result<SyncAccountOutcome, (String, String)>>>();
+        let spawned = self.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let mut results = Vec::with_capacity(external_jobs.len());
+                for (acct, profile) in external_jobs {
+                    let email = acct.email.clone();
+                    let res = sync_account_live(&acct, &profile, DEFAULT_SYNC_FETCH_LIMIT)
+                        .await
+                        .map_err(|err| (email, err));
+                    results.push(res);
+                }
+                let _ = tx.send(results);
+            });
+            Some(())
+        });
+
+        if spawned.is_some() && self.root_owner.is_live() {
+            let store = *self;
+            self.root_owner.run(|| {
+                spawn(async move {
+                    let Ok(outcomes) = rx.await else {
+                        store.sync_status.set(SyncStatus::Offline {
+                            queued: store.pending_outbox.with_untracked(Vec::len),
+                        });
+                        return;
+                    };
+                    let mut total_ingested = 0usize;
+                    let mut first_error: Option<(String, String)> = None;
+                    for res in outcomes {
+                        match res {
+                            Ok(outcome) => {
+                                if let Some(new_session) = &outcome.updated_proton_session {
+                                    store.persist_proton_session(&outcome.account_id, new_session);
+                                }
+                                total_ingested += store
+                                    .ingest_remote_messages(&outcome.account_id, &outcome.fetched);
+                            }
+                            Err((acct_email, reason)) => {
+                                if first_error.is_none() {
+                                    first_error = Some((acct_email, reason));
+                                }
+                            }
+                        }
+                    }
+                    store.last_synced_label.set(SharedString::from(
+                        Local::now().format("%-I:%M %p").to_string(),
+                    ));
+                    store.reload_threads();
+                    if let Some((acct_email, reason)) = first_error {
+                        store
+                            .sync_status
+                            .set(SyncStatus::AuthError(SharedString::from(reason.clone())));
+                        store.cues.play(CueKind::Warning);
+                        store.toasts.push(
+                            t!("sync.error_toast", account = acct_email, reason = reason),
+                            Duration::from_secs(6),
+                        );
+                    } else {
+                        let pending = store.pending_outbox.with_untracked(Vec::len);
+                        if pending > 0 {
+                            store
+                                .sync_status
+                                .set(SyncStatus::Offline { queued: pending });
+                        } else {
+                            store.sync_status.set(SyncStatus::Synced);
+                        }
+                        store.cues.play(CueKind::Commit);
+                        store.toasts.push(
+                            t!("sync.fetched_toast", count = total_ingested.to_string()),
+                            Duration::from_secs(3),
+                        );
+                    }
+                });
+            });
+        }
+    }
+
+    fn persist_proton_session(
+        &self,
+        account_id: &AccountId,
+        session: &crate::mail_sync::StoredProtonSession,
+    ) {
+        let Some(acct) = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())
+        else {
+            return;
+        };
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let existing = b.pool.get_account_credentials(account_id).ok().flatten();
+            let mut profile = AccountConnectionProfile::decode_from_vault_bytes(
+                &acct.email,
+                acct.provider,
+                existing.as_ref().map(|z| z.as_slice()),
+            );
+            profile.proton_session = Some(session.clone());
+            if let Some(encoded) = profile.encode_to_vault_bytes() {
+                let _ = b.pool.upsert_account(&acct, Some(encoded.as_slice()));
+            }
+        });
     }
 
     /// Reloads visible threads from [`VaultPool`] and [`DualTierSearch`] while strictly preserving
@@ -2883,14 +3192,36 @@ impl AppStore {
         });
     }
 
-    /// Selects `thread_id` and loads thread-scoped Team Notes directly from [`VaultPool`].
+    /// Selects `thread_id`, marks unread messages in the thread as read (`\Seen`), and loads
+    /// thread-scoped Team Notes directly from [`VaultPool`].
     pub fn select_thread(&self, thread_id: ThreadId) {
         self.selected_thread_id.set(Some(thread_id.clone()));
         self.hovered_link.set(None);
+        let mut marked_any_read = false;
         let notes = self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return Vec::new();
             };
+            if let Ok(msgs) = b.pool.get_thread_messages(&thread_id) {
+                let now_ms = Utc::now().timestamp_millis();
+                for m in &msgs {
+                    if !m.flags.contains(MessageFlags::SEEN) {
+                        let _ = b.pool.ui_update_message_flags(
+                            &m.id,
+                            MessageFlags::SEEN,
+                            MessageFlags::empty(),
+                        );
+                        let _ = b.pool.record_tombstone(
+                            &m.account_id,
+                            &m.canonical_msg_id,
+                            TombstoneKind::MarkedRead,
+                            now_ms,
+                            ecclesiamail_store::DEFAULT_TOMBSTONE_TTL_MS,
+                        );
+                        marked_any_read = true;
+                    }
+                }
+            }
             b.pool
                 .list_team_notes(&thread_id)
                 .unwrap_or_default()
@@ -2908,6 +3239,22 @@ impl AppStore {
                 })
                 .collect()
         });
+        if marked_any_read {
+            let mut decremented_inbox = false;
+            self.threads.update(|rows| {
+                if let Some(row) = rows.iter_mut().find(|r| r.thread_id == thread_id)
+                    && row.unread
+                {
+                    row.unread = false;
+                    if row.mailbox == MailboxRole::Inbox && !row.is_snoozed {
+                        decremented_inbox = true;
+                    }
+                }
+            });
+            if decremented_inbox {
+                self.inbox_unread_count.update(|n| *n = n.saturating_sub(1));
+            }
+        }
         self.team_notes.set(notes);
     }
 
@@ -3048,7 +3395,7 @@ impl AppStore {
                 }],
             );
             b.index_message_if_search_loaded(&msg, true);
-            b.raw_messages.borrow_mut().insert(thread_id.clone(), raw);
+            b.raw_messages.borrow_mut().insert(msg.id, raw);
         });
 
         self.reload_threads();
@@ -3536,8 +3883,48 @@ impl AppStore {
                 .with_untracked(|rows| rows.iter().find(|r| r.thread_id == id).cloned())
         });
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
+        let latest_msg_and_mime = selected_row.as_ref().and_then(|row| {
+            self.backend.with(|opt| {
+                let b = opt.as_ref()?;
+                let mut msgs = b.pool.get_thread_messages(&row.thread_id).ok()?;
+                msgs.sort_by_key(|m| m.date_ms);
+                let latest = msgs.pop()?;
+                let rendered = b.load_raw_bytes_for_message(&latest).and_then(|raw| {
+                    render_raw_email(
+                        &raw,
+                        &RenderOptions {
+                            surface_mode: SurfaceMode::Light,
+                            dark_theme: DarkSurfaceTheme::default(),
+                        },
+                    )
+                    .ok()
+                });
+                Some((latest, rendered))
+            })
+        });
+
+        let full_original_body = latest_msg_and_mime
+            .as_ref()
+            .map(|(latest, rendered)| {
+                latest
+                    .body_plain
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        rendered
+                            .as_ref()
+                            .and_then(|r| r.mime.text_plain.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(&latest.snippet)
+                    .to_owned()
+            })
+            .unwrap_or_default();
 
         batch(|| {
+            self.draft_in_reply_to.set(None);
+            self.draft_references.set(Vec::new());
+            self.draft_attachments.set(Vec::new());
             match mode {
                 ComposerOpenMode::New => {
                     self.draft_to.set(String::new());
@@ -3546,22 +3933,11 @@ impl AppStore {
                     self.draft_subject.set(String::new());
                     self.draft_body.set(String::new());
                 }
-                ComposerOpenMode::Reply => {
-                    if let Some(row) = selected_row {
-                        self.draft_to.set(row.sender_email.to_string());
-                        self.draft_cc.set(String::new());
-                        self.draft_bcc.set(String::new());
-                        self.draft_subject.set(format!("Re: {}", row.subject));
-                        self.draft_body.set(String::new());
-                    }
-                }
-                ComposerOpenMode::ReplyAll => {
+                ComposerOpenMode::Reply | ComposerOpenMode::ReplyAll => {
                     if let Some(row) = selected_row {
                         let mut cc_list = Vec::new();
-                        if let Some(msgs) = self.backend.with(|opt| {
-                            opt.as_ref()
-                                .and_then(|b| b.pool.get_thread_messages(&row.thread_id).ok())
-                        }) && let Some(latest) = msgs.last()
+                        if mode == ComposerOpenMode::ReplyAll
+                            && let Some((latest, _)) = &latest_msg_and_mime
                         {
                             for addr in latest.to.iter().chain(&latest.cc) {
                                 let lower = addr.address.to_ascii_lowercase();
@@ -3573,25 +3949,97 @@ impl AppStore {
                                 }
                             }
                         }
+                        if let Some((latest, _)) = &latest_msg_and_mime {
+                            let canonical =
+                                latest.canonical_msg_id.as_str().trim_matches(['<', '>']);
+                            let reply_id = format!("<{canonical}>");
+                            let mut refs = latest.references.clone();
+                            if !refs.iter().any(|r| r == &reply_id) {
+                                refs.push(reply_id.clone());
+                            }
+                            self.draft_in_reply_to.set(Some(reply_id));
+                            self.draft_references.set(refs);
+                        }
+                        let subj = if row.subject.to_ascii_lowercase().starts_with("re:") {
+                            row.subject.to_string()
+                        } else {
+                            format!("Re: {}", row.subject)
+                        };
+                        let quoted_lines: String = full_original_body
+                            .lines()
+                            .map(|l| format!("> {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let quoted_body = if quoted_lines.is_empty() {
+                            String::new()
+                        } else {
+                            let dt_str = Utc
+                                .timestamp_millis_opt(row.timestamp_ms)
+                                .single()
+                                .map(|u| {
+                                    u.with_timezone(&Local)
+                                        .format("%b %-d, %Y at %-I:%M %p")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| row.timestamp_label.to_string());
+                            format!(
+                                "\n\nOn {dt_str}, {} wrote:\n{quoted_lines}",
+                                row.sender_name
+                            )
+                        };
                         self.draft_to.set(row.sender_email.to_string());
                         self.draft_cc.set(cc_list.join(", "));
                         self.draft_bcc.set(String::new());
-                        self.draft_subject.set(format!("Re: {}", row.subject));
-                        self.draft_body.set(String::new());
+                        self.draft_subject.set(subj);
+                        self.draft_body.set(quoted_body);
                     }
                 }
                 ComposerOpenMode::Forward => {
                     if let Some(row) = selected_row {
+                        let subj = if row.subject.to_ascii_lowercase().starts_with("fwd:") {
+                            row.subject.to_string()
+                        } else {
+                            format!("Fwd: {}", row.subject)
+                        };
+                        let dt_str = Utc
+                            .timestamp_millis_opt(row.timestamp_ms)
+                            .single()
+                            .map(|u| {
+                                u.with_timezone(&Local)
+                                    .format("%Y-%m-%d %-I:%M %p")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| row.timestamp_label.to_string());
+                        let body_text = if full_original_body.is_empty() {
+                            row.snippet.to_string()
+                        } else {
+                            full_original_body
+                        };
+                        let fwd_block = format!(
+                            "\n\n---------- Forwarded message ----------\nFrom: {} <{}>\nDate: {dt_str}\nSubject: {}\n\n{body_text}",
+                            row.sender_name, row.sender_email, row.subject
+                        );
+                        if let Some((_, Some(rendered))) = &latest_msg_and_mime {
+                            let fwd_atts: Vec<DraftAttachment> = rendered
+                                .mime
+                                .attachments
+                                .iter()
+                                .map(|att| DraftAttachment {
+                                    filename: att.filename.clone(),
+                                    content_type: att.mime_type.clone(),
+                                    data: att.data.clone(),
+                                })
+                                .collect();
+                            self.draft_attachments.set(fwd_atts);
+                        }
                         self.draft_to.set(String::new());
                         self.draft_cc.set(String::new());
                         self.draft_bcc.set(String::new());
-                        self.draft_subject.set(format!("Fwd: {}", row.subject));
-                        self.draft_body
-                            .set(format!("\n--- Forwarded ---\n{}", row.snippet));
+                        self.draft_subject.set(subj);
+                        self.draft_body.set(fwd_block);
                     }
                 }
             }
-            self.draft_attachments.set(Vec::new());
             self.draft_send_later.set(None);
             self.composer_minimized.set(false);
             self.composer_open.set(true);
@@ -3690,7 +4138,7 @@ impl AppStore {
                 }],
             );
             b.index_message_if_search_loaded(&msg, true);
-            b.raw_messages.borrow_mut().insert(tid, raw);
+            b.raw_messages.borrow_mut().insert(msg.id, raw);
         });
         self.toasts.push(t!(toast_key), Duration::from_secs(3));
         true
@@ -3775,8 +4223,8 @@ impl AppStore {
             subject: self.draft_subject.get_untracked(),
             body_plain: Some(body),
             body_html: None,
-            in_reply_to: None,
-            references: Vec::new(),
+            in_reply_to: self.draft_in_reply_to.get_untracked(),
+            references: self.draft_references.get_untracked(),
             attachments: self.draft_attachments.get_untracked(),
             timestamp_utc: Some(Utc::now()),
             extra_headers,
@@ -3923,6 +4371,8 @@ impl AppStore {
             self.draft_bcc.set(String::new());
             self.draft_subject.set(String::new());
             self.draft_body.set(String::new());
+            self.draft_in_reply_to.set(None);
+            self.draft_references.set(Vec::new());
             self.draft_attachments.set(Vec::new());
             self.draft_send_later.set(None);
             self.composer_open.set(false);
@@ -4080,6 +4530,67 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.custom_shortcuts.clear());
     }
 
+    /// Registers a new account in [`VaultPool`] with a complete sealed [`AccountConnectionProfile`]
+    /// and initializes standard local mailboxes (`Inbox`, `Sent`, `Drafts`, `Archive`, `Trash`,
+    /// `Spam`, `Outbox`) for that account.
+    pub fn add_account_with_profile(
+        &self,
+        email: &str,
+        display_name: &str,
+        profile: &AccountConnectionProfile,
+    ) {
+        let clean_email = email.trim().to_ascii_lowercase();
+        let record = AccountRecord {
+            id: AccountId::new(format!("acc-{}", Uuid::new_v4())),
+            display_name: display_name.to_owned(),
+            email: clean_email.clone(),
+            provider: profile.provider,
+            is_default: false,
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        let cred_blob = profile.encode_to_vault_bytes();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b
+                    .pool
+                    .upsert_account(&record, cred_blob.as_ref().map(|z| z.as_slice()));
+                for (role, suffix, name) in [
+                    (MailboxRole::Inbox, "inbox", "Inbox"),
+                    (MailboxRole::Outbox, "outbox", "Outbox"),
+                    (MailboxRole::Sent, "sent", "Sent"),
+                    (MailboxRole::Drafts, "drafts", "Drafts"),
+                    (MailboxRole::Archive, "archive", "Archive"),
+                    (MailboxRole::Trash, "trash", "Trash"),
+                    (MailboxRole::Spam, "spam", "Spam"),
+                ] {
+                    let _ = b.pool.upsert_mailbox(&MailboxRecord {
+                        id: MailboxId::new(format!("mb-{}-{suffix}", record.id.as_str())),
+                        account_id: record.id.clone(),
+                        name: name.to_owned(),
+                        remote_name: name.to_owned(),
+                        role,
+                        uid_validity: Some(1),
+                        highest_mod_seq: Some(1),
+                        total_count: 0,
+                        unread_count: 0,
+                    });
+                }
+            }
+        });
+        // Switch default From address to the newly connected external account when currently local.
+        if self
+            .draft_from
+            .get_untracked()
+            .ends_with("@ecclesiamail.local")
+        {
+            self.draft_from.set(clean_email);
+        }
+        self.accounts.update(|list| list.push(record));
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
+    }
+
     /// Registers a new account in [`VaultPool`] (with optional sealed credentials) from Onboarding.
     pub fn add_account(
         &self,
@@ -4088,27 +4599,86 @@ impl AppStore {
         provider: ProviderKind,
         secret_credential: Option<&str>,
     ) {
-        let record = AccountRecord {
-            id: AccountId::new(format!("acc-{}", Uuid::new_v4())),
-            display_name: display_name.to_owned(),
-            email: email.trim().to_ascii_lowercase(),
+        let profile = AccountConnectionProfile::build(
+            email,
             provider,
-            is_default: false,
-            created_at_ms: Utc::now().timestamp_millis(),
-        };
-        let cred_bytes = secret_credential
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::as_bytes);
+            None,
+            secret_credential.unwrap_or(""),
+            &ManualServerOverrides::default(),
+        );
+        self.add_account_with_profile(email, display_name, &profile);
+    }
+
+    /// Removes a connected external account and its cached mailboxes/messages from [`VaultPool`].
+    pub fn remove_account(&self, account_id: &AccountId) {
         self.backend.with(|opt| {
             if let Some(b) = opt.as_ref() {
-                let _ = b.pool.upsert_account(&record, cred_bytes);
+                let _ = b.pool.delete_account(account_id);
             }
         });
-        self.accounts.update(|list| list.push(record));
+        self.accounts
+            .update(|list| list.retain(|a| &a.id != account_id));
+        if self
+            .active_account_id
+            .with_untracked(|cur| cur.as_ref() == Some(account_id))
+        {
+            self.active_account_id.set(None);
+        }
+        self.reload_threads();
         self.cues.play(CueKind::Commit);
         self.toasts
-            .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
+            .push(t!("settings.account_removed_toast"), Duration::from_secs(3));
+    }
+
+    /// Probes live server connectivity and credentials for `account_id` off the UI thread.
+    pub fn test_account_connection_live(&self, account_id: &AccountId) {
+        let Some(acct) = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())
+        else {
+            return;
+        };
+        let cred_opt = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.pool.get_account_credentials(account_id).ok().flatten())
+        });
+        let profile = AccountConnectionProfile::decode_from_vault_bytes(
+            &acct.email,
+            acct.provider,
+            cred_opt.as_ref().map(|z| z.as_slice()),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let spawned = self.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let _ = tx.send(test_account_connection(&acct, &profile).await);
+            });
+            Some(())
+        });
+        if spawned.is_some() && self.root_owner.is_live() {
+            let store = *self;
+            self.root_owner.run(|| {
+                spawn(async move {
+                    match rx.await {
+                        Ok(Ok(detail)) => {
+                            store.cues.play(CueKind::Commit);
+                            store.toasts.push(
+                                t!("settings.account_test_ok", detail = detail),
+                                Duration::from_secs(4),
+                            );
+                        }
+                        Ok(Err(reason)) => {
+                            store.cues.play(CueKind::Warning);
+                            store.toasts.push(
+                                t!("settings.account_test_failed", reason = reason),
+                                Duration::from_secs(6),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+        }
     }
 
     /// Persists the updated rules list to encrypted [`VaultPool`] settings.
@@ -4400,19 +4970,63 @@ impl AppStore {
     }
 
     /// Parses and ingests raw RFC 5322 byte slices into [`VaultPool`], [`BlobStore`], and
-    /// [`DualTierSearch`].
+    /// [`DualTierSearch`], preserving original `Date`, `To`, `Cc`, `Message-ID` (with SHA-256
+    /// deduplication), `In-Reply-To`/`References`, and non-inline attachments while enforcing
+    /// Sender Gate blocklists and local automation rules.
     pub fn import_raw_rfc5322_messages(&self, raws: &[Vec<u8>]) -> usize {
+        let account_id = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| b.primary_account_id.clone())
+                .unwrap_or_else(|| AccountId::new("acc-local-sovereign"))
+        });
+        let items: Vec<FetchedRemoteMessage> = raws
+            .iter()
+            .map(|raw| FetchedRemoteMessage {
+                remote_id: String::new(),
+                remote_uid: None,
+                mailbox_role: MailboxRole::Inbox,
+                canonical_msg_id: String::new(),
+                flags: MessageFlags::SEEN,
+                raw_rfc5322: raw.clone(),
+            })
+            .collect();
+        self.ingest_remote_messages(&account_id, &items)
+    }
+
+    /// Ingests parsed RFC 5322 messages (from live IMAP/JMAP/Gmail/Graph/POP3/Proton sync or
+    /// `.eml`/`.mbox` import) into [`VaultPool`], [`BlobStore`], and [`DualTierSearch`].
+    pub fn ingest_remote_messages(
+        &self,
+        account_id: &AccountId,
+        fetched: &[FetchedRemoteMessage],
+    ) -> usize {
+        let active_rules = self.rules.get_untracked();
+        let engine = AutomationEngine::new(active_rules);
+        let sender_gate_on = self.sender_gate_enabled.get_untracked();
         let mut imported = 0usize;
+
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return;
             };
-            let inbox_id = b
-                .mailbox_ids
-                .get(&MailboxRole::Inbox)
-                .cloned()
-                .unwrap_or_else(|| MailboxId::new("mb-inbox"));
-            for raw in raws {
+            let acct_mailboxes: HashMap<MailboxRole, MailboxId> = b
+                .pool
+                .list_mailboxes(account_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.role, m.id))
+                .collect();
+            let fallback_mb = |role: MailboxRole| -> MailboxId {
+                acct_mailboxes
+                    .get(&role)
+                    .or_else(|| b.mailbox_ids.get(&role))
+                    .or_else(|| b.mailbox_ids.get(&MailboxRole::Inbox))
+                    .cloned()
+                    .unwrap_or_else(|| MailboxId::new("mb-inbox"))
+            };
+
+            for item in fetched {
+                let raw = &item.raw_rfc5322;
                 let Ok(rendered) = render_raw_email(
                     raw,
                     &RenderOptions {
@@ -4423,69 +5037,187 @@ impl AppStore {
                     continue;
                 };
                 let blob_hash = b.blobs.put(raw, BlobRetention::Pinned).ok();
-                let tid = ThreadId::new(format!("thread-imp-{}", Uuid::new_v4()));
-                let mid = MessageId::new(format!("msg-imp-{}", Uuid::new_v4()));
                 let now_ms = Utc::now().timestamp_millis();
+
+                // Deterministic canonical Message-ID prevents duplicate rows on re-import/re-sync.
+                let canonical_str = if !item.canonical_msg_id.trim().is_empty() {
+                    item.canonical_msg_id
+                        .trim()
+                        .trim_matches(['<', '>'])
+                        .to_owned()
+                } else if let Some(mid_hdr) = rendered
+                    .mime
+                    .message_id
+                    .as_deref()
+                    .map(|s| s.trim().trim_matches(['<', '>']))
+                    .filter(|s| !s.is_empty())
+                {
+                    mid_hdr.to_owned()
+                } else {
+                    let digest = Sha256::digest(raw);
+                    format!("synth:{}", hex::encode(&digest[..16]))
+                };
+                let canonical_id = CanonicalMessageId::new(canonical_str.clone());
+                let stable_hash = hex::encode(&Sha256::digest(canonical_str.as_bytes())[..12]);
+                let mid = MessageId::new(format!("msg-{stable_hash}"));
+
+                let parsed_date_ms = rendered
+                    .mime
+                    .date_rfc3339
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(now_ms);
+
                 let from_addr = rendered
                     .mime
                     .from
                     .first()
                     .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
-                    .unwrap_or_else(|| EmailAddress::bare("imported@ecclesiamail.local"));
-                let snippet = rendered
+                    .unwrap_or_else(|| EmailAddress::bare("unknown@ecclesiamail.local"));
+                let to_addrs: Vec<EmailAddress> = if rendered.mime.to.is_empty() {
+                    vec![EmailAddress::bare("me@ecclesiamail.local")]
+                } else {
+                    rendered
+                        .mime
+                        .to
+                        .iter()
+                        .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
+                        .collect()
+                };
+                let cc_addrs: Vec<EmailAddress> = rendered
+                    .mime
+                    .cc
+                    .iter()
+                    .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
+                    .collect();
+
+                let in_reply_to = rendered.mime.in_reply_to.first().cloned();
+                let references = rendered.mime.references.clone();
+
+                // Anchor thread ID to root Reference / In-Reply-To so replies stack together!
+                let thread_anchor = references
+                    .first()
+                    .or(in_reply_to.as_ref())
+                    .map(|s| s.trim().trim_matches(['<', '>']))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&canonical_str);
+                let thread_hash = hex::encode(&Sha256::digest(thread_anchor.as_bytes())[..12]);
+                let tid = ThreadId::new(format!("thread-{thread_hash}"));
+
+                let attachments: Vec<AttachmentMeta> = rendered
+                    .mime
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, att)| {
+                        let att_hash = b.blobs.put(&att.data, BlobRetention::Cacheable).ok();
+                        AttachmentMeta {
+                            id: AttachmentId::new(format!("att-{stable_hash}-{idx}")),
+                            filename: att.filename.clone(),
+                            content_type: att.mime_type.clone(),
+                            content_id: None,
+                            size_bytes: att.data.len() as u64,
+                            is_inline: false,
+                            blob_hash: att_hash,
+                        }
+                    })
+                    .collect();
+
+                let mut flags = item.flags;
+                if !attachments.is_empty() {
+                    flags.insert(MessageFlags::HAS_ATTACHMENTS);
+                }
+
+                let snippet: String = rendered
                     .mime
                     .text_plain
                     .as_deref()
                     .unwrap_or("")
                     .chars()
-                    .take(120)
+                    .take(160)
                     .collect();
-                let msg = MessageRecord {
+
+                let sender_decision = b
+                    .pool
+                    .get_sender_decision(account_id, &from_addr.address)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(SenderDecision::Allowed);
+
+                let mut msg = MessageRecord {
                     id: mid.clone(),
-                    account_id: b.primary_account_id.clone(),
-                    thread_id: tid.clone(),
-                    canonical_msg_id: CanonicalMessageId::new(format!(
-                        "{}@ecclesiamail.local",
-                        mid.as_str()
-                    )),
+                    account_id: account_id.clone(),
+                    thread_id: tid,
+                    canonical_msg_id: canonical_id,
                     subject: if rendered.mime.subject.is_empty() {
-                        "(Imported Message)".to_owned()
+                        "(No Subject)".to_owned()
                     } else {
                         rendered.mime.subject.clone()
                     },
                     from: from_addr,
-                    to: vec![EmailAddress::bare("me@ecclesiamail.local")],
-                    cc: Vec::new(),
+                    to: to_addrs,
+                    cc: cc_addrs,
                     bcc: Vec::new(),
                     reply_to: Vec::new(),
-                    in_reply_to: None,
-                    references: Vec::new(),
-                    date_ms: now_ms,
+                    in_reply_to,
+                    references,
+                    date_ms: parsed_date_ms,
                     received_ms: now_ms,
                     snippet,
                     body_plain: rendered.mime.text_plain.clone(),
                     body_html: rendered.mime.text_html.clone(),
                     raw_blob_hash: blob_hash,
                     size_bytes: raw.len() as u64,
-                    flags: MessageFlags::SEEN,
+                    flags,
                     stream_category: StreamCategory::All,
-                    sender_decision: SenderDecision::Allowed,
-                    attachments: Vec::new(),
+                    sender_decision,
+                    attachments,
                 };
-                if b.pool
-                    .upsert_message_with_labels(
-                        &msg,
-                        &[MailboxLink {
+
+                // Enforce Sender Gate blocklist and AutomationEngine rules on delivery!
+                let mut target_mb = fallback_mb(item.mailbox_role);
+                let mut extra_labels: Vec<MailboxId> = Vec::new();
+                if sender_gate_on && sender_decision == SenderDecision::Blocked {
+                    target_mb = fallback_mb(MailboxRole::Spam);
+                } else {
+                    let eval = engine.evaluate(&msg);
+                    if let Some(cat) = eval.stream_category {
+                        msg.stream_category = cat;
+                    }
+                    msg.flags.insert(eval.flags_to_add);
+                    msg.flags.remove(eval.flags_to_remove);
+                    if let Some(dec) = eval.sender_decision {
+                        msg.sender_decision = dec;
+                        if sender_gate_on && dec == SenderDecision::Blocked {
+                            target_mb = fallback_mb(MailboxRole::Spam);
+                        }
+                    }
+                    if let Some(rule_mb_id) = eval.move_target {
+                        target_mb = rule_mb_id;
+                    }
+                    extra_labels = eval.add_labels;
+                }
+
+                let mut links = vec![MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: target_mb.clone(),
+                    remote_uid: item.remote_uid.and_then(|u| u32::try_from(u).ok()),
+                    mod_seq: None,
+                }];
+                for lbl_mb in extra_labels {
+                    if lbl_mb != target_mb {
+                        links.push(MailboxLink {
                             message_id: msg.id.clone(),
-                            mailbox_id: inbox_id.clone(),
+                            mailbox_id: lbl_mb,
                             remote_uid: None,
                             mod_seq: None,
-                        }],
-                    )
-                    .is_ok()
-                {
+                        });
+                    }
+                }
+                if b.pool.upsert_message_with_labels(&msg, &links).is_ok() {
                     b.index_message_if_search_loaded(&msg, false);
-                    b.raw_messages.borrow_mut().insert(tid, raw.clone());
+                    b.raw_messages.borrow_mut().insert(msg.id, raw.clone());
                     imported += 1;
                 }
             }
@@ -4644,6 +5376,12 @@ impl AppStore {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&msg.snippet);
                     let cleaned = strip_quoted_reply_lines(body_src);
+                    let att_names: Vec<SharedString> = msg
+                        .attachments
+                        .iter()
+                        .filter(|a| !a.is_inline)
+                        .map(|a| SharedString::from(a.filename.clone()))
+                        .collect();
                     ConversationMessage {
                         message_id: msg.id,
                         sender_name: sender_name.into(),
@@ -4654,6 +5392,7 @@ impl AppStore {
                         snippet: msg.snippet.into(),
                         is_latest: idx + 1 == total,
                         rendered_body_summary: cleaned.into(),
+                        attachments: att_names,
                         raw_index: idx,
                     }
                 })
@@ -4686,6 +5425,28 @@ impl AppStore {
         } else {
             format!("Re: {}", row.subject)
         };
+
+        // When an external mail account is connected, route the quick inline reply through the
+        // real Undo-Send Outbox & protocol transport with proper `In-Reply-To` / `References`
+        // headers so it is actually delivered instead of only saved locally.
+        if self.has_connected_external_account() {
+            let reply_id = format!("<{}@ecclesiamail.local>", row.latest_message_id.as_str());
+            batch(|| {
+                self.draft_to.set(row.sender_email.to_string());
+                self.draft_cc.set(String::new());
+                self.draft_bcc.set(String::new());
+                self.draft_subject.set(reply_subject.clone());
+                self.draft_body.set(trimmed.to_owned());
+                self.draft_in_reply_to.set(Some(reply_id.clone()));
+                self.draft_references.set(vec![reply_id]);
+                self.draft_attachments.set(Vec::new());
+                self.draft_send_later.set(None);
+                self.inline_reply_text.set(String::new());
+            });
+            let _ = self.queue_current_draft_with_undo();
+            return;
+        }
+
         let safe_html_body = trimmed
             .replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -4765,7 +5526,7 @@ impl AppStore {
             }
             let _ = b.pool.upsert_message_with_labels(&msg, &links);
             b.index_message_if_search_loaded(&msg, true);
-            b.raw_messages.borrow_mut().insert(tid.clone(), raw);
+            b.raw_messages.borrow_mut().insert(msg.id, raw);
             b.rendered_cache
                 .borrow_mut()
                 .retain(|(t_key, _), _| t_key != &tid);
