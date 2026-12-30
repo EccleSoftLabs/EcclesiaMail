@@ -2985,7 +2985,8 @@ fn migrate_plaintext_sqlite_to_sqlcipher(
     let escaped_path = tmp_enc.to_string_lossy().replace('\'', "''");
     let key_hex = vault_key.to_hex_zeroizing();
     let attach_sql = Zeroizing::new(format!(
-        "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{key_hex}'\";"
+        "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{}'\";",
+        key_hex.as_str()
     ));
 
     let export_res: Result<(), StoreError> = (|| {
