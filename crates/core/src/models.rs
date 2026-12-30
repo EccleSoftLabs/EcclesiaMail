@@ -1533,6 +1533,151 @@ impl UiMenuAccent {
     }
 }
 
+/// Power-user overrides for `nsh-ui` `theme.json` tokens and main navigation sidebar geometry.
+///
+/// Every `Option<T>` field defaults to `None`, inheriting the active [`UiStyle`] and color theme
+/// until explicitly overridden in Settings -> Advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdvancedThemeOverrides {
+    /// Expanded left navigation sidebar width in logical pixels (`180..=320`, default `244`).
+    pub sidebar_width_px: Option<u16>,
+    /// Vertical gap between rows inside the navigation sidebar in logical pixels (`0..=16`, default `4`).
+    pub sidebar_item_gap_px: Option<u16>,
+    /// Vertical gap between sidebar groups in logical pixels (`4..=28`, default `12`).
+    pub sidebar_section_gap_px: Option<u16>,
+    /// Vertical inner padding of each sidebar navigation row in logical pixels (`2..=14`, default `6`).
+    pub sidebar_row_pad_y_px: Option<u16>,
+    /// Horizontal gap between a sidebar row's icon and its text label in logical pixels (`4..=20`, default `10`).
+    pub sidebar_icon_gap_px: Option<u16>,
+    /// Base `nsh-ui` spacing seed (`spacing`, `2..=6` px).
+    pub spacing_px: Option<u16>,
+    /// Card inner padding (`card-padding`, `8..=28` px).
+    pub card_padding_px: Option<u16>,
+    /// Vertical gap between elements inside a card (`card-gap`, `2..=24` px).
+    pub card_gap_px: Option<u16>,
+    /// Dialog inner padding (`dialog-padding`, `16..=36` px).
+    pub dialog_padding_px: Option<u16>,
+    /// Floating menu padding (`menu-padding`, `2..=12` px).
+    pub menu_padding_px: Option<u16>,
+    /// Medium button horizontal padding (`button-padding-x-md`, `8..=24` px).
+    pub button_padding_x_px: Option<u16>,
+    /// Tabs list track padding (`tabs-list-padding`, `0..=8` px).
+    pub tabs_list_padding_px: Option<u16>,
+    /// Hairline border width stored in tenths of a pixel (`border-width`, e.g. `10` = `1px`, `15` = `1.5px`).
+    pub border_width_tenths: Option<u8>,
+    /// Card elevation shadow level (`card-shadow`, `0..=4`).
+    pub card_shadow: Option<u8>,
+    /// Floating menu and popover shadow level (`popover-shadow`, `0..=4`).
+    pub popover_shadow: Option<u8>,
+    /// Input and outline control shadow level (`input-shadow` and `button-outline-shadow`, `0..=1`).
+    pub input_shadow: Option<u8>,
+    /// Optional card border override (`false` = borderless `transparent`, `true` = `var(--border)`).
+    pub card_border_visible: Option<bool>,
+    /// Keyboard focus ring width (`ring-width`, `1..=4` px).
+    pub ring_width_px: Option<u8>,
+    /// Vector icon stroke width in hundredths (`icon-stroke-width`, e.g. `150` = `1.5`).
+    pub icon_stroke_hundredths: Option<u16>,
+    /// Base control text size (`text-control`, `12..=16` px).
+    pub text_control_px: Option<u16>,
+    /// Card title font size (`card-title-font-size`, `14..=24` px).
+    pub card_title_font_size_px: Option<u16>,
+    /// Dialog title font size (`dialog-title-font-size`, `16..=28` px).
+    pub dialog_title_font_size_px: Option<u16>,
+    /// Button label font weight (`button-font-weight`, `400`, `500`, or `600`).
+    pub button_font_weight: Option<u16>,
+    /// Base transition duration in milliseconds (`duration`, `0..=300`).
+    pub duration_ms: Option<u16>,
+    /// Active press scale in hundredths (`scale-active`, e.g. `100` = `1`, `97` = `0.97`).
+    pub scale_active_hundredths: Option<u16>,
+    /// Tooltip hover delay in milliseconds (`tooltip-delay`, `0..=600`).
+    pub tooltip_delay_ms: Option<u16>,
+    /// Whether menu items show leading icons (`menu-item-icon-visible`).
+    pub menu_item_icon_visible: Option<bool>,
+    /// Whether menus draw separators between groups (`menu-group-separator-visible`).
+    pub menu_group_separator_visible: Option<bool>,
+    /// Whether menu items show keyboard shortcut hints (`menu-shortcut-visible`).
+    pub menu_shortcut_visible: Option<bool>,
+    /// Whether text inputs show an inline clear button (`input-clear-button-visible`).
+    pub input_clear_button_visible: Option<bool>,
+    /// Whether link buttons underline on hover (`link-hover-underline`).
+    pub link_hover_underline: Option<bool>,
+    /// Whether data tables show alternating row stripes (`table-row-stripe-visible`).
+    pub table_row_stripe_visible: Option<bool>,
+    /// Toast notification anchor position (`toast-placement`, `0..=5`).
+    pub toast_placement: Option<u8>,
+}
+
+impl AdvancedThemeOverrides {
+    /// Returns `true` when no custom overrides are set.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.sidebar_width_px.is_none()
+            && self.sidebar_item_gap_px.is_none()
+            && self.sidebar_section_gap_px.is_none()
+            && self.sidebar_row_pad_y_px.is_none()
+            && self.sidebar_icon_gap_px.is_none()
+            && self.spacing_px.is_none()
+            && self.card_padding_px.is_none()
+            && self.card_gap_px.is_none()
+            && self.dialog_padding_px.is_none()
+            && self.menu_padding_px.is_none()
+            && self.button_padding_x_px.is_none()
+            && self.tabs_list_padding_px.is_none()
+            && self.border_width_tenths.is_none()
+            && self.card_shadow.is_none()
+            && self.popover_shadow.is_none()
+            && self.input_shadow.is_none()
+            && self.card_border_visible.is_none()
+            && self.ring_width_px.is_none()
+            && self.icon_stroke_hundredths.is_none()
+            && self.text_control_px.is_none()
+            && self.card_title_font_size_px.is_none()
+            && self.dialog_title_font_size_px.is_none()
+            && self.button_font_weight.is_none()
+            && self.duration_ms.is_none()
+            && self.scale_active_hundredths.is_none()
+            && self.tooltip_delay_ms.is_none()
+            && self.menu_item_icon_visible.is_none()
+            && self.menu_group_separator_visible.is_none()
+            && self.menu_shortcut_visible.is_none()
+            && self.input_clear_button_visible.is_none()
+            && self.link_hover_underline.is_none()
+            && self.table_row_stripe_visible.is_none()
+            && self.toast_placement.is_none()
+    }
+
+    /// Effective expanded sidebar width in logical points (`180.0..=320.0`, default `244.0`).
+    #[must_use]
+    pub fn effective_sidebar_width(&self) -> f32 {
+        f32::from(self.sidebar_width_px.unwrap_or(244).clamp(180, 320))
+    }
+
+    /// Effective vertical gap between sidebar navigation rows (`0.0..=16.0`, default `4.0`).
+    #[must_use]
+    pub fn effective_sidebar_item_gap(&self) -> f32 {
+        f32::from(self.sidebar_item_gap_px.unwrap_or(4).clamp(0, 16))
+    }
+
+    /// Effective vertical gap between sidebar groups (`4.0..=28.0`, default `12.0`).
+    #[must_use]
+    pub fn effective_sidebar_section_gap(&self) -> f32 {
+        f32::from(self.sidebar_section_gap_px.unwrap_or(12).clamp(4, 28))
+    }
+
+    /// Effective vertical padding inside each sidebar row (`2.0..=14.0`, default `6.0`).
+    #[must_use]
+    pub fn effective_sidebar_row_pad_y(&self) -> f32 {
+        f32::from(self.sidebar_row_pad_y_px.unwrap_or(6).clamp(2, 14))
+    }
+
+    /// Effective horizontal gap between sidebar icon and text label (`4.0..=20.0`, default `10.0`).
+    #[must_use]
+    pub fn effective_sidebar_icon_gap(&self) -> f32 {
+        f32::from(self.sidebar_icon_gap_px.unwrap_or(10).clamp(4, 20))
+    }
+}
+
 #[cfg(test)]
 mod app_icon_style_tests {
     use std::collections::HashSet;

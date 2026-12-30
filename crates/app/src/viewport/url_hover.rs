@@ -12,8 +12,9 @@ use nsh_core::prelude::*;
 use crate::state::AppStore;
 use crate::theme::success;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_badge, ui_button, ui_icon_button, ui_separator,
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
+    dialog_close_button, dialog_header, dismissible_dialog, icon, ui_badge, ui_button,
+    ui_icon_button, ui_separator,
 };
 
 /// Plain-language explanation showing both the visible domain and real Punycode destination so
@@ -293,9 +294,8 @@ pub fn phishing_confirm_modal(store: AppStore) -> impl IntoElement {
                     view()
                         .test_id("phishing-confirm-modal")
                         .w(px(500.0))
-                        .p_5()
-                        .gap_3()
-                        .child(
+                        .child(dialog_close_button(close))
+                        .child(dialog_header(
                             view()
                                 .flex_row()
                                 .items_center()
@@ -308,105 +308,113 @@ pub fn phishing_confirm_modal(store: AppStore) -> impl IntoElement {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().destructive),
                                 ),
-                        )
-                        .child(
-                            text(move || {
-                                store
-                                    .pending_phish_confirm
-                                    .get()
-                                    .map(|u| {
-                                        let host = u
-                                            .alert
-                                            .as_ref()
-                                            .map(|a| a.raw_host.as_str())
-                                            .unwrap_or(u.url.as_ref());
-                                        t!(
-                                            "url_hover.phish_confirm_body",
-                                            url = u.url.as_ref(),
-                                            host = host
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .text_sm()
-                            .text_color(move || theme().popover_foreground),
-                        )
-                        .child(when(
-                            move || {
-                                store.pending_phish_confirm.with(|opt| {
-                                    opt.as_ref().and_then(|u| u.alert.as_ref()).is_some()
-                                })
-                            },
-                            move || {
-                                view()
-                                    .p_3()
-                                    .gap_1()
-                                    .rounded(px(8.0))
-                                    .bg(move || theme().muted)
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .child(
-                                        text(move || {
-                                            store
-                                                .pending_phish_confirm
-                                                .get()
-                                                .and_then(|u| u.alert)
-                                                .map(|a| {
-                                                    t!(
-                                                        "shield.homograph_warning",
-                                                        domain = a.raw_host.as_str()
-                                                    )
-                                                })
-                                                .unwrap_or_default()
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().destructive),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            store
-                                                .pending_phish_confirm
-                                                .get()
-                                                .and_then(|u| u.alert)
-                                                .map(|a| homograph_plain_explanation(&a))
-                                                .unwrap_or_default()
-                                        })
-                                        .text_xs()
-                                        .text_color(move || theme().foreground),
-                                    )
-                            },
                         ))
                         .child(ui_separator())
                         .child(
-                            view()
-                                .flex_row()
-                                .justify_end()
-                                .gap_2()
-                                .child(ui_button(
-                                    move || SharedString::from(t!("viewport.close")),
-                                    ButtonVariant::Primary,
-                                    ControlSize::Sm,
-                                    None,
-                                    close,
-                                ))
-                                .child(ui_button(
-                                    move || SharedString::from(t!("url_hover.phish_proceed")),
-                                    ButtonVariant::Danger,
-                                    ControlSize::Sm,
-                                    Some(UiIcon::ExternalLink),
+                            dialog_body()
+                                .gap_3()
+                                .child(
+                                    text(move || {
+                                        store
+                                            .pending_phish_confirm
+                                            .get()
+                                            .map(|u| {
+                                                let host = u
+                                                    .alert
+                                                    .as_ref()
+                                                    .map(|a| a.raw_host.as_str())
+                                                    .unwrap_or(u.url.as_ref());
+                                                t!(
+                                                    "url_hover.phish_confirm_body",
+                                                    url = u.url.as_ref(),
+                                                    host = host
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                                )
+                                .child(when(
                                     move || {
-                                        if let Some(u) = store.pending_phish_confirm.get_untracked()
-                                            && is_safe_launch_url(&u.url)
-                                        {
-                                            let url = u.url.to_string();
-                                            spawn(async move {
-                                                let _ = open_url(url).await;
-                                            });
-                                        }
-                                        close();
+                                        store.pending_phish_confirm.with(|opt| {
+                                            opt.as_ref().and_then(|u| u.alert.as_ref()).is_some()
+                                        })
                                     },
-                                )),
+                                    move || {
+                                        view()
+                                            .p_3()
+                                            .gap_1()
+                                            .rounded(px(8.0))
+                                            .bg(move || theme().muted)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .child(
+                                                text(move || {
+                                                    store
+                                                        .pending_phish_confirm
+                                                        .get()
+                                                        .and_then(|u| u.alert)
+                                                        .map(|a| {
+                                                            t!(
+                                                                "shield.homograph_warning",
+                                                                domain = a.raw_host.as_str()
+                                                            )
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().destructive),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    store
+                                                        .pending_phish_confirm
+                                                        .get()
+                                                        .and_then(|u| u.alert)
+                                                        .map(|a| homograph_plain_explanation(&a))
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_xs()
+                                                .text_color(move || theme().foreground),
+                                            )
+                                    },
+                                ))
+                                .child(ui_separator())
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("viewport.close")),
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            None,
+                                            close,
+                                        ))
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!("url_hover.phish_proceed"))
+                                            },
+                                            ButtonVariant::Danger,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::ExternalLink),
+                                            move || {
+                                                if let Some(u) =
+                                                    store.pending_phish_confirm.get_untracked()
+                                                    && is_safe_launch_url(&u.url)
+                                                {
+                                                    let url = u.url.to_string();
+                                                    spawn(async move {
+                                                        let _ = open_url(url).await;
+                                                    });
+                                                }
+                                                close();
+                                            },
+                                        )),
+                                ),
                         ),
                 ),
             )

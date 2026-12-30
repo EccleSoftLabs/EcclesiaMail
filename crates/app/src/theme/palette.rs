@@ -301,6 +301,7 @@ fn oklch(l: f32, c: f32, h: f32) -> String {
 
 /// Builds a compiled NSH [`Theme`] and any ignored keys from a TOML palette source using
 /// baseline library geometry.
+#[cfg(test)]
 pub(crate) fn build(source: &str, contrast: Contrast) -> Result<(Theme, Vec<String>), String> {
     let file = parse(source)?;
     let side = |side: Side| {
@@ -324,18 +325,20 @@ pub(crate) fn build(source: &str, contrast: Contrast) -> Result<(Theme, Vec<Stri
     Theme::from_json_lenient(&css_vars.to_string()).map_err(|err| err.to_string())
 }
 
-/// Builds a compiled NSH [`Theme`] combining a TOML color palette with an `nsh-ui` [`LookConfig`]
-/// (style preset, corner radius, control density, menu surface, and menu accent).
-pub(crate) fn build_with_look(
+/// Builds a pretty-printed `theme.json` document combining a TOML color palette with an `nsh-ui`
+/// [`LookConfig`] (style preset, corner radius, control density, menu surface, accent, and
+/// advanced token overrides).
+pub(crate) fn build_theme_json(
+    name: &str,
     source: &str,
     contrast: Contrast,
     look: LookConfig,
-) -> Result<(Theme, Vec<String>), String> {
+) -> Result<String, String> {
     let file = parse(source)?;
     let side = |side: Side| {
         let mut tokens: Map<String, Value> = palette_tokens(file.hues, contrast, side)
             .into_iter()
-            .map(|(name, css)| (name.to_owned(), Value::String(css)))
+            .map(|(token_name, css)| (token_name.to_owned(), Value::String(css)))
             .collect();
         for (c, s, overrides) in &file.overrides {
             if (*c, *s) == (contrast, side) {
@@ -355,11 +358,23 @@ pub(crate) fn build_with_look(
         &mut dark_vars,
     );
     let css_vars = json!({
+        "name": name,
         "cssVars": {
             "theme": Value::Object(theme_vars),
             "light": Value::Object(light_vars),
             "dark": Value::Object(dark_vars),
         }
     });
-    Theme::from_json_lenient(&css_vars.to_string()).map_err(|err| err.to_string())
+    serde_json::to_string_pretty(&css_vars).map_err(|err| err.to_string())
+}
+
+/// Builds a compiled NSH [`Theme`] combining a TOML color palette with an `nsh-ui` [`LookConfig`]
+/// (style preset, corner radius, control density, menu surface, and menu accent).
+pub(crate) fn build_with_look(
+    source: &str,
+    contrast: Contrast,
+    look: LookConfig,
+) -> Result<(Theme, Vec<String>), String> {
+    let json_text = build_theme_json("ecclesiamail", source, contrast, look)?;
+    Theme::from_json_lenient(&json_text).map_err(|err| err.to_string())
 }

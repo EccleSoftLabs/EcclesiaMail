@@ -6,17 +6,38 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-use nsh_base::{CommandElement, dialog, theme};
+use nsh_base::{CommandElement, button, dialog, theme};
+use nsh_core::element::{ImageSrc, svg};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
-use nsh_ui::components::dialog::{
-    DIALOG, DIALOG_BORDER, DIALOG_FOREGROUND, DIALOG_RADIUS, DIALOG_SHADOW,
-};
+use nsh_ui::components::dialog::{DIALOG, DIALOG_BORDER, DIALOG_FOREGROUND, DIALOG_SHADOW};
 use nsh_ui::foundation::shadow as nsh_shadow;
 use nsh_ui::theme::{semantic::BORDER_WIDTH, theme as nsh_ui_theme};
 
 use crate::i18n::current_direction;
+use crate::ui::overlays::ui_tooltip;
+
+/// Outer corner radius of pop-up dialogs (`17px`), concentrically matched to the `22px`
+/// (`r = 11px`) circular close button at `6px` uniform corner gap (`11 + 6 = 17px`).
+pub const DIALOG_CORNER_RADIUS: f32 = 17.0;
+
+/// Visible diameter of the circular top-right dialog close button (`22px`, radius `11px`).
+pub const DIALOG_CLOSE_DIAMETER: f32 = 22.0;
+
+/// Uniform gap (`6px`) between the circular close button and the pop-up's top, right, and 45 deg
+/// corner edges (`r = 11px + gap = 6px => R = 17px`).
+pub const DIALOG_CORNER_GAP: f32 = 6.0;
+
+/// Header vertical padding (`7px` top / `7px` bottom; combined with `34px` minimum height).
+pub const DIALOG_HEADER_PAD_Y: f32 = 7.0;
+
+/// Body horizontal padding (`13px`) shared across dialog headers and bodies.
+pub const DIALOG_BODY_PAD_X: f32 = 13.0;
+
+/// Body vertical padding (`8px` top, `10px` bottom for balanced optical grounding).
+pub const DIALOG_BODY_PAD_Y: f32 = 8.0;
 
 /// Top offset for the centered command palette (`72px` from window top).
 pub const PALETTE_TOP_OFFSET: Points = px(72.0);
@@ -54,8 +75,8 @@ pub fn style_command(list: CommandElement) -> CommandElement {
         )
         .w(PALETTE_WIDTH)
         .bg(move || t.color(DIALOG))
-        .rounded(move || t.length(DIALOG_RADIUS))
-        .border_curve(BorderCurve::Continuous)
+        .rounded(px(DIALOG_CORNER_RADIUS))
+        .border_curve(BorderCurve::Circular)
         .border(move || t.length(BORDER_WIDTH))
         .border_color(move || t.color(DIALOG_BORDER))
         .style_with(move |s| {
@@ -66,17 +87,19 @@ pub fn style_command(list: CommandElement) -> CommandElement {
         })
 }
 
-/// Wraps modal card content inside EcclesiaMail's elevated dialog frame driven by `nsh-ui`'s
-/// `dialog-*` tokens (`dialog-radius`, `dialog-border`, `dialog-shadow`).
+/// Wraps modal card content inside EcclesiaMail's elevated dialog frame with exact `17px`
+/// circular outer corner radius (concentric with the `22px` close circle at `6px` gap) and
+/// `nsh-ui`'s `dialog-*` surface/border/shadow tokens.
 #[must_use]
 pub fn dialog_card(content: View) -> View {
     let t = nsh_ui_theme();
     content
+        .relative()
         .overflow_hidden()
         .bg(move || t.color(DIALOG))
         .text_color(move || t.color(DIALOG_FOREGROUND))
-        .rounded(move || t.length(DIALOG_RADIUS))
-        .border_curve(BorderCurve::Continuous)
+        .rounded(px(DIALOG_CORNER_RADIUS))
+        .border_curve(BorderCurve::Circular)
         .border(move || t.length(BORDER_WIDTH))
         .border_color(move || t.color(DIALOG_BORDER))
         .style_with(move |s| {
@@ -85,6 +108,92 @@ pub fn dialog_card(content: View) -> View {
                 nsh_shadow::level(t.number(DIALOG_SHADOW)),
             ))
         })
+}
+
+fn dialog_close_x_source() -> ImageSrc {
+    static X_MARK: OnceLock<ImageSrc> = OnceLock::new();
+    X_MARK
+        .get_or_init(|| {
+            ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5 17.5 17.5"/><path d="M17.5 6.5 6.5 17.5"/></svg>"#,
+            )
+        })
+        .clone()
+}
+
+/// Circular `22px` (`r = 11px`) close button matching EcclesiaMail's concentric dialog frame,
+/// with a `4px` expanded pointer target (`30x30px` click area) and zero outer visual margin.
+pub fn dialog_close_inline_button(on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .test_id("dialog-close-btn")
+        .w(px(DIALOG_CLOSE_DIAMETER))
+        .h(px(DIALOG_CLOSE_DIAMETER))
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .hit_slop(EdgeInsets::all(px(4.0)))
+        .bg(move || theme().muted_foreground.opacity(0.14))
+        .border_1()
+        .border_color(move || theme().muted_foreground.opacity(0.55))
+        .hover(|s| {
+            s.bg(move || theme().accent)
+                .border_color(move || theme().foreground.opacity(0.45))
+        })
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .accessibility_label(move || Some(SharedString::from(t!("viewport.close"))))
+        .tooltip(ui_tooltip(move || SharedString::from(t!("viewport.close"))))
+        .on_press(on_press)
+        .child(
+            svg(dialog_close_x_source())
+                .w(px(11.0))
+                .h(px(11.0))
+                .flex_shrink(0.0)
+                .text_color(move || theme().muted_foreground)
+                .accessibility_elements_hidden(true),
+        )
+}
+
+/// Corner-pinned circular `22px` (`r = 11px`) close button anchored at exact `top: 6px, end: 6px`
+/// inside any `dialog_card(...)` (`17px` outer corner radius => exact concentric arc match).
+pub fn dialog_close_button(on_press: impl Fn() + 'static) -> View {
+    view()
+        .absolute()
+        .top(px(DIALOG_CORNER_GAP))
+        .end(px(DIALOG_CORNER_GAP))
+        .z_index(15)
+        .child(dialog_close_inline_button(on_press))
+}
+
+/// Compact full-width dialog header strip (`min-h: 34px`, `py: 7px`, `ps: 13px`, `pe: 40px`)
+/// reserving exact clearance for [`dialog_close_button`] without adding dead top margin.
+#[must_use]
+pub fn dialog_header(leading: impl IntoElement) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(DIALOG_CLOSE_DIAMETER + DIALOG_CORNER_GAP * 2.0))
+        .ps(px(DIALOG_BODY_PAD_X))
+        .pe(px(DIALOG_CLOSE_DIAMETER + DIALOG_CORNER_GAP + 12.0))
+        .py(px(DIALOG_HEADER_PAD_Y))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(leading)
+}
+
+/// Standard dialog body container (`px: 13px`, `pt: 8px`, `pb: 10px`) placed directly below the
+/// edge-to-edge header separator.
+#[must_use]
+pub fn dialog_body() -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(DIALOG_BODY_PAD_X))
+        .pt(px(DIALOG_BODY_PAD_Y))
+        .pb(px(DIALOG_BODY_PAD_Y + 2.0))
 }
 
 /// Where an in-window modal card sits inside the window.

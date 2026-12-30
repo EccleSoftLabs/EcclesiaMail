@@ -271,6 +271,19 @@ pub fn tokens_for_choice(choice: ThemeChoice) -> Tokens {
     theme_of_with_look(choice.family, choice.contrast, choice.look).into_tokens()
 }
 
+/// Exports the active [`ThemeChoice`] (including style preset, palette, and Advanced overrides)
+/// as a formatted `nsh-ui` `theme.json` document.
+#[must_use]
+pub fn export_theme_json(choice: ThemeChoice) -> String {
+    palette::build_theme_json(
+        choice.family.id,
+        choice.family.source,
+        choice.contrast,
+        choice.look,
+    )
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// Applies `choice` immediately to the running NSH surface with zero restart.
 pub fn apply_choice(choice: ThemeChoice) {
     set_tokens(tokens_for_choice(choice));
@@ -646,5 +659,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn all_advanced_theme_overrides_parse_without_ignored_tokens() {
+        use ecclesiamail_core::AdvancedThemeOverrides;
+
+        let advanced = AdvancedThemeOverrides {
+            sidebar_width_px: Some(260),
+            sidebar_item_gap_px: Some(6),
+            sidebar_section_gap_px: Some(16),
+            sidebar_row_pad_y_px: Some(8),
+            sidebar_icon_gap_px: Some(12),
+            spacing_px: Some(4),
+            card_padding_px: Some(16),
+            card_gap_px: Some(8),
+            dialog_padding_px: Some(24),
+            menu_padding_px: Some(6),
+            button_padding_x_px: Some(14),
+            tabs_list_padding_px: Some(3),
+            border_width_tenths: Some(15),
+            card_shadow: Some(2),
+            popover_shadow: Some(3),
+            input_shadow: Some(1),
+            card_border_visible: Some(true),
+            ring_width_px: Some(2),
+            icon_stroke_hundredths: Some(175),
+            text_control_px: Some(13),
+            card_title_font_size_px: Some(18),
+            dialog_title_font_size_px: Some(20),
+            button_font_weight: Some(500),
+            duration_ms: Some(120),
+            scale_active_hundredths: Some(98),
+            tooltip_delay_ms: Some(200),
+            menu_item_icon_visible: Some(true),
+            menu_group_separator_visible: Some(true),
+            menu_shortcut_visible: Some(false),
+            input_clear_button_visible: Some(true),
+            link_hover_underline: Some(false),
+            table_row_stripe_visible: Some(true),
+            toast_placement: Some(2),
+        };
+        let look = LookConfig {
+            advanced,
+            ..LookConfig::default()
+        };
+        let (_theme, ignored) =
+            palette::build_with_look(FAMILIES[0].source, Contrast::Standard, look)
+                .expect("advanced overrides build");
+        assert!(ignored.is_empty(), "ignored tokens: {ignored:?}");
+        let exported = export_theme_json(ThemeChoice {
+            look,
+            ..ThemeChoice::default()
+        });
+        assert!(exported.contains("\"card-padding\": \"16px\""));
+        assert!(exported.contains("\"toast-placement\": \"2\""));
     }
 }

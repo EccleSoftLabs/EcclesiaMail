@@ -16,9 +16,9 @@ use nsh_ui::{
 use crate::app_icon::preview_data_uri;
 use crate::state::AppStore;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_alert, ui_badge, ui_button, ui_card, ui_icon_button, ui_progress,
-    ui_section_header, ui_separator, ui_spinner,
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
+    dialog_close_button, dialog_header, dismissible_dialog, icon, ui_alert, ui_badge, ui_button,
+    ui_card, ui_inline_arrow, ui_progress, ui_section_header, ui_separator, ui_spinner,
 };
 use crate::updater::{
     AboutCheckOutcome, AboutUpdateCheck, CURRENT_RELEASE_DATE, CURRENT_VERSION,
@@ -571,6 +571,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                             .clone()
                             .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
                         let ver_for_skip = ver.clone();
+                        let ver_transition = ver.clone();
                         let release_url = snap.release_url.to_string();
                         let progress_pct = snap.progress_percent().unwrap_or(0.0);
                         let is_downloading = snap.phase == UpdatePhase::Downloading;
@@ -638,6 +639,32 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                     version = ver.as_ref()
                                                 )
                                             })))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        text(format!("v{CURRENT_VERSION}"))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .tabular_nums()
+                                                            .text_color(move || theme().primary),
+                                                    )
+                                                    .child(ui_inline_arrow(14.0, move || {
+                                                        theme().primary
+                                                    }))
+                                                    .child(
+                                                        text(format!(
+                                                            "v{}",
+                                                            ver_transition.as_ref()
+                                                        ))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .tabular_nums()
+                                                        .text_color(move || theme().primary),
+                                                    ),
+                                            )
                                             .children(release_date.map(|date| {
                                                 ui_badge(
                                                     move || {
@@ -830,34 +857,19 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
         dialog_card(
             view()
                 .test_id("software-update-dialog")
-                .w(px(520.0))
+                .w(px(540.0))
                 .max_h(px(560.0))
                 .min_h(px(0.0))
-                .p_5()
-                .gap_4()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            text(move || t!("updates.dialog_title"))
-                                .role(AccessibilityRole::Header)
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().popover_foreground),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
-                            || false,
-                            close,
-                        )),
-                )
+                .child(dialog_close_button(close))
+                .child(dialog_header(
+                    text(move || t!("updates.dialog_title"))
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground),
+                ))
                 .child(ui_separator())
-                .child(dynamic(move || {
+                .child(dialog_body().child(dynamic(move || {
                     let snap = store.update_state.get();
                     match snap.phase {
                         UpdatePhase::Checking => view()
@@ -923,17 +935,27 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            text(move || {
-                                                t!(
-                                                    "updates.version_transition",
-                                                    current = CURRENT_VERSION,
-                                                    next = ver.as_ref()
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    text(format!("v{CURRENT_VERSION}"))
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .tabular_nums()
+                                                        .text_color(move || theme().primary),
                                                 )
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .tabular_nums()
-                                            .text_color(move || theme().primary),
+                                                .child(ui_inline_arrow(15.0, move || {
+                                                    theme().primary
+                                                }))
+                                                .child(
+                                                    text(move || format!("v{}", ver.as_ref()))
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .tabular_nums()
+                                                        .text_color(move || theme().primary),
+                                                ),
                                         )
                                         .children(release_date.map(|date| {
                                             ui_badge(
@@ -1306,7 +1328,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                             )))
                             .into_element(),
                     }
-                })),
+                }))),
         ),
     )
 }
@@ -1840,13 +1862,43 @@ fn whats_new_release_card(
                         .bg(move || theme().primary)
                         .accessibility_elements_hidden(true),
                 )
-                .child(
-                    text(move || t!(key))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .text_color(move || theme().popover_foreground),
-                )
+                .child(dynamic(move || {
+                    let raw = t!(key);
+                    let sep = if raw.contains(" \u{2192} ") {
+                        Some(" \u{2192} ")
+                    } else if raw.contains(" \u{2190} ") {
+                        Some(" \u{2190} ")
+                    } else {
+                        None
+                    };
+                    if let Some(delim) = sep {
+                        let mut row = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1();
+                        for (idx, part) in raw.split(delim).enumerate() {
+                            if idx > 0 {
+                                row = row.child(ui_inline_arrow(12.0, move || theme().primary));
+                            }
+                            row = row.child(
+                                text(part.to_owned())
+                                    .text_xs()
+                                    .text_color(move || theme().popover_foreground),
+                            );
+                        }
+                        row.into_element()
+                    } else {
+                        text(raw)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(move || theme().popover_foreground)
+                            .into_element()
+                    }
+                }))
         })))
 }
 
@@ -1884,140 +1936,146 @@ fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>
                 .w(px(640.0))
                 .max_h(px(540.0))
                 .min_h(px(0.0))
-                .p_5()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            text(title)
-                                .role(AccessibilityRole::Header)
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().popover_foreground),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
-                            || false,
-                            close,
-                        )),
-                )
+                .child(dialog_close_button(close))
+                .child(dialog_header(
+                    text(title)
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground),
+                ))
                 .child(ui_separator())
-                .child(if matches!(kind, AboutDialog::WhatsNew) {
-                    scroll()
+                .child(
+                    dialog_body()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(
-                            view()
-                                .gap_3()
-                                .children(remote_notes.map(|(ver, rel_date, notes)| {
-                                    view()
-                                        .p_3()
-                                        .gap_2()
-                                        .rounded(px(12.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(move || theme().primary.opacity(0.08))
-                                        .border_1()
-                                        .border_color(move || theme().primary.opacity(0.45))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    text(move || {
-                                                        t!(
-                                                            "updates.available_title",
-                                                            version = ver.as_ref()
-                                                        )
-                                                    })
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(move || theme().primary),
-                                                )
-                                                .children(rel_date.map(|d| {
-                                                    ui_badge(
-                                                        move || d.clone(),
-                                                        BadgeTone::Primary,
-                                                        None,
-                                                    )
-                                                })),
-                                        )
-                                        .child(
-                                            text(notes)
-                                                .selectable(true)
-                                                .text_xs()
-                                                .text_color(move || theme().popover_foreground),
-                                        )
-                                }))
-                                .child(whats_new_release_card(
-                                    "about.whats_new_v021_title",
-                                    "about.whats_new_v021_date",
-                                    true,
-                                    &[
-                                        "about.whats_new_v021_item_1",
-                                        "about.whats_new_v021_item_2",
-                                        "about.whats_new_v021_item_3",
-                                    ],
-                                ))
-                                .child(whats_new_release_card(
-                                    "about.whats_new_v020_title",
-                                    "about.whats_new_v020_date",
-                                    false,
-                                    &[
-                                        "about.whats_new_v020_item_1",
-                                        "about.whats_new_v020_item_2",
-                                        "about.whats_new_v020_item_3",
-                                    ],
-                                ))
-                                .child(whats_new_release_card(
-                                    "about.whats_new_v010_title",
-                                    "about.whats_new_v010_date",
-                                    false,
-                                    &[
-                                        "about.whats_new_v010_item_1",
-                                        "about.whats_new_v010_item_2",
-                                        "about.whats_new_v010_item_3",
-                                        "about.whats_new_v010_item_4",
-                                    ],
-                                )),
-                        )
-                        .into_element()
-                } else {
-                    scroll()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(
-                            text(body)
-                                .selectable(true)
-                                .text_xs()
-                                .font_family("JetBrains Mono, Consolas, monospace")
-                                .text_color(move || theme().popover_foreground),
-                        )
-                        .into_element()
-                })
-                .children(matches!(kind, AboutDialog::WhatsNew).then(|| {
-                    view()
-                        .pt_1()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
                         .gap_2()
-                        .child(ui_button(
-                            move || SharedString::from(t!("about.whats_new_full_changelog")),
-                            ButtonVariant::Outline,
-                            ControlSize::Sm,
-                            Some(UiIcon::ExternalLink),
-                            move || open_external_url(GITHUB_RELEASES_URL),
-                        ))
-                })),
+                        .child(if matches!(kind, AboutDialog::WhatsNew) {
+                            scroll()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .child(
+                                    view()
+                                        .gap_3()
+                                        .children(remote_notes.map(|(ver, rel_date, notes)| {
+                                            view()
+                                                .p_3()
+                                                .gap_2()
+                                                .rounded(px(12.0))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .bg(move || theme().primary.opacity(0.08))
+                                                .border_1()
+                                                .border_color(move || theme().primary.opacity(0.45))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(move || {
+                                                                t!(
+                                                                    "updates.available_title",
+                                                                    version = ver.as_ref()
+                                                                )
+                                                            })
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || theme().primary),
+                                                        )
+                                                        .children(rel_date.map(|d| {
+                                                            ui_badge(
+                                                                move || d.clone(),
+                                                                BadgeTone::Primary,
+                                                                None,
+                                                            )
+                                                        })),
+                                                )
+                                                .child(
+                                                    text(notes)
+                                                        .selectable(true)
+                                                        .text_xs()
+                                                        .text_color(move || {
+                                                            theme().popover_foreground
+                                                        }),
+                                                )
+                                        }))
+                                        .child(whats_new_release_card(
+                                            "about.whats_new_v030_title",
+                                            "about.whats_new_v030_date",
+                                            true,
+                                            &[
+                                                "about.whats_new_v030_item_1",
+                                                "about.whats_new_v030_item_2",
+                                                "about.whats_new_v030_item_3",
+                                                "about.whats_new_v030_item_4",
+                                            ],
+                                        ))
+                                        .child(whats_new_release_card(
+                                            "about.whats_new_v021_title",
+                                            "about.whats_new_v021_date",
+                                            false,
+                                            &[
+                                                "about.whats_new_v021_item_1",
+                                                "about.whats_new_v021_item_2",
+                                                "about.whats_new_v021_item_3",
+                                            ],
+                                        ))
+                                        .child(whats_new_release_card(
+                                            "about.whats_new_v020_title",
+                                            "about.whats_new_v020_date",
+                                            false,
+                                            &[
+                                                "about.whats_new_v020_item_1",
+                                                "about.whats_new_v020_item_2",
+                                                "about.whats_new_v020_item_3",
+                                            ],
+                                        ))
+                                        .child(whats_new_release_card(
+                                            "about.whats_new_v010_title",
+                                            "about.whats_new_v010_date",
+                                            false,
+                                            &[
+                                                "about.whats_new_v010_item_1",
+                                                "about.whats_new_v010_item_2",
+                                                "about.whats_new_v010_item_3",
+                                                "about.whats_new_v010_item_4",
+                                            ],
+                                        )),
+                                )
+                                .into_element()
+                        } else {
+                            scroll()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .child(
+                                    text(body)
+                                        .selectable(true)
+                                        .text_xs()
+                                        .font_family("JetBrains Mono, Consolas, monospace")
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .into_element()
+                        })
+                        .children(matches!(kind, AboutDialog::WhatsNew).then(|| {
+                            view()
+                                .pt_1()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(ui_button(
+                                    move || {
+                                        SharedString::from(t!("about.whats_new_full_changelog"))
+                                    },
+                                    ButtonVariant::Outline,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::ExternalLink),
+                                    move || open_external_url(GITHUB_RELEASES_URL),
+                                ))
+                        })),
+                ),
         ),
     )
 }

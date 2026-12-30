@@ -16,10 +16,10 @@ use nsh_core::prelude::*;
 use crate::state::{AppStore, ReaderMode, WorkspaceSection};
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_avatar_tinted, ui_badge, ui_badge_reactive, ui_button, ui_card,
-    ui_empty_state, ui_icon_button, ui_input, ui_kbd, ui_nav_row, ui_section_header, ui_separator,
-    ui_tooltip,
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
+    dialog_close_button, dialog_header, dismissible_dialog, icon, ui_avatar_tinted, ui_badge,
+    ui_badge_reactive, ui_button, ui_card, ui_empty_state, ui_input, ui_kbd, ui_nav_row,
+    ui_section_header, ui_separator, ui_tooltip,
 };
 
 fn sender_initials(name: &str, email: &str) -> SharedString {
@@ -924,85 +924,74 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
                 .w(px(600.0))
                 .max_h(px(540.0))
                 .min_h(px(0.0))
-                .p_5()
-                .gap_3()
-                .child(
+                .child(dialog_close_button(close))
+                .child(dialog_header(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_0p5()
                         .child(
                             view()
-                                .gap_0p5()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(UiIcon::HelpCircle, 17.0, move || theme().primary))
                                 .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(UiIcon::HelpCircle, 17.0, move || {
-                                            theme().primary
-                                        }))
-                                        .child(
-                                            text(move || t!("shortcuts.title"))
-                                                .role(AccessibilityRole::Header)
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().popover_foreground),
-                                        ),
-                                )
-                                .child(
-                                    text(move || t!("shortcuts.subtitle"))
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
+                                    text(move || t!("shortcuts.title"))
+                                        .role(AccessibilityRole::Header)
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
                                 ),
                         )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
-                            || false,
-                            close,
-                        )),
-                )
+                        .child(
+                            text(move || t!("shortcuts.subtitle"))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                ))
                 .child(ui_separator())
                 .child(
-                    scroll()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(view().gap_4().children(groups.iter().map(|&group_key| {
-                            let cmds: Vec<_> = ALL_COMMANDS
-                                .iter()
-                                .copied()
-                                .filter(|c| c.group_key() == group_key)
-                                .collect();
-                            view()
-                                .gap_1p5()
-                                .child(ui_section_header(move || SharedString::from(t!(group_key))))
-                                .children(cmds.into_iter().map(|cmd| {
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .py_1()
-                                        .child(
-                                            text(move || t!(cmd.label_key()))
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .text_sm()
-                                                .text_color(move || theme().popover_foreground),
-                                        )
-                                        .child(when(
-                                            move || !cmd.display_shortcut(store).is_empty(),
-                                            move || {
-                                                ui_kbd(move || {
-                                                    SharedString::from(cmd.display_shortcut(store))
-                                                })
-                                            },
-                                        ))
-                                }))
-                        }))),
+                    dialog_body().flex_1().min_h(px(0.0)).child(
+                        scroll()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(view().gap_4().children(groups.iter().map(|&group_key| {
+                                let cmds: Vec<_> = ALL_COMMANDS
+                                    .iter()
+                                    .copied()
+                                    .filter(|c| c.group_key() == group_key)
+                                    .collect();
+                                view()
+                                    .gap_1p5()
+                                    .child(ui_section_header(move || {
+                                        SharedString::from(t!(group_key))
+                                    }))
+                                    .children(cmds.into_iter().map(|cmd| {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .py_1()
+                                            .child(
+                                                text(move || t!(cmd.label_key()))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_sm()
+                                                    .text_color(move || theme().popover_foreground),
+                                            )
+                                            .child(when(
+                                                move || !cmd.display_shortcut(store).is_empty(),
+                                                move || {
+                                                    ui_kbd(move || {
+                                                        SharedString::from(
+                                                            cmd.display_shortcut(store),
+                                                        )
+                                                    })
+                                                },
+                                            ))
+                                    }))
+                            }))),
+                    ),
                 ),
         ),
     )
@@ -1031,108 +1020,102 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
                 .w(px(420.0))
                 .max_h(px(480.0))
                 .min_h(px(0.0))
-                .p_5()
-                .gap_3()
-                .child(
+                .child(dialog_close_button(close))
+                .child(dialog_header(
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap_2()
+                        .child(icon(UiIcon::Folder, 16.0, move || theme().primary))
+                        .child(
+                            text(move || t!("triage.move_to_title"))
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        ),
+                ))
+                .child(ui_separator())
+                .child(
+                    dialog_body()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .gap_2p5()
+                        .child(
+                            scroll().flex_1().min_h(px(0.0)).child(
+                                view()
+                                    .gap_2()
+                                    .children(standard_targets.iter().map(
+                                        |&(role, ic, label_key)| {
+                                            ui_nav_row(
+                                                ic,
+                                                move || SharedString::from(t!(label_key)),
+                                                || false,
+                                                || None,
+                                                move || {
+                                                    if role == MailboxRole::Spam {
+                                                        store.report_spam_selected();
+                                                    } else {
+                                                        store.move_selected_thread(role);
+                                                    }
+                                                    close();
+                                                },
+                                            )
+                                        },
+                                    ))
+                                    .child(ui_separator())
+                                    .child(ui_section_header(move || {
+                                        SharedString::from(t!("nav.folders"))
+                                    }))
+                                    .child(each(
+                                        store.custom_folders,
+                                        |name| name.clone(),
+                                        move |folder_sig, _| {
+                                            ui_nav_row(
+                                                UiIcon::Folder,
+                                                move || SharedString::from(folder_sig.get()),
+                                                || false,
+                                                || None,
+                                                move || {
+                                                    let target = folder_sig.get_untracked();
+                                                    store.move_selected_to_custom_folder(&target);
+                                                },
+                                            )
+                                        },
+                                    )),
+                            ),
+                        )
+                        .child(ui_separator())
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Folder, 16.0, move || theme().primary))
                                 .child(
-                                    text(move || t!("triage.move_to_title"))
-                                        .role(AccessibilityRole::Header)
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().popover_foreground),
-                                ),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
-                            || false,
-                            close,
-                        )),
-                )
-                .child(ui_separator())
-                .child(
-                    scroll().flex_1().min_h(px(0.0)).child(
-                        view()
-                            .gap_2()
-                            .children(standard_targets.iter().map(|&(role, ic, label_key)| {
-                                ui_nav_row(
-                                    ic,
-                                    move || SharedString::from(t!(label_key)),
-                                    || false,
-                                    || None,
-                                    move || {
-                                        if role == MailboxRole::Spam {
-                                            store.report_spam_selected();
-                                        } else {
-                                            store.move_selected_thread(role);
-                                        }
-                                        close();
-                                    },
+                                    ui_input(
+                                        new_folder,
+                                        move || SharedString::from(t!("nav.new_folder")),
+                                        ControlSize::Sm,
+                                    )
+                                    .flex_1()
+                                    .test_id("move-to-new-folder-input"),
                                 )
-                            }))
-                            .child(ui_separator())
-                            .child(ui_section_header(move || {
-                                SharedString::from(t!("nav.folders"))
-                            }))
-                            .child(each(
-                                store.custom_folders,
-                                |name| name.clone(),
-                                move |folder_sig, _| {
-                                    ui_nav_row(
-                                        UiIcon::Folder,
-                                        move || SharedString::from(folder_sig.get()),
-                                        || false,
-                                        || None,
+                                .child(
+                                    ui_button(
+                                        move || SharedString::from(t!("nav.folders")),
+                                        ButtonVariant::Primary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::FolderPlus),
                                         move || {
-                                            let target = folder_sig.get_untracked();
-                                            store.move_selected_to_custom_folder(&target);
+                                            let name = new_folder.get_untracked();
+                                            if !name.trim().is_empty() {
+                                                store.move_selected_to_custom_folder(&name);
+                                                new_folder.set(String::new());
+                                            }
                                         },
                                     )
-                                },
-                            )),
-                    ),
-                )
-                .child(ui_separator())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            ui_input(
-                                new_folder,
-                                move || SharedString::from(t!("nav.new_folder")),
-                                ControlSize::Sm,
-                            )
-                            .flex_1()
-                            .test_id("move-to-new-folder-input"),
-                        )
-                        .child(
-                            ui_button(
-                                move || SharedString::from(t!("nav.folders")),
-                                ButtonVariant::Primary,
-                                ControlSize::Sm,
-                                Some(UiIcon::FolderPlus),
-                                move || {
-                                    let name = new_folder.get_untracked();
-                                    if !name.trim().is_empty() {
-                                        store.move_selected_to_custom_folder(&name);
-                                        new_folder.set(String::new());
-                                    }
-                                },
-                            )
-                            .test_id("move-to-create-btn"),
+                                    .test_id("move-to-create-btn"),
+                                ),
                         ),
                 ),
         ),
@@ -1157,53 +1140,37 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
             view()
                 .test_id("snooze-picker-modal")
                 .w(px(400.0))
-                .p_5()
-                .gap_3()
-                .child(
+                .child(dialog_close_button(close))
+                .child(dialog_header(
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap_2()
+                        .child(icon(UiIcon::Clock, 16.0, move || theme().primary))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(icon(UiIcon::Clock, 16.0, move || theme().primary))
-                                .child(
-                                    text(move || t!("triage.snooze"))
-                                        .role(AccessibilityRole::Header)
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().popover_foreground),
-                                ),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
-                            || false,
-                            close,
-                        )),
-                )
+                            text(move || t!("triage.snooze"))
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        ),
+                ))
                 .child(ui_separator())
-                .child(
-                    view()
-                        .gap_1p5()
-                        .children(presets.iter().map(|&(label_key, tid)| {
-                            ui_nav_row(
-                                UiIcon::Clock,
-                                move || SharedString::from(t!(label_key)),
-                                || false,
-                                || None,
-                                move || {
-                                    let label = t!(label_key);
-                                    store.snooze_selected_thread(&label);
-                                },
-                            )
-                            .test_id(tid)
-                        })),
-                ),
+                .child(dialog_body().gap_1p5().children(presets.iter().map(
+                    |&(label_key, tid)| {
+                        ui_nav_row(
+                            UiIcon::Clock,
+                            move || SharedString::from(t!(label_key)),
+                            || false,
+                            || None,
+                            move || {
+                                let label = t!(label_key);
+                                store.snooze_selected_thread(&label);
+                            },
+                        )
+                        .test_id(tid)
+                    },
+                ))),
         ),
     )
 }

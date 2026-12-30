@@ -14,8 +14,8 @@ use nsh_core::prelude::*;
 
 use crate::state::{AppStore, AttachmentPreviewItem};
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, nsh_ui, ui_alert, ui_badge, ui_button,
-    ui_card, ui_icon_button, ui_sheet,
+    BadgeTone, ButtonVariant, ControlSize, UiIcon, dialog_body, dialog_close_button, dialog_header,
+    icon, nsh_ui, ui_alert, ui_badge, ui_button, ui_card, ui_separator, ui_sheet,
 };
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
@@ -206,152 +206,146 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                 open_sig,
                 view()
                     .test_id("attachment-preview-sheet")
-                    .gap_4()
+                    .relative()
                     .max_h(px(520.0))
+                    .child(dialog_close_button(close))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
+                        dialog_header(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(UiIcon::Paperclip, 16.0, move || theme().primary))
+                                .child(
+                                    text(move || {
+                                        store
+                                            .preview_attachment
+                                            .get()
+                                            .map(|a| a.filename)
+                                            .unwrap_or_default()
+                                    })
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().popover_foreground),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(ui_button(
+                                    move || SharedString::from(t!("viewport.save_attachment")),
+                                    ButtonVariant::Secondary,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Save),
+                                    move || {
+                                        let Some(att) = store.preview_attachment.get_untracked()
+                                        else {
+                                            return;
+                                        };
+                                        let suggested = att.filename.to_string();
+                                        let data = att.raw_bytes;
+                                        spawn(async move {
+                                            if let Ok(Some(path)) =
+                                                file_dialog().file_name(suggested).save_file().await
+                                                && std::fs::write(&path, &data).is_ok()
+                                            {
+                                                write_windows_motw(&path);
+                                                store.toasts.push(
+                                                    t!(
+                                                        "viewport.saved_attachment_toast",
+                                                        path = path.display().to_string()
+                                                    ),
+                                                    Duration::from_secs(4),
+                                                );
+                                            }
+                                        });
+                                    },
+                                ))
+                                .child(ui_button(
+                                    move || {
+                                        SharedString::from(
+                                            if is_dangerous() && danger_confirmed.get() {
+                                                t!("viewport.attachment_open_anyway")
+                                            } else {
+                                                t!("viewport.open_safe_guard")
+                                            },
+                                        )
+                                    },
+                                    ButtonVariant::Outline,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::ExternalLink),
+                                    launch_external,
+                                )),
+                        ),
+                    )
+                    .child(ui_separator())
+                    .child(
+                        dialog_body()
+                            .gap_3()
+                            .child(when(is_dangerous, move || {
+                                ui_alert(
+                                    nsh_ui::AlertVariant::Destructive,
+                                    move || {
+                                        SharedString::from(t!("viewport.attachment_danger_title"))
+                                    },
+                                    move || {
+                                        SharedString::from(if danger_confirmed.get() {
+                                            t!("viewport.attachment_danger_confirm_hint")
+                                        } else {
+                                            t!("viewport.attachment_danger_desc")
+                                        })
+                                    },
+                                )
+                            }))
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(icon(UiIcon::Paperclip, 16.0, move || theme().primary))
+                                    .child(ui_badge(
+                                        move || SharedString::from(t!("viewport.open_safe_guard")),
+                                        BadgeTone::Encrypted,
+                                        Some(UiIcon::ShieldCheck),
+                                    ))
                                     .child(
-                                        text(move || {
-                                            store
-                                                .preview_attachment
-                                                .get()
-                                                .map(|a| a.filename)
-                                                .unwrap_or_default()
-                                        })
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().popover_foreground),
+                                        text(move || t!("viewport.attachment_zeroize_note"))
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
                                     ),
                             )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(ui_button(
-                                        move || SharedString::from(t!("viewport.save_attachment")),
-                                        ButtonVariant::Secondary,
-                                        ControlSize::Sm,
-                                        Some(UiIcon::Save),
-                                        move || {
-                                            let Some(att) =
-                                                store.preview_attachment.get_untracked()
-                                            else {
-                                                return;
-                                            };
-                                            let suggested = att.filename.to_string();
-                                            let data = att.raw_bytes;
-                                            spawn(async move {
-                                                if let Ok(Some(path)) = file_dialog()
-                                                    .file_name(suggested)
-                                                    .save_file()
-                                                    .await
-                                                    && std::fs::write(&path, &data).is_ok()
-                                                {
-                                                    write_windows_motw(&path);
-                                                    store.toasts.push(
-                                                        t!(
-                                                            "viewport.saved_attachment_toast",
-                                                            path = path.display().to_string()
-                                                        ),
-                                                        Duration::from_secs(4),
-                                                    );
-                                                }
-                                            });
-                                        },
-                                    ))
-                                    .child(ui_button(
-                                        move || {
-                                            SharedString::from(
-                                                if is_dangerous() && danger_confirmed.get() {
-                                                    t!("viewport.attachment_open_anyway")
-                                                } else {
-                                                    t!("viewport.open_safe_guard")
-                                                },
-                                            )
-                                        },
-                                        ButtonVariant::Outline,
-                                        ControlSize::Sm,
-                                        Some(UiIcon::ExternalLink),
-                                        launch_external,
-                                    ))
-                                    .child(ui_icon_button(
-                                        UiIcon::Close,
-                                        move || Some(SharedString::from(t!("viewport.close"))),
-                                        ControlSize::Sm,
-                                        || false,
-                                        close,
-                                    )),
-                            ),
-                    )
-                    .child(when(is_dangerous, move || {
-                        ui_alert(
-                            nsh_ui::AlertVariant::Destructive,
-                            move || SharedString::from(t!("viewport.attachment_danger_title")),
-                            move || {
-                                SharedString::from(if danger_confirmed.get() {
-                                    t!("viewport.attachment_danger_confirm_hint")
-                                } else {
-                                    t!("viewport.attachment_danger_desc")
-                                })
-                            },
-                        )
-                    }))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(ui_badge(
-                                move || SharedString::from(t!("viewport.open_safe_guard")),
-                                BadgeTone::Encrypted,
-                                Some(UiIcon::ShieldCheck),
-                            ))
-                            .child(
-                                text(move || t!("viewport.attachment_zeroize_note"))
-                                    .flex_1()
+                            .child(ui_card().child(scroll().max_h(px(280.0)).child(dynamic(
+                                move || {
+                                    let Some(att) = store.preview_attachment.get() else {
+                                        return view().into_element();
+                                    };
+                                    if let Some((w, h, rgba)) = att.transcoded_rgba
+                                        && w > 0
+                                        && h > 0
+                                    {
+                                        let disp_w = (w as f32).min(480.0);
+                                        let disp_h = (h as f32).min(260.0);
+                                        let src = ImageSrc::rgba(w, h, rgba)
+                                            .size(size(px(disp_w), px(disp_h)));
+                                        return image(src)
+                                            .test_id("attachment-preview-image")
+                                            .w(px(disp_w))
+                                            .h(px(disp_h))
+                                            .object_fit(ResizeMode::Contain)
+                                            .rounded(px(6.0))
+                                            .into_element();
+                                    }
+                                    text(att.preview_text.unwrap_or_else(|| {
+                                        SharedString::from(t!("viewport.attachment_zeroize_note"))
+                                    }))
+                                    .selectable(true)
                                     .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(
-                        ui_card().child(scroll().max_h(px(280.0)).child(dynamic(move || {
-                            let Some(att) = store.preview_attachment.get() else {
-                                return view().into_element();
-                            };
-                            if let Some((w, h, rgba)) = att.transcoded_rgba
-                                && w > 0
-                                && h > 0
-                            {
-                                let disp_w = (w as f32).min(480.0);
-                                let disp_h = (h as f32).min(260.0);
-                                let src =
-                                    ImageSrc::rgba(w, h, rgba).size(size(px(disp_w), px(disp_h)));
-                                return image(src)
-                                    .test_id("attachment-preview-image")
-                                    .w(px(disp_w))
-                                    .h(px(disp_h))
-                                    .object_fit(ResizeMode::Contain)
-                                    .rounded(px(6.0))
-                                    .into_element();
-                            }
-                            text(att.preview_text.unwrap_or_else(|| {
-                                SharedString::from(t!("viewport.attachment_zeroize_note"))
-                            }))
-                            .selectable(true)
-                            .text_xs()
-                            .text_color(move || theme().card_foreground)
-                            .into_element()
-                        }))),
+                                    .text_color(move || theme().card_foreground)
+                                    .into_element()
+                                },
+                            )))),
                     ),
             )
         },

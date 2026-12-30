@@ -94,3 +94,53 @@ fn surface_toggle_homograph_banner_url_pill_and_phishing_interstitial() -> Resul
     app.wait_for("Confirm opening suspicious link")?;
     Ok(())
 }
+
+#[test]
+fn thread_style_switches_live_between_stacked_and_conversational() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("Welcome to EcclesiaMail")?;
+
+    // Default style is classic Stacked view.
+    assert!(app.screen().id("id:viewport-stacked-stream").is_ok());
+    assert!(
+        app.screen()
+            .id("id:viewport-conversational-stream")
+            .is_err()
+    );
+
+    // Switch live to Conversational in Settings -> Appearance -> Layout and density.
+    app.press("id:titlebar-settings-btn")?;
+    app.wait_for("Conversation style")?;
+    app.press("id:settings-thread-style-select")?;
+    app.wait_for("Conversational")?;
+    app.press("Conversational")?;
+    app.press_key("escape")?;
+    app.wait_for_gone(
+        "Pick a look. You can change it any time.",
+        Duration::from_secs(2),
+    )?;
+
+    // Viewport immediately switches to Conversational bubbles (2-person sample omits group header).
+    assert!(
+        app.screen().id("id:viewport-conversational-stream").is_ok(),
+        "expected conversational stream after switching in Settings"
+    );
+    assert!(
+        app.screen().id("id:conv-latest-bubble-direct").is_ok(),
+        "2-person thread should render direct bubble without group sender header"
+    );
+
+    // Switch back to Stacked live from Settings.
+    app.press("id:titlebar-settings-btn")?;
+    app.wait_for("Conversation style")?;
+    app.press("id:settings-thread-style-select")?;
+    app.wait_for("Stacked")?;
+    app.press("Stacked")?;
+    app.press_key("escape")?;
+    app.wait_for_gone(
+        "Pick a look. You can change it any time.",
+        Duration::from_secs(2),
+    )?;
+    assert!(app.screen().id("id:viewport-stacked-stream").is_ok());
+    Ok(())
+}

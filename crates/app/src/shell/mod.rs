@@ -24,7 +24,8 @@ use crate::rules_ui::rules_view;
 use crate::settings_window::settings_window_host;
 use crate::shell::app_menu::{sync_native_application_menu, titlebar_app_menu};
 use crate::state::{
-    AppStore, ComposerOpenMode, ReadingPaneLayout, SyncStatus, VaultLockState, WorkspaceSection,
+    AppStore, ComposerOpenMode, ReadingPaneLayout, SidebarMode, SyncStatus, VaultLockState,
+    WorkspaceSection,
 };
 use crate::theme::{success, warning};
 use crate::triage::keymap::bind_workspace_shortcuts;
@@ -32,8 +33,8 @@ use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, shell_rail_surface,
-    ui_alert, ui_button, ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_nav_row,
-    ui_section_header, ui_separator,
+    ui_alert, ui_button, ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_nav_icon_row,
+    ui_nav_row, ui_section_header, ui_separator, ui_tooltip,
 };
 use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
@@ -162,29 +163,18 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
                             .child(when(
                                 move || {
                                     !is_compact()
-                                        && !store.sidebar_collapsed.get()
                                         && !store.focus_mode.get()
+                                        && store.sidebar_mode.get() == SidebarMode::Expanded
                                 },
                                 move || navigation_rail(store),
                             ))
                             .child(when(
                                 move || {
-                                    let welcome_shown = !store.has_connected_external_account()
-                                        && !store.welcome_dismissed.get();
-                                    !welcome_shown
+                                    !is_compact()
                                         && !store.focus_mode.get()
-                                        && (is_compact() || store.sidebar_collapsed.get())
+                                        && store.sidebar_mode.get() == SidebarMode::Compact
                                 },
-                                move || {
-                                    view()
-                                        .h_full()
-                                        .pt_2()
-                                        .px_1p5()
-                                        .bg(move || theme().sidebar)
-                                        .border_e(px(1.0))
-                                        .border_e_color(move || theme().sidebar_border)
-                                        .child(sidebar_toggle_button(store))
-                                },
+                                move || compact_navigation_rail(store),
                             ))
                             .child(
                                 view()
@@ -691,13 +681,24 @@ fn sidebar_toggle_button(store: AppStore) -> impl IntoElement {
     ui_icon_button_sized(
         UiIcon::Sidebar,
         22.0,
-        move || Some(SharedString::from(t!("nav.collapse_sidebar"))),
+        move || {
+            let key = if is_compact() {
+                "nav.collapse_sidebar"
+            } else {
+                match store.sidebar_mode.get() {
+                    SidebarMode::Expanded => "nav.sidebar_to_icons",
+                    SidebarMode::Compact => "nav.sidebar_hide",
+                    SidebarMode::Hidden => "nav.sidebar_show",
+                }
+            };
+            Some(SharedString::from(t!(key)))
+        },
         ControlSize::Md,
         move || {
             if is_compact() {
                 store.sidebar_drawer_open.get()
             } else {
-                store.sidebar_collapsed.get()
+                store.sidebar_mode.get() != SidebarMode::Expanded
             }
         },
         move || {
@@ -705,7 +706,7 @@ fn sidebar_toggle_button(store: AppStore) -> impl IntoElement {
             if store.window_width.get_untracked() < 1280.0 {
                 store.sidebar_drawer_open.update(|v| *v = !*v);
             } else {
-                store.sidebar_collapsed.update(|v| *v = !*v);
+                store.cycle_sidebar_mode();
             }
         },
     )
@@ -716,8 +717,7 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
     view()
         .test_id("first-run-welcome-banner")
         .w_full()
-        .ps_2()
-        .pe_4()
+        .px_4()
         .py_1p5()
         .flex_row()
         .items_center()
@@ -734,7 +734,6 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(sidebar_toggle_button(store))
                 .child(icon(UiIcon::Mail, 15.0, move || theme().primary))
                 .child(
                     text(move || t!("onboarding.connect_banner"))
@@ -836,7 +835,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
             let h = insets().top.0;
             px(if h > 36.0 { h } else { 42.0 })
         })
-        .ps(move || px(12.0 + insets().left.0))
+        .ps(move || px(2.0 + insets().left.0))
         .pe(move || px(12.0 + insets().right.0))
         .py_1p5()
         .flex_row()
@@ -851,7 +850,11 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .window_drag(false)
-                .child(titlebar_app_menu(store)),
+                .child(titlebar_app_menu(store))
+                .child(when(
+                    move || !store.focus_mode.get(),
+                    move || sidebar_toggle_button(store),
+                )),
         )
         .child(
             view()
@@ -861,8 +864,9 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .window_drag(false)
                 .child(titlebar_update_pill(store))
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::EyeOff,
+                        23.0,
                         move || {
                             Some(SharedString::from(if store.focus_mode.get() {
                                 t!("viewport.exit_focus")
@@ -870,7 +874,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                                 t!("viewport.focus_mode")
                             }))
                         },
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || store.focus_mode.get(),
                         move || store.toggle_focus_mode(),
                     )
@@ -887,30 +891,33 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                     .test_id("titlebar-compose-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Command,
+                        23.0,
                         move || Some(SharedString::from(t!("command.palette"))),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || store.palette_open.get(),
                         move || store.open_palette(),
                     )
                     .test_id("titlebar-palette-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::HelpCircle,
+                        23.0,
                         move || Some(SharedString::from(t!("nav.shortcuts_help"))),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || store.shortcuts_help_open.get(),
                         move || store.open_shortcuts_help(),
                     )
                     .test_id("titlebar-shortcuts-btn"),
                 )
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Settings,
+                        23.0,
                         move || Some(SharedString::from(t!("nav.settings"))),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || store.settings_open.get(),
                         move || store.open_settings(),
                     )
@@ -946,11 +953,36 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
         })
     });
 
+    let sidebar_width = move || {
+        px(store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_width())
+    };
+    let item_gap = move || {
+        px(store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_item_gap())
+    };
+    let section_gap = move || {
+        px(store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_section_gap())
+    };
+
     shell_rail_surface(
         view()
             .test_id("navigation-rail")
-            .w(px(244.0))
-            .min_w(px(210.0))
+            .w(sidebar_width)
+            .min_w(px(180.0))
             .h_full()
             .min_h(px(0.0))
             .border_e(px(1.0))
@@ -961,31 +993,23 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
             view()
                 .px_2()
                 .py_3()
-                .gap_3()
+                .gap(section_gap)
                 .child(
                     view()
-                        .gap_1()
+                        .gap(item_gap)
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(when(
-                                    move || {
-                                        store.has_connected_external_account()
-                                            || store.welcome_dismissed.get()
-                                    },
-                                    move || sidebar_toggle_button(store),
-                                ))
-                                .child(ui_section_header(move || {
-                                    SharedString::from(t!("nav.accounts"))
-                                })),
+                            text(move || t!("nav.accounts"))
+                                .role(AccessibilityRole::Header)
+                                .ps(px(6.0))
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().sidebar_foreground),
                         )
                         .child(when(
                             move || store.has_connected_external_account(),
                             move || {
                                 view()
-                                    .gap_1()
+                                    .gap(item_gap)
                                     .child(when(
                                         move || external_accounts.with(|v| v.len() > 1),
                                         move || {
@@ -1059,7 +1083,7 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                 .child(ui_separator())
                 .child(
                     view()
-                        .gap_1()
+                        .gap(item_gap)
                         .children(mailboxes.iter().map(|&(role, ic, key)| {
                             ui_nav_row(
                                 ic,
@@ -1120,16 +1144,19 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                 .child(ui_separator())
                 .child(
                     view()
-                        .gap_1()
+                        .gap(item_gap)
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap_1()
-                                .child(ui_section_header(move || {
-                                    SharedString::from(t!("nav.folders"))
-                                }))
+                                .child(
+                                    ui_section_header(move || {
+                                        SharedString::from(t!("nav.folders"))
+                                    })
+                                    .ps(px(6.0)),
+                                )
                                 .child(
                                     ui_icon_button_sized(
                                         UiIcon::FolderPlus,
@@ -1282,10 +1309,11 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                 .child(ui_separator())
                 .child(
                     view()
-                        .gap_1()
-                        .child(ui_section_header(move || {
-                            SharedString::from(t!("nav.workspace"))
-                        }))
+                        .gap(item_gap)
+                        .child(
+                            ui_section_header(move || SharedString::from(t!("nav.workspace")))
+                                .ps(px(6.0)),
+                        )
                         .child(
                             ui_nav_row(
                                 UiIcon::Sun,
@@ -1480,6 +1508,330 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
     )
     .child(ui_separator())
     .child(live_sync_status_footer(store))
+}
+
+fn compact_navigation_rail(store: AppStore) -> impl IntoElement {
+    let mailboxes: [(MailboxRole, UiIcon, &'static str); 6] = [
+        (MailboxRole::Inbox, UiIcon::Inbox, "nav.inbox"),
+        (MailboxRole::Sent, UiIcon::Send, "nav.sent"),
+        (MailboxRole::Drafts, UiIcon::Draft, "nav.drafts"),
+        (MailboxRole::Archive, UiIcon::Archive, "nav.archive"),
+        (MailboxRole::Spam, UiIcon::AlertOctagon, "nav.spam"),
+        (MailboxRole::Trash, UiIcon::Trash, "nav.trash"),
+    ];
+    let item_gap = move || {
+        px(store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_item_gap())
+    };
+    let section_gap = move || {
+        px(store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_section_gap()
+            .min(18.0))
+    };
+    let rail_width = move || px((store.ui_icon_size.get() + 28.0).clamp(52.0, 68.0));
+
+    let has_update_dot = move || {
+        let skipped = store.skipped_update_version.get();
+        store.update_state.with(|u| {
+            u.is_offering()
+                && u.available_version
+                    .as_deref()
+                    .is_none_or(|v| skipped.is_empty() || v != skipped)
+        })
+    };
+
+    shell_rail_surface(
+        view()
+            .test_id("navigation-rail-compact")
+            .w(rail_width)
+            .min_w(px(52.0))
+            .flex_shrink(0.0)
+            .h_full()
+            .min_h(px(0.0))
+            .border_e(px(1.0))
+            .border_e_color(move || theme().sidebar_border),
+    )
+    .child(
+        scroll().flex_1().min_h(px(0.0)).child(
+            view()
+                .px_1p5()
+                .py_2p5()
+                .items_center()
+                .gap(section_gap)
+                .child(
+                    view()
+                        .w_full()
+                        .gap(item_gap)
+                        .children(mailboxes.iter().map(|&(role, ic, key)| {
+                            ui_nav_icon_row(
+                                ic,
+                                move || SharedString::from(t!(key)),
+                                move || {
+                                    store.active_section.get() == WorkspaceSection::Mail
+                                        && store.active_custom_folder.with(Option::is_none)
+                                        && store.active_mailbox.get() == role
+                                },
+                                move || {
+                                    if role == MailboxRole::Inbox {
+                                        Some(store.inbox_unread_count.get())
+                                    } else {
+                                        None
+                                    }
+                                },
+                                || false,
+                                move || {
+                                    batch(|| {
+                                        store.active_custom_folder.set(None);
+                                        store.active_section.set(WorkspaceSection::Mail);
+                                        store.active_mailbox.set(role);
+                                        store.mobile_reader_open.set(false);
+                                    });
+                                    store.reload_threads();
+                                },
+                            )
+                        }))
+                        .child(when(
+                            move || {
+                                !store.pending_outbox.with(Vec::is_empty)
+                                    || store.active_mailbox.get() == MailboxRole::Outbox
+                            },
+                            move || {
+                                ui_nav_icon_row(
+                                    UiIcon::Clock,
+                                    move || SharedString::from(t!("nav.outbox")),
+                                    move || {
+                                        store.active_section.get() == WorkspaceSection::Mail
+                                            && store.active_custom_folder.with(Option::is_none)
+                                            && store.active_mailbox.get() == MailboxRole::Outbox
+                                    },
+                                    move || Some(store.pending_outbox.with(Vec::len)),
+                                    || false,
+                                    move || {
+                                        batch(|| {
+                                            store.active_custom_folder.set(None);
+                                            store.active_section.set(WorkspaceSection::Mail);
+                                            store.active_mailbox.set(MailboxRole::Outbox);
+                                            store.mobile_reader_open.set(false);
+                                        });
+                                    },
+                                )
+                                .test_id("compact-rail-outbox-btn")
+                            },
+                        ))
+                        .child(each(
+                            store.custom_folders,
+                            |name| name.clone(),
+                            move |folder_sig, _| {
+                                let name_sel = folder_sig.get_untracked();
+                                let name_press = name_sel.clone();
+                                let is_selected = computed(move || {
+                                    store.active_section.get() == WorkspaceSection::Mail
+                                        && store.active_custom_folder.with(|opt| {
+                                            opt.as_deref()
+                                                .is_some_and(|f| f.eq_ignore_ascii_case(&name_sel))
+                                        })
+                                });
+                                ui_nav_icon_row(
+                                    UiIcon::Folder,
+                                    move || SharedString::from(folder_sig.get()),
+                                    move || is_selected.get(),
+                                    || None,
+                                    || false,
+                                    move || {
+                                        batch(|| {
+                                            store
+                                                .active_custom_folder
+                                                .set(Some(SharedString::from(name_press.clone())));
+                                            store.active_section.set(WorkspaceSection::Mail);
+                                            store.mobile_reader_open.set(false);
+                                        });
+                                        store.reload_threads();
+                                    },
+                                )
+                            },
+                        )),
+                )
+                .child(ui_separator())
+                .child(
+                    view()
+                        .w_full()
+                        .gap(item_gap)
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Sun,
+                                move || SharedString::from(t!("nav.today")),
+                                move || store.active_section.get() == WorkspaceSection::Today,
+                                move || {
+                                    let n = store.snoozed_threads.with(|m| m.len());
+                                    (n > 0).then_some(n)
+                                },
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Today),
+                            )
+                            .test_id("compact-rail-today-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::BookOpen,
+                                move || SharedString::from(t!("nav.reading_list")),
+                                move || store.active_section.get() == WorkspaceSection::ReadingList,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::ReadingList),
+                            )
+                            .test_id("compact-rail-reading-list-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Paperclip,
+                                move || SharedString::from(t!("nav.attachments")),
+                                move || store.active_section.get() == WorkspaceSection::Attachments,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Attachments),
+                            )
+                            .test_id("compact-rail-attachments-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::MailOpen,
+                                move || SharedString::from(t!("nav.unsubscribe")),
+                                move || store.active_section.get() == WorkspaceSection::Unsubscribe,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Unsubscribe),
+                            )
+                            .test_id("compact-rail-unsubscribe-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Shield,
+                                move || SharedString::from(t!("nav.sender_gate")),
+                                move || store.active_section.get() == WorkspaceSection::SenderGate,
+                                move || Some(store.sender_gate_queue.with(Vec::len)),
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::SenderGate),
+                            )
+                            .test_id("compact-rail-sender-gate-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Calendar,
+                                move || SharedString::from(t!("nav.calendar")),
+                                move || store.active_section.get() == WorkspaceSection::Calendar,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Calendar),
+                            )
+                            .test_id("compact-rail-calendar-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Users,
+                                move || SharedString::from(t!("nav.contacts")),
+                                move || store.active_section.get() == WorkspaceSection::Contacts,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Contacts),
+                            )
+                            .test_id("compact-rail-contacts-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Sliders,
+                                move || SharedString::from(t!("nav.rules")),
+                                move || store.active_section.get() == WorkspaceSection::Rules,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Rules),
+                            )
+                            .test_id("compact-rail-rules-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::MessageSquare,
+                                move || SharedString::from(t!("nav.team_notes")),
+                                move || store.active_section.get() == WorkspaceSection::TeamNotes,
+                                || None,
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::TeamNotes),
+                            )
+                            .test_id("compact-rail-team-notes-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Plus,
+                                move || SharedString::from(t!("nav.add_account")),
+                                move || store.onboarding_open.get(),
+                                || None,
+                                || false,
+                                move || store.open_onboarding(),
+                            )
+                            .test_id("compact-rail-add-account-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Settings,
+                                move || SharedString::from(t!("nav.settings")),
+                                move || store.settings_open.get(),
+                                || None,
+                                has_update_dot,
+                                move || store.open_settings(),
+                            )
+                            .test_id("compact-rail-settings-btn"),
+                        )
+                        .child(
+                            ui_nav_icon_row(
+                                UiIcon::Info,
+                                move || SharedString::from(t!("nav.about")),
+                                move || store.active_section.get() == WorkspaceSection::About,
+                                || None,
+                                has_update_dot,
+                                move || store.open_about(),
+                            )
+                            .test_id("compact-rail-about-btn"),
+                        ),
+                ),
+        ),
+    )
+    .child(ui_separator())
+    .child(
+        view()
+            .test_id("compact-sync-status-footer")
+            .w_full()
+            .py_2p5()
+            .items_center()
+            .justify_center()
+            .tooltip(ui_tooltip(move || {
+                SharedString::from(match store.sync_status.get() {
+                    SyncStatus::Synced => {
+                        let when_str = store.last_synced_label.get();
+                        t!("sync.up_to_date_when", when = when_str.as_ref())
+                    }
+                    SyncStatus::Syncing => t!("sync.syncing"),
+                    SyncStatus::Offline { queued } => {
+                        t!("sync.offline_queued", count = queued.to_string())
+                    }
+                    SyncStatus::AuthError(_) => t!("sync.auth_error"),
+                })
+            }))
+            .child(view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || {
+                match store.sync_status.get() {
+                    SyncStatus::Synced => success(),
+                    SyncStatus::Syncing => theme().primary,
+                    SyncStatus::Offline { .. } => warning(),
+                    SyncStatus::AuthError(_) => theme().destructive,
+                }
+            })),
+    )
 }
 
 fn live_sync_status_footer(store: AppStore) -> impl IntoElement {

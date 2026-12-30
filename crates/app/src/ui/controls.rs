@@ -164,13 +164,14 @@ fn button_fg(variant: ButtonVariant) -> AdaptiveColor {
     }
 }
 
-/// Styled semantic button backed by `nsh_ui::button()` with unified heights, icon spacing,
-/// focus ring, outline shadow, active press sink, and Kubai / Classic icon support.
-pub fn ui_button(
+/// Styled semantic button with an explicit leading icon size (`icon_pt`), backed by
+/// `nsh_ui::button()` with unified heights, focus ring, press sink, and Kubai / Classic icons.
+pub fn ui_button_icon_sized(
     label: impl IntoReactive<SharedString>,
     variant: ButtonVariant,
     size: ControlSize,
     leading_icon: Option<UiIcon>,
+    icon_pt: f32,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     let fg = move || button_fg(variant);
@@ -181,12 +182,24 @@ pub fn ui_button(
         .on_press(move |_: &nsh_ui::PressEvent| on_press())
         .children(leading_icon.map(|k| {
             if solid_fill {
-                monochrome_icon(k, size.icon_pt(), fg).into_element()
+                monochrome_icon(k, icon_pt, fg).into_element()
             } else {
-                icon(k, size.icon_pt(), fg).into_element()
+                icon(k, icon_pt, fg).into_element()
             }
         }))
         .child(text(label))
+}
+
+/// Styled semantic button backed by `nsh_ui::button()` with unified heights, icon spacing,
+/// focus ring, outline shadow, active press sink, and Kubai / Classic icon support.
+pub fn ui_button(
+    label: impl IntoReactive<SharedString>,
+    variant: ButtonVariant,
+    size: ControlSize,
+    leading_icon: Option<UiIcon>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    ui_button_icon_sized(label, variant, size, leading_icon, size.icon_pt(), on_press)
 }
 
 /// Square icon-only button with an explicit glyph size (`icon_pt`) backed by
@@ -970,8 +983,20 @@ pub fn ui_nav_row(
     on_press: impl Fn() + 'static,
 ) -> BaseButtonElement {
     let t = nsh_ui_theme();
-    let icon_size_sig = use_context::<AppStore>().map(|s| s.ui_icon_size);
+    let app_ctx = use_context::<AppStore>();
+    let icon_size_sig = app_ctx.map(|s| s.ui_icon_size);
+    let theme_sig = app_ctx.map(|s| s.theme_choice);
     let icon_size = move || icon_size_sig.map_or(26.0, |sig| sig.get());
+    let row_pad_y = move || {
+        theme_sig.map_or(6.0, |sig| {
+            sig.get().look.advanced.effective_sidebar_row_pad_y()
+        })
+    };
+    let icon_gap = move || {
+        theme_sig.map_or(10.0, |sig| {
+            sig.get().look.advanced.effective_sidebar_icon_gap()
+        })
+    };
     let fg = move || {
         if selected() {
             theme().sidebar_accent_foreground
@@ -984,13 +1009,13 @@ pub fn ui_nav_row(
             .on_press(on_press)
             .selected(selected)
             .w_full()
-            .min_h(move || px((icon_size() + 12.0).max(34.0)))
+            .min_h(move || px((icon_size() + row_pad_y() * 2.0).max(28.0)))
             .ps(px(6.0))
             .pe_2p5()
-            .py_1p5()
+            .py(move || px(row_pad_y()))
             .flex_row()
             .items_center()
-            .gap_2p5()
+            .gap(move || px(icon_gap()))
             .rounded(move || t.length(RADIUS_MD))
             .border_curve(BorderCurve::Continuous)
             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.60)))
@@ -1031,6 +1056,89 @@ pub fn ui_nav_row(
                                 .tabular_nums()
                                 .text_color(move || theme().muted_foreground),
                         )
+                },
+            )),
+    )
+}
+
+/// Compact icon-only navigation rail item for `SidebarMode::Compact` showing only the icon,
+/// optional unread indicator dot, active highlight, and hover tooltip without visible text labels.
+pub fn ui_nav_icon_row(
+    kind: UiIcon,
+    label: impl Fn() -> SharedString + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    badge_count: impl Fn() -> Option<usize> + Copy + 'static,
+    show_dot: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> BaseButtonElement {
+    let t = nsh_ui_theme();
+    let app_ctx = use_context::<AppStore>();
+    let icon_size_sig = app_ctx.map(|s| s.ui_icon_size);
+    let theme_sig = app_ctx.map(|s| s.theme_choice);
+    let icon_size = move || icon_size_sig.map_or(26.0, |sig| sig.get());
+    let row_pad_y = move || {
+        theme_sig.map_or(6.0, |sig| {
+            sig.get().look.advanced.effective_sidebar_row_pad_y()
+        })
+    };
+    let fg = move || {
+        if selected() {
+            theme().sidebar_accent_foreground
+        } else {
+            theme().sidebar_foreground
+        }
+    };
+    let label_rc = Rc::new(label);
+    let label_a11y = Rc::clone(&label_rc);
+    let label_tip = Rc::clone(&label_rc);
+    with_row_motion(
+        button()
+            .on_press(on_press)
+            .selected(selected)
+            .accessibility_label(move || Some(label_a11y()))
+            .tooltip(ui_tooltip(move || {
+                let base = label_tip();
+                match badge_count().filter(|&n| n > 0) {
+                    Some(n) => SharedString::from(format!("{base} ({n})")),
+                    None => base,
+                }
+            }))
+            .w_full()
+            .min_h(move || px((icon_size() + row_pad_y() * 2.0).max(32.0)))
+            .py(move || px(row_pad_y()))
+            .relative()
+            .items_center()
+            .justify_center()
+            .rounded(move || t.length(RADIUS_MD))
+            .border_curve(BorderCurve::Continuous)
+            .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.60)))
+            .active(|s| s.bg(move || theme().sidebar_accent))
+            .selected_style(|s| s.bg(move || theme().sidebar_accent))
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || theme().sidebar_ring)
+            })
+            .child(
+                view()
+                    .w(move || px(icon_size()))
+                    .h(move || px(icon_size()))
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .child(sized_icon(kind, icon_size, fg)),
+            )
+            .child(when(
+                move || badge_count().is_some_and(|n| n > 0) || show_dot(),
+                move || {
+                    view()
+                        .absolute()
+                        .top(px(4.0))
+                        .end(px(6.0))
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(move || theme().primary)
+                        .accessibility_elements_hidden(true)
                 },
             )),
     )

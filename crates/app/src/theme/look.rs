@@ -5,7 +5,10 @@
 //! `(Color Theme, Visual Style, Corner Radius, Control Density, Menu Style, Menu Accent, Contrast)`
 //! parses into zero-ignored `nsh_base::Theme` design tokens at runtime.
 
-use ecclesiamail_core::{UiControlHeight, UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle};
+use ecclesiamail_core::{
+    AdvancedThemeOverrides, UiControlHeight, UiDensity, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
+};
 use serde_json::{Map, Value};
 
 use crate::theme::palette::Contrast;
@@ -25,6 +28,8 @@ pub struct LookConfig {
     pub menu_style: UiMenuStyle,
     /// Menu focus/hover accent emphasis (`Subtle` or `Bold`).
     pub menu_accent: UiMenuAccent,
+    /// Advanced `theme.json` token and sidebar layout spacing overrides.
+    pub advanced: AdvancedThemeOverrides,
 }
 
 fn put(map: &mut Map<String, Value>, pairs: &[(&str, &str)]) {
@@ -105,6 +110,7 @@ pub(crate) fn apply_look_tokens(
 
     apply_menu_style(look.menu_style, light_vars, dark_vars);
     apply_menu_accent(look.menu_accent, light_vars, dark_vars);
+    apply_advanced_overrides(look.advanced, theme_vars, light_vars, dark_vars);
 
     // High-contrast mode (WCAG AAA) always keeps visible borders on cards, inputs, and dialogs.
     if contrast == Contrast::High {
@@ -121,6 +127,130 @@ pub(crate) fn apply_look_tokens(
                 ],
             );
         }
+    }
+}
+
+fn format_decimal(value: u16, divisor: u16) -> String {
+    let whole = value / divisor;
+    let frac = value % divisor;
+    if frac == 0 {
+        whole.to_string()
+    } else if divisor == 10 {
+        format!("{whole}.{frac}")
+    } else {
+        let trimmed = format!("{frac:02}").trim_end_matches('0').to_owned();
+        format!("{whole}.{trimmed}")
+    }
+}
+
+fn apply_advanced_overrides(
+    adv: AdvancedThemeOverrides,
+    theme_vars: &mut Map<String, Value>,
+    light_vars: &mut Map<String, Value>,
+    dark_vars: &mut Map<String, Value>,
+) {
+    let mut set_theme = |key: &str, val: String| {
+        theme_vars.insert(key.to_owned(), Value::String(val));
+    };
+    if let Some(v) = adv.spacing_px {
+        set_theme("spacing", format!("{}px", v.clamp(2, 8)));
+    }
+    if let Some(v) = adv.card_padding_px {
+        set_theme("card-padding", format!("{}px", v.clamp(6, 32)));
+    }
+    if let Some(v) = adv.card_gap_px {
+        let clamped = v.clamp(2, 24);
+        set_theme("card-gap", format!("{clamped}px"));
+        set_theme("card-header-gap", format!("{}px", clamped.min(12)));
+    }
+    if let Some(v) = adv.dialog_padding_px {
+        set_theme("dialog-padding", format!("{}px", v.clamp(12, 40)));
+    }
+    if let Some(v) = adv.menu_padding_px {
+        set_theme("menu-padding", format!("{}px", v.clamp(2, 14)));
+    }
+    if let Some(v) = adv.button_padding_x_px {
+        set_theme("button-padding-x-md", format!("{}px", v.clamp(8, 28)));
+    }
+    if let Some(v) = adv.tabs_list_padding_px {
+        set_theme("tabs-list-padding", format!("{}px", v.clamp(0, 8)));
+    }
+    if let Some(tenths) = adv.border_width_tenths {
+        let s = format_decimal(u16::from(tenths.clamp(0, 30)), 10);
+        set_theme("border-width", format!("{s}px"));
+    }
+    if let Some(level) = adv.card_shadow {
+        set_theme("card-shadow", level.min(4).to_string());
+    }
+    if let Some(level) = adv.popover_shadow {
+        set_theme("popover-shadow", level.min(4).to_string());
+    }
+    if let Some(level) = adv.input_shadow {
+        let s = level.min(1).to_string();
+        set_theme("input-shadow", s.clone());
+        set_theme("button-outline-shadow", s.clone());
+        set_theme("toggle-outline-shadow", s.clone());
+        set_theme("checkbox-shadow", s.clone());
+        set_theme("switch-shadow", s.clone());
+        set_theme("radio-group-item-shadow", s);
+    }
+    if let Some(visible) = adv.card_border_visible {
+        let val = if visible {
+            "var(--border)"
+        } else {
+            "transparent"
+        };
+        light_vars.insert("card-border".to_owned(), Value::String(val.to_owned()));
+        dark_vars.insert("card-border".to_owned(), Value::String(val.to_owned()));
+    }
+    if let Some(w) = adv.ring_width_px {
+        set_theme("ring-width", format!("{}px", w.clamp(1, 4)));
+    }
+    if let Some(h) = adv.icon_stroke_hundredths {
+        set_theme("icon-stroke-width", format_decimal(h.clamp(100, 300), 100));
+    }
+    if let Some(v) = adv.text_control_px {
+        set_theme("text-control", format!("{}px", v.clamp(11, 18)));
+    }
+    if let Some(v) = adv.card_title_font_size_px {
+        set_theme("card-title-font-size", format!("{}px", v.clamp(13, 28)));
+    }
+    if let Some(v) = adv.dialog_title_font_size_px {
+        set_theme("dialog-title-font-size", format!("{}px", v.clamp(14, 30)));
+    }
+    if let Some(w) = adv.button_font_weight {
+        set_theme("button-font-weight", w.clamp(300, 700).to_string());
+    }
+    if let Some(ms) = adv.duration_ms {
+        set_theme("duration", ms.min(500).to_string());
+    }
+    if let Some(h) = adv.scale_active_hundredths {
+        set_theme("scale-active", format_decimal(h.clamp(90, 100), 100));
+    }
+    if let Some(ms) = adv.tooltip_delay_ms {
+        set_theme("tooltip-delay", ms.min(1000).to_string());
+    }
+    let bool_str = |b: bool| if b { "1" } else { "0" }.to_owned();
+    if let Some(b) = adv.menu_item_icon_visible {
+        set_theme("menu-item-icon-visible", bool_str(b));
+    }
+    if let Some(b) = adv.menu_group_separator_visible {
+        set_theme("menu-group-separator-visible", bool_str(b));
+    }
+    if let Some(b) = adv.menu_shortcut_visible {
+        set_theme("menu-shortcut-visible", bool_str(b));
+    }
+    if let Some(b) = adv.input_clear_button_visible {
+        set_theme("input-clear-button-visible", bool_str(b));
+    }
+    if let Some(b) = adv.link_hover_underline {
+        set_theme("link-hover-underline", bool_str(b));
+    }
+    if let Some(b) = adv.table_row_stripe_visible {
+        set_theme("table-row-stripe-visible", bool_str(b));
+    }
+    if let Some(pos) = adv.toast_placement {
+        set_theme("toast-placement", pos.min(5).to_string());
     }
 }
 
@@ -149,7 +279,7 @@ fn apply_style_preset(
                     ("card-shadow", "3"),
                     ("menu-padding", "6px"),
                     ("popover-shadow", "4"),
-                    ("dialog-padding", "32px"),
+                    ("dialog-padding", "13px"),
                     ("dialog-title-font-size", "24px"),
                     ("tabs-list-padding", "3px"),
                     ("tabs-trigger-font-weight", "400"),

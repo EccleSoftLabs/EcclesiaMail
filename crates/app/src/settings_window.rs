@@ -28,14 +28,19 @@ use nsh_core::prelude::*;
 
 use crate::app_icon::{preview_data_uri, refresh_open_window_icons};
 use crate::i18n::{AppLanguage, current_direction};
-use crate::state::{AppStore, ListDensity, ReadingPaneLayout, toggle_contrast};
-use crate::theme::{Contrast, FAMILIES, LookConfig, ReadingFont, ThemeChoice, find_family};
+use crate::state::{
+    AppStore, ListDensity, ReadingPaneLayout, SidebarMode, ThreadStyle, toggle_contrast,
+};
+use crate::theme::{
+    Contrast, FAMILIES, LookConfig, ReadingFont, ThemeChoice, export_theme_json, find_family,
+};
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, sized_icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
-    ui_icon_pack_tile, ui_input, ui_nav_row, ui_progress, ui_section_header, ui_select,
-    ui_separator, ui_spinner, ui_switch, ui_textarea, ui_theme_family_preview,
+    dialog_close_button, dismissible_dialog, sized_icon, ui_app_icon_tile, ui_badge, ui_button,
+    ui_card, ui_icon_button, ui_icon_pack_tile, ui_inline_arrow, ui_input, ui_nav_row, ui_progress,
+    ui_section_header, ui_select, ui_separator, ui_spinner, ui_switch, ui_textarea,
+    ui_theme_family_preview,
 };
 use crate::updater::{
     CURRENT_RELEASE_DATE, CURRENT_VERSION, GITHUB_REPO, UpdateChannel, UpdatePhase,
@@ -46,6 +51,7 @@ use crate::updater::{
 enum SettingsTab {
     #[default]
     Appearance,
+    Advanced,
     Accounts,
     Privacy,
     Shortcuts,
@@ -57,8 +63,9 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Appearance,
+        Self::Advanced,
         Self::Accounts,
         Self::Privacy,
         Self::Shortcuts,
@@ -72,6 +79,7 @@ impl SettingsTab {
     const fn label_key(self) -> &'static str {
         match self {
             Self::Appearance => "settings.appearance",
+            Self::Advanced => "settings.advanced",
             Self::Accounts => "settings.accounts",
             Self::Privacy => "settings.privacy",
             Self::Shortcuts => "settings.shortcuts",
@@ -86,7 +94,10 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane conversational chat bubble stacked thread sidebar"
+            }
+            Self::Advanced => {
+                "advanced theme json tokens spacing sidebar width gap padding row card dialog menu button tabs border shadow elevation ring stroke motion duration scale tooltip delay toast placement conventions"
             }
             Self::Accounts => {
                 "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
@@ -108,6 +119,7 @@ impl SettingsTab {
     const fn icon(self) -> UiIcon {
         match self {
             Self::Appearance => UiIcon::Sun,
+            Self::Advanced => UiIcon::Sliders,
             Self::Accounts => UiIcon::Users,
             Self::Privacy => UiIcon::ShieldCheck,
             Self::Shortcuts => UiIcon::Command,
@@ -182,7 +194,8 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
                     .w(px(860.0))
                     .h(px(600.0))
                     .min_h(px(0.0))
-                    .child(settings_content(store, close, true)),
+                    .child(settings_content(store, close, false))
+                    .child(dialog_close_button(close)),
             ),
         )
     }
@@ -351,6 +364,7 @@ fn settings_content(
                             .gap(px(10.0))
                             .child(dynamic(move || match active_tab.get() {
                                 SettingsTab::Appearance => appearance_tab(store).into_element(),
+                                SettingsTab::Advanced => advanced_tab(store).into_element(),
                                 SettingsTab::Accounts => accounts_tab(store).into_element(),
                                 SettingsTab::Privacy => privacy_tab(store).into_element(),
                                 SettingsTab::Shortcuts => shortcuts_tab(store).into_element(),
@@ -427,6 +441,27 @@ fn appearance_tab(store: AppStore) -> View {
             t!("settings.density_comfortable"),
         ),
         SelectItem::new(ListDensity::Compact.id(), t!("settings.density_compact")),
+    ];
+    let thread_style_items = vec![
+        SelectItem::new(
+            ThreadStyle::Stacked.id(),
+            t!("settings.thread_style_stacked"),
+        ),
+        SelectItem::new(
+            ThreadStyle::Conversational.id(),
+            t!("settings.thread_style_conversational"),
+        ),
+    ];
+    let sidebar_mode_items = vec![
+        SelectItem::new(
+            SidebarMode::Expanded.id(),
+            t!("settings.sidebar_mode_expanded"),
+        ),
+        SelectItem::new(
+            SidebarMode::Compact.id(),
+            t!("settings.sidebar_mode_compact"),
+        ),
+        SelectItem::new(SidebarMode::Hidden.id(), t!("settings.sidebar_mode_hidden")),
     ];
     const ICON_SIZE_PRESETS: [(&str, f32); 8] = [
         ("16", 16.0),
@@ -1010,6 +1045,55 @@ fn appearance_tab(store: AppStore) -> View {
                     )
                     .min_w(px(184.0))
                     .test_id("settings-reading-pane-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.thread_style_label")),
+                    move || SharedString::from(t!("settings.thread_style_desc")),
+                    ui_select(
+                        thread_style_items,
+                        move || Some(SharedString::from(store.thread_style.get().id())),
+                        move || {
+                            SharedString::from(match store.thread_style.get() {
+                                ThreadStyle::Stacked => t!("settings.thread_style_stacked"),
+                                ThreadStyle::Conversational => {
+                                    t!("settings.thread_style_conversational")
+                                }
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.thread_style_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_thread_style(ThreadStyle::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-thread-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.sidebar_mode_label")),
+                    move || SharedString::from(t!("settings.sidebar_mode_desc")),
+                    ui_select(
+                        sidebar_mode_items,
+                        move || Some(SharedString::from(store.sidebar_mode.get().id())),
+                        move || {
+                            SharedString::from(match store.sidebar_mode.get() {
+                                SidebarMode::Expanded => t!("settings.sidebar_mode_expanded"),
+                                SidebarMode::Compact => t!("settings.sidebar_mode_compact"),
+                                SidebarMode::Hidden => t!("settings.sidebar_mode_hidden"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.sidebar_mode_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_sidebar_mode(SidebarMode::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-sidebar-mode-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -2311,6 +2395,43 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                         )
                                         .child(when(
                                             move || {
+                                                store.update_state.with(|s| {
+                                                    s.is_offering() && s.available_version.is_some()
+                                                })
+                                            },
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        text(format!("v{CURRENT_VERSION}"))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .tabular_nums()
+                                                            .text_color(move || theme().primary),
+                                                    )
+                                                    .child(ui_inline_arrow(14.0, move || {
+                                                        theme().primary
+                                                    }))
+                                                    .child(
+                                                        text(move || {
+                                                            let v = store
+                                                                .update_state
+                                                                .get()
+                                                                .available_version
+                                                                .unwrap_or_default();
+                                                            format!("v{}", v.as_ref())
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .tabular_nums()
+                                                        .text_color(move || theme().primary),
+                                                    )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
                                                 store
                                                     .update_state
                                                     .with(|s| s.release_date.is_some())
@@ -2612,6 +2733,1110 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                         },
                     )
                     .test_id("settings-open-about-btn"),
+                )),
+        )
+}
+
+fn advanced_opt_px_select(
+    store: AppStore,
+    title_key: &'static str,
+    desc_key: &'static str,
+    presets: &'static [u16],
+    test_id: &'static str,
+    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> Option<u16> + Copy + 'static,
+    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<u16>) + Copy + 'static,
+) -> View {
+    let mut items = Vec::with_capacity(presets.len() + 1);
+    items.push(SelectItem::new("auto", t!("settings.advanced_as_style")));
+    for &val in presets {
+        items.push(SelectItem::new(val.to_string(), format!("{val} px")));
+    }
+    setting_row(
+        move || SharedString::from(t!(title_key)),
+        move || SharedString::from(t!(desc_key)),
+        ui_select(
+            items,
+            move || {
+                let current = getter(store.theme_choice.get().look.advanced);
+                Some(SharedString::from(
+                    current.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                ))
+            },
+            move || {
+                let current = getter(store.theme_choice.get().look.advanced);
+                SharedString::from(
+                    current.map_or_else(|| t!("settings.advanced_as_style"), |v| format!("{v} px")),
+                )
+            },
+            move || Some(SharedString::from(t!(title_key))),
+            move |next: &Option<SharedString>| {
+                if let Some(id) = next {
+                    let parsed = if id.as_ref() == "auto" {
+                        None
+                    } else {
+                        id.as_ref().parse::<u16>().ok()
+                    };
+                    store.update_advanced_theme(|adv| setter(adv, parsed));
+                }
+            },
+        )
+        .min_w(px(164.0))
+        .test_id(test_id),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "sidebar spacing control binds presets, clamp bounds, step, getter, and setter"
+)]
+fn advanced_sidebar_px_stepper(
+    store: AppStore,
+    title_key: &'static str,
+    desc_key: &'static str,
+    presets: &'static [u16],
+    min_px: u16,
+    max_px: u16,
+    step_px: u16,
+    test_id: &'static str,
+    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> u16 + Copy + 'static,
+    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<u16>) + Copy + 'static,
+) -> View {
+    let items: Vec<SelectItem> = presets
+        .iter()
+        .map(|&v| SelectItem::new(v.to_string(), format!("{v} px")))
+        .collect();
+    setting_row(
+        move || SharedString::from(t!(title_key)),
+        move || SharedString::from(t!(desc_key)),
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(
+                ui_select(
+                    items,
+                    move || {
+                        let cur = getter(store.theme_choice.get().look.advanced);
+                        let nearest = presets
+                            .iter()
+                            .copied()
+                            .min_by_key(|&p| p.abs_diff(cur))
+                            .unwrap_or(cur);
+                        Some(SharedString::from(nearest.to_string()))
+                    },
+                    move || {
+                        SharedString::from(format!(
+                            "{} px",
+                            getter(store.theme_choice.get().look.advanced)
+                        ))
+                    },
+                    move || Some(SharedString::from(t!(title_key))),
+                    move |next: &Option<SharedString>| {
+                        if let Some(id) = next
+                            && let Ok(v) = id.as_ref().parse::<u16>()
+                        {
+                            store.update_advanced_theme(|adv| {
+                                setter(adv, Some(v.clamp(min_px, max_px)))
+                            });
+                        }
+                    },
+                )
+                .min_w(px(110.0))
+                .test_id(test_id),
+            )
+            .child(
+                ui_icon_button(
+                    UiIcon::Minus,
+                    move || Some(SharedString::from(t!("settings.advanced_decrease"))),
+                    ControlSize::Sm,
+                    || false,
+                    move || {
+                        let cur = getter(store.theme_choice.get_untracked().look.advanced);
+                        let next = cur.saturating_sub(step_px).max(min_px);
+                        store.update_advanced_theme(|adv| setter(adv, Some(next)));
+                    },
+                )
+                .test_id(&format!("{test_id}-dec")),
+            )
+            .child(
+                ui_icon_button(
+                    UiIcon::Plus,
+                    move || Some(SharedString::from(t!("settings.advanced_increase"))),
+                    ControlSize::Sm,
+                    || false,
+                    move || {
+                        let cur = getter(store.theme_choice.get_untracked().look.advanced);
+                        let next = cur.saturating_add(step_px).min(max_px);
+                        store.update_advanced_theme(|adv| setter(adv, Some(next)));
+                    },
+                )
+                .test_id(&format!("{test_id}-inc")),
+            ),
+    )
+}
+
+fn advanced_tab(store: AppStore) -> View {
+    const SIDEBAR_WIDTH_PRESETS: &[u16] = &[
+        180, 188, 196, 204, 212, 220, 228, 236, 244, 252, 260, 268, 276, 284, 292, 300, 308, 316,
+        320,
+    ];
+    const SIDEBAR_ITEM_GAP_PRESETS: &[u16] =
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    const SIDEBAR_SECTION_GAP_PRESETS: &[u16] = &[4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
+    const SIDEBAR_ROW_PAD_PRESETS: &[u16] = &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    const SIDEBAR_ICON_GAP_PRESETS: &[u16] = &[4, 6, 8, 10, 12, 14, 16, 18, 20];
+
+    const SPACING_PRESETS: &[u16] = &[2, 3, 4, 5, 6];
+    const CARD_PAD_PRESETS: &[u16] = &[8, 12, 14, 16, 20, 24, 28];
+    const CARD_GAP_PRESETS: &[u16] = &[4, 6, 8, 12, 16, 20];
+    const DIALOG_PAD_PRESETS: &[u16] = &[16, 20, 24, 28, 32];
+    const MENU_PAD_PRESETS: &[u16] = &[2, 4, 6, 8, 10];
+    const BTN_PAD_X_PRESETS: &[u16] = &[10, 12, 14, 16, 20, 24];
+    const TABS_PAD_PRESETS: &[u16] = &[0, 2, 3, 4, 6];
+    const TEXT_CTRL_PRESETS: &[u16] = &[12, 13, 14, 15, 16];
+    const CARD_TITLE_PRESETS: &[u16] = &[14, 16, 18, 21, 24];
+    const DIALOG_TITLE_PRESETS: &[u16] = &[16, 18, 20, 24];
+
+    let border_width_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("0", "0 px"),
+        SelectItem::new("10", "1 px"),
+        SelectItem::new("15", "1.5 px"),
+        SelectItem::new("20", "2 px"),
+    ];
+    let card_border_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("none", t!("settings.advanced_borderless")),
+        SelectItem::new("hairline", t!("settings.advanced_hairline")),
+    ];
+    let shadow_items = || {
+        vec![
+            SelectItem::new("auto", t!("settings.advanced_as_style")),
+            SelectItem::new("0", t!("settings.advanced_shadow_0")),
+            SelectItem::new("1", t!("settings.advanced_shadow_1")),
+            SelectItem::new("2", t!("settings.advanced_shadow_2")),
+            SelectItem::new("3", t!("settings.advanced_shadow_3")),
+            SelectItem::new("4", t!("settings.advanced_shadow_4")),
+        ]
+    };
+    let input_shadow_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("0", t!("settings.advanced_shadow_0")),
+        SelectItem::new("1", t!("settings.advanced_shadow_1")),
+    ];
+    let ring_width_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("1", "1 px"),
+        SelectItem::new("2", "2 px"),
+        SelectItem::new("3", "3 px"),
+        SelectItem::new("4", "4 px"),
+    ];
+    let icon_stroke_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("125", "1.25"),
+        SelectItem::new("150", "1.5"),
+        SelectItem::new("175", "1.75"),
+        SelectItem::new("200", "2.0"),
+        SelectItem::new("250", "2.5"),
+    ];
+    let button_weight_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("400", t!("settings.advanced_weight_400")),
+        SelectItem::new("500", t!("settings.advanced_weight_500")),
+        SelectItem::new("600", t!("settings.advanced_weight_600")),
+    ];
+    let duration_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("0", "0 ms"),
+        SelectItem::new("90", "90 ms"),
+        SelectItem::new("150", "150 ms"),
+        SelectItem::new("220", "220 ms"),
+        SelectItem::new("300", "300 ms"),
+    ];
+    let scale_active_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("100", "1.00"),
+        SelectItem::new("98", "0.98"),
+        SelectItem::new("97", "0.97"),
+        SelectItem::new("95", "0.95"),
+    ];
+    let tooltip_delay_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("0", "0 ms"),
+        SelectItem::new("200", "200 ms"),
+        SelectItem::new("400", "400 ms"),
+        SelectItem::new("600", "600 ms"),
+    ];
+    let toast_placement_items = vec![
+        SelectItem::new("auto", t!("settings.advanced_as_style")),
+        SelectItem::new("0", t!("settings.advanced_toast_0")),
+        SelectItem::new("1", t!("settings.advanced_toast_1")),
+        SelectItem::new("2", t!("settings.advanced_toast_2")),
+        SelectItem::new("3", t!("settings.advanced_toast_3")),
+        SelectItem::new("4", t!("settings.advanced_toast_4")),
+        SelectItem::new("5", t!("settings.advanced_toast_5")),
+    ];
+
+    let shadow_label = |level: Option<u8>| match level {
+        None => t!("settings.advanced_as_style"),
+        Some(0) => t!("settings.advanced_shadow_0"),
+        Some(1) => t!("settings.advanced_shadow_1"),
+        Some(2) => t!("settings.advanced_shadow_2"),
+        Some(3) => t!("settings.advanced_shadow_3"),
+        Some(_) => t!("settings.advanced_shadow_4"),
+    };
+
+    view()
+        .test_id("settings-advanced-tab")
+        .gap(px(10.0))
+        .child(ui_section_header(move || {
+            SharedString::from(t!("settings.advanced"))
+        }))
+        .child(
+            ui_card().child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .gap_0p5()
+                            .child(
+                                text(move || t!("settings.advanced_title"))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(move || t!("settings.advanced_hint"))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                ui_button(
+                                    move || SharedString::from(t!("settings.advanced_copy_json")),
+                                    ButtonVariant::Outline,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Copy),
+                                    move || {
+                                        let payload =
+                                            export_theme_json(store.theme_choice.get_untracked());
+                                        spawn(async move {
+                                            let _ = set_clipboard_text(payload).await;
+                                        });
+                                        store.toasts.push(
+                                            t!("settings.advanced_copied_toast"),
+                                            Duration::from_secs(3),
+                                        );
+                                    },
+                                )
+                                .test_id("settings-advanced-copy-json-btn"),
+                            )
+                            .child(
+                                ui_button(
+                                    move || SharedString::from(t!("look.reset_defaults")),
+                                    ButtonVariant::Ghost,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Undo),
+                                    move || {
+                                        store.reset_advanced_theme();
+                                        store.toasts.push(
+                                            t!("settings.advanced_reset_toast"),
+                                            Duration::from_secs(3),
+                                        );
+                                    },
+                                )
+                                .test_id("settings-advanced-reset-btn"),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            ui_card()
+                .test_id("advanced-sidebar-card")
+                .child(
+                    text(move || t!("settings.advanced_sidebar_card"))
+                        .mb_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(advanced_sidebar_px_stepper(
+                    store,
+                    "settings.advanced_sidebar_width",
+                    "settings.advanced_sidebar_width_desc",
+                    SIDEBAR_WIDTH_PRESETS,
+                    180,
+                    320,
+                    8,
+                    "adv-sidebar-width",
+                    |a| a.effective_sidebar_width().round() as u16,
+                    |a, v| a.sidebar_width_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_sidebar_px_stepper(
+                    store,
+                    "settings.advanced_sidebar_item_gap",
+                    "settings.advanced_sidebar_item_gap_desc",
+                    SIDEBAR_ITEM_GAP_PRESETS,
+                    0,
+                    16,
+                    1,
+                    "adv-sidebar-item-gap",
+                    |a| a.effective_sidebar_item_gap().round() as u16,
+                    |a, v| a.sidebar_item_gap_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_sidebar_px_stepper(
+                    store,
+                    "settings.advanced_sidebar_section_gap",
+                    "settings.advanced_sidebar_section_gap_desc",
+                    SIDEBAR_SECTION_GAP_PRESETS,
+                    4,
+                    28,
+                    2,
+                    "adv-sidebar-section-gap",
+                    |a| a.effective_sidebar_section_gap().round() as u16,
+                    |a, v| a.sidebar_section_gap_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_sidebar_px_stepper(
+                    store,
+                    "settings.advanced_sidebar_row_pad",
+                    "settings.advanced_sidebar_row_pad_desc",
+                    SIDEBAR_ROW_PAD_PRESETS,
+                    2,
+                    14,
+                    1,
+                    "adv-sidebar-row-pad",
+                    |a| a.effective_sidebar_row_pad_y().round() as u16,
+                    |a, v| a.sidebar_row_pad_y_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_sidebar_px_stepper(
+                    store,
+                    "settings.advanced_sidebar_icon_gap",
+                    "settings.advanced_sidebar_icon_gap_desc",
+                    SIDEBAR_ICON_GAP_PRESETS,
+                    4,
+                    20,
+                    2,
+                    "adv-sidebar-icon-gap",
+                    |a| a.effective_sidebar_icon_gap().round() as u16,
+                    |a, v| a.sidebar_icon_gap_px = v,
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.advanced_surfaces_card"))
+                        .mb_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_spacing",
+                    "settings.advanced_spacing_desc",
+                    SPACING_PRESETS,
+                    "adv-spacing-select",
+                    |a| a.spacing_px,
+                    |a, v| a.spacing_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_card_padding",
+                    "settings.advanced_card_padding_desc",
+                    CARD_PAD_PRESETS,
+                    "adv-card-padding-select",
+                    |a| a.card_padding_px,
+                    |a, v| a.card_padding_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_card_gap",
+                    "settings.advanced_card_gap_desc",
+                    CARD_GAP_PRESETS,
+                    "adv-card-gap-select",
+                    |a| a.card_gap_px,
+                    |a, v| a.card_gap_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_dialog_padding",
+                    "settings.advanced_dialog_padding_desc",
+                    DIALOG_PAD_PRESETS,
+                    "adv-dialog-padding-select",
+                    |a| a.dialog_padding_px,
+                    |a, v| a.dialog_padding_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_menu_padding",
+                    "settings.advanced_menu_padding_desc",
+                    MENU_PAD_PRESETS,
+                    "adv-menu-padding-select",
+                    |a| a.menu_padding_px,
+                    |a, v| a.menu_padding_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_button_pad_x",
+                    "settings.advanced_button_pad_x_desc",
+                    BTN_PAD_X_PRESETS,
+                    "adv-button-pad-x-select",
+                    |a| a.button_padding_x_px,
+                    |a, v| a.button_padding_x_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_tabs_padding",
+                    "settings.advanced_tabs_padding_desc",
+                    TABS_PAD_PRESETS,
+                    "adv-tabs-padding-select",
+                    |a| a.tabs_list_padding_px,
+                    |a, v| a.tabs_list_padding_px = v,
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.advanced_elevation_card"))
+                        .mb_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_border_width")),
+                    move || SharedString::from(t!("settings.advanced_border_width_desc")),
+                    ui_select(
+                        border_width_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.border_width_tenths;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.border_width_tenths;
+                            SharedString::from(match cur {
+                                None => t!("settings.advanced_as_style"),
+                                Some(0) => "0 px".to_owned(),
+                                Some(10) => "1 px".to_owned(),
+                                Some(15) => "1.5 px".to_owned(),
+                                Some(v) => format!("{:.1} px", f32::from(v) / 10.0),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_border_width"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.border_width_tenths = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-border-width-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_card_border")),
+                    move || SharedString::from(t!("settings.advanced_card_border_desc")),
+                    ui_select(
+                        card_border_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.card_border_visible;
+                            Some(SharedString::from(match cur {
+                                None => "auto",
+                                Some(false) => "none",
+                                Some(true) => "hairline",
+                            }))
+                        },
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.card_border_visible;
+                            SharedString::from(match cur {
+                                None => t!("settings.advanced_as_style"),
+                                Some(false) => t!("settings.advanced_borderless"),
+                                Some(true) => t!("settings.advanced_hairline"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_card_border"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = match id.as_ref() {
+                                    "none" => Some(false),
+                                    "hairline" => Some(true),
+                                    _ => None,
+                                };
+                                store.update_advanced_theme(|a| a.card_border_visible = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-card-border-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_card_shadow")),
+                    move || SharedString::from(t!("settings.advanced_card_shadow_desc")),
+                    ui_select(
+                        shadow_items(),
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.card_shadow;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(shadow_label(
+                                store.theme_choice.get().look.advanced.card_shadow,
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_card_shadow"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.card_shadow = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-card-shadow-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_popover_shadow")),
+                    move || SharedString::from(t!("settings.advanced_popover_shadow_desc")),
+                    ui_select(
+                        shadow_items(),
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.popover_shadow;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(shadow_label(
+                                store.theme_choice.get().look.advanced.popover_shadow,
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_popover_shadow"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.popover_shadow = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-popover-shadow-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_input_shadow")),
+                    move || SharedString::from(t!("settings.advanced_input_shadow_desc")),
+                    ui_select(
+                        input_shadow_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.input_shadow;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(shadow_label(
+                                store.theme_choice.get().look.advanced.input_shadow,
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_input_shadow"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.input_shadow = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-input-shadow-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_ring_width")),
+                    move || SharedString::from(t!("settings.advanced_ring_width_desc")),
+                    ui_select(
+                        ring_width_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.ring_width_px;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.ring_width_px;
+                            SharedString::from(cur.map_or_else(
+                                || t!("settings.advanced_as_style"),
+                                |v| format!("{v} px"),
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_ring_width"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.ring_width_px = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-ring-width-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_icon_stroke")),
+                    move || SharedString::from(t!("settings.advanced_icon_stroke_desc")),
+                    ui_select(
+                        icon_stroke_items,
+                        move || {
+                            let cur = store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .icon_stroke_hundredths;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .icon_stroke_hundredths;
+                            SharedString::from(cur.map_or_else(
+                                || t!("settings.advanced_as_style"),
+                                |v| format!("{:.2}", f32::from(v) / 100.0),
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_icon_stroke"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u16>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.icon_stroke_hundredths = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-icon-stroke-select"),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.advanced_motion_card"))
+                        .mb_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_text_control",
+                    "settings.advanced_text_control_desc",
+                    TEXT_CTRL_PRESETS,
+                    "adv-text-control-select",
+                    |a| a.text_control_px,
+                    |a, v| a.text_control_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_card_title_size",
+                    "settings.advanced_card_title_size_desc",
+                    CARD_TITLE_PRESETS,
+                    "adv-card-title-size-select",
+                    |a| a.card_title_font_size_px,
+                    |a, v| a.card_title_font_size_px = v,
+                ))
+                .child(ui_separator())
+                .child(advanced_opt_px_select(
+                    store,
+                    "settings.advanced_dialog_title_size",
+                    "settings.advanced_dialog_title_size_desc",
+                    DIALOG_TITLE_PRESETS,
+                    "adv-dialog-title-size-select",
+                    |a| a.dialog_title_font_size_px,
+                    |a, v| a.dialog_title_font_size_px = v,
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_button_weight")),
+                    move || SharedString::from(t!("settings.advanced_button_weight_desc")),
+                    ui_select(
+                        button_weight_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.button_font_weight;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(
+                                match store.theme_choice.get().look.advanced.button_font_weight {
+                                    None => t!("settings.advanced_as_style"),
+                                    Some(400) => t!("settings.advanced_weight_400"),
+                                    Some(500) => t!("settings.advanced_weight_500"),
+                                    Some(_) => t!("settings.advanced_weight_600"),
+                                },
+                            )
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_button_weight"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u16>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.button_font_weight = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-button-weight-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_duration")),
+                    move || SharedString::from(t!("settings.advanced_duration_desc")),
+                    ui_select(
+                        duration_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.duration_ms;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.duration_ms;
+                            SharedString::from(cur.map_or_else(
+                                || t!("settings.advanced_as_style"),
+                                |v| format!("{v} ms"),
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_duration"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u16>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.duration_ms = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-duration-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_scale_active")),
+                    move || SharedString::from(t!("settings.advanced_scale_active_desc")),
+                    ui_select(
+                        scale_active_items,
+                        move || {
+                            let cur = store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .scale_active_hundredths;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .scale_active_hundredths;
+                            SharedString::from(cur.map_or_else(
+                                || t!("settings.advanced_as_style"),
+                                |v| format!("{:.2}", f32::from(v) / 100.0),
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_scale_active"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u16>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.scale_active_hundredths = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-scale-active-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_tooltip_delay")),
+                    move || SharedString::from(t!("settings.advanced_tooltip_delay_desc")),
+                    ui_select(
+                        tooltip_delay_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.tooltip_delay_ms;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.tooltip_delay_ms;
+                            SharedString::from(cur.map_or_else(
+                                || t!("settings.advanced_as_style"),
+                                |v| format!("{v} ms"),
+                            ))
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_tooltip_delay"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u16>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.tooltip_delay_ms = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-tooltip-delay-select"),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.advanced_conventions_card"))
+                        .mb_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_menu_icons")),
+                    move || SharedString::from(t!("settings.advanced_menu_icons_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .menu_item_icon_visible
+                                .unwrap_or(true)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_menu_icons"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| a.menu_item_icon_visible = Some(*on));
+                        },
+                    )
+                    .test_id("adv-menu-icons-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_menu_seps")),
+                    move || SharedString::from(t!("settings.advanced_menu_seps_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .menu_group_separator_visible
+                                .unwrap_or(true)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_menu_seps"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| {
+                                a.menu_group_separator_visible = Some(*on);
+                            });
+                        },
+                    )
+                    .test_id("adv-menu-seps-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_menu_shortcuts")),
+                    move || SharedString::from(t!("settings.advanced_menu_shortcuts_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .menu_shortcut_visible
+                                .unwrap_or(true)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_menu_shortcuts"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| a.menu_shortcut_visible = Some(*on));
+                        },
+                    )
+                    .test_id("adv-menu-shortcuts-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_input_clear")),
+                    move || SharedString::from(t!("settings.advanced_input_clear_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .input_clear_button_visible
+                                .unwrap_or(false)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_input_clear"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| {
+                                a.input_clear_button_visible = Some(*on);
+                            });
+                        },
+                    )
+                    .test_id("adv-input-clear-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_link_underline")),
+                    move || SharedString::from(t!("settings.advanced_link_underline_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .link_hover_underline
+                                .unwrap_or(true)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_link_underline"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| a.link_hover_underline = Some(*on));
+                        },
+                    )
+                    .test_id("adv-link-underline-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_table_stripes")),
+                    move || SharedString::from(t!("settings.advanced_table_stripes_desc")),
+                    ui_switch(
+                        move || {
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .table_row_stripe_visible
+                                .unwrap_or(false)
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_table_stripes"))),
+                        move |on: &bool| {
+                            store.update_advanced_theme(|a| a.table_row_stripe_visible = Some(*on));
+                        },
+                    )
+                    .test_id("adv-table-stripes-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.advanced_toast_placement")),
+                    move || SharedString::from(t!("settings.advanced_toast_placement_desc")),
+                    ui_select(
+                        toast_placement_items,
+                        move || {
+                            let cur = store.theme_choice.get().look.advanced.toast_placement;
+                            Some(SharedString::from(
+                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(
+                                match store.theme_choice.get().look.advanced.toast_placement {
+                                    None => t!("settings.advanced_as_style"),
+                                    Some(0) => t!("settings.advanced_toast_0"),
+                                    Some(1) => t!("settings.advanced_toast_1"),
+                                    Some(2) => t!("settings.advanced_toast_2"),
+                                    Some(3) => t!("settings.advanced_toast_3"),
+                                    Some(4) => t!("settings.advanced_toast_4"),
+                                    Some(_) => t!("settings.advanced_toast_5"),
+                                },
+                            )
+                        },
+                        move || Some(SharedString::from(t!("settings.advanced_toast_placement"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let parsed = if id.as_ref() == "auto" {
+                                    None
+                                } else {
+                                    id.as_ref().parse::<u8>().ok()
+                                };
+                                store.update_advanced_theme(|a| a.toast_placement = parsed);
+                            }
+                        },
+                    )
+                    .min_w(px(164.0))
+                    .test_id("adv-toast-placement-select"),
                 )),
         )
 }

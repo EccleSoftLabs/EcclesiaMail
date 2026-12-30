@@ -8,8 +8,9 @@ use nsh_core::prelude::*;
 
 use crate::state::AppStore;
 use crate::ui::{
-    BadgeTone, ControlSize, UiIcon, ui_avatar, ui_badge, ui_card, ui_icon_button, ui_input,
-    ui_nav_row, ui_section_header, ui_separator,
+    BadgeTone, ControlSize, DIALOG_BODY_PAD_X, DIALOG_CLOSE_DIAMETER, DIALOG_CORNER_GAP, UiIcon,
+    dialog_close_inline_button, ui_avatar, ui_badge, ui_card, ui_input, ui_nav_row,
+    ui_section_header, ui_separator,
 };
 
 fn localized_cadence(cadence: RelationshipCadence) -> String {
@@ -32,8 +33,10 @@ pub fn dossier_drawer(store: AppStore) -> impl IntoElement {
         .border_s_color(move || theme().border)
         .child(
             view()
-                .px_4()
-                .py_3()
+                .min_h(px(DIALOG_CLOSE_DIAMETER + DIALOG_CORNER_GAP * 2.0))
+                .ps(px(DIALOG_BODY_PAD_X))
+                .pe(px(DIALOG_CORNER_GAP))
+                .py(px(DIALOG_CORNER_GAP))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -44,13 +47,9 @@ pub fn dossier_drawer(store: AppStore) -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().sidebar_foreground),
                 )
-                .child(ui_icon_button(
-                    UiIcon::Close,
-                    move || Some(SharedString::from(t!("viewport.close"))),
-                    ControlSize::Sm,
-                    || false,
-                    move || store.dossier_open.set(false),
-                )),
+                .child(dialog_close_inline_button(move || {
+                    store.dossier_open.set(false)
+                })),
         )
         .child(ui_separator())
         .child(scroll().flex_1().child(dossier_body(store, None)))

@@ -629,7 +629,11 @@ fn decode_armored_block(
     let end = after_begin
         .find(end_marker)
         .ok_or_else(|| PqcError::InvalidFormat("missing armor end marker".to_owned()))?;
-    let body = &after_begin[..end];
+    let raw_body = after_begin[..end].trim_start_matches([' ', '\t']);
+    let body = raw_body
+        .strip_prefix("\r\n")
+        .or_else(|| raw_body.strip_prefix('\n'))
+        .unwrap_or(raw_body);
 
     let mut b64 = String::with_capacity(body.len());
     let mut in_headers = true;

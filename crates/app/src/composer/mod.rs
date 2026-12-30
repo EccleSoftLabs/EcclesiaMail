@@ -17,9 +17,10 @@ use crate::composer::slash::slash_command_bar;
 use crate::state::{AppStore, SignaturePreset};
 use crate::theme::warning;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_badge, ui_button, ui_icon_button, ui_input, ui_input_spellcheck,
-    ui_menu, ui_menu_item, ui_menu_separator, ui_select, ui_separator, ui_textarea,
+    BadgeTone, ButtonVariant, ControlSize, DIALOG_CORNER_RADIUS, DialogPlacement, UiIcon,
+    dialog_body, dialog_card, dialog_close_button, dialog_header, dismissible_dialog, icon,
+    ui_badge, ui_button, ui_icon_button, ui_input, ui_input_spellcheck, ui_menu, ui_menu_item,
+    ui_menu_separator, ui_select, ui_separator, ui_textarea,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +119,8 @@ pub fn composer_modal(store: AppStore) -> impl IntoElement {
                 .w(px(560.0))
                 .max_w(relative(1.0))
                 .overflow_hidden()
-                .rounded(px(12.0))
-                .border_curve(BorderCurve::Continuous)
+                .rounded(px(DIALOG_CORNER_RADIUS))
+                .border_curve(BorderCurve::Circular)
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -323,130 +324,120 @@ fn composer_surface(
         .collect();
 
     let base = if docked {
-        view().w_full().min_w(px(0.0)).p_4().gap_2p5()
+        view().w_full().min_w(px(0.0)).relative()
     } else {
         view()
             .w(px(680.0))
             .max_w(relative(1.0))
             .min_w(px(0.0))
-            .p_5()
-            .gap_3()
+            .relative()
     };
 
     base.test_id("composer-modal")
         .bg(move || theme().popover)
+        .child(dialog_close_button(close_autosave))
         .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(UiIcon::Compose, 16.0, move || theme().primary))
-                        .child(
-                            text(move || t!("composer.title"))
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().popover_foreground),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(when(
-                            move || {
-                                let st = lint_status.get();
-                                !st.has_missing_attachment && !st.missing_recipient
-                            },
-                            move || {
-                                ui_badge(
-                                    move || SharedString::from(t!("composer.lint_clean")),
-                                    BadgeTone::Success,
-                                    Some(UiIcon::ShieldCheck),
-                                )
-                                .test_id("linter-clean-badge")
-                            },
-                        ))
-                        .child(ui_button(
-                            move || {
-                                SharedString::from(if rich_mode.get() {
-                                    t!("composer.mode_markdown")
-                                } else {
-                                    t!("composer.mode_rich")
-                                })
-                            },
-                            ButtonVariant::Ghost,
-                            ControlSize::Sm,
-                            None,
-                            move || rich_mode.update(|v| *v = !*v),
-                        ))
-                        .child(
-                            ui_icon_button(
-                                UiIcon::Minimize,
-                                move || Some(SharedString::from(t!("composer.minimize"))),
-                                ControlSize::Sm,
-                                || false,
-                                move || {
-                                    batch(|| {
-                                        store.composer_docked.set(true);
-                                        store.composer_minimized.set(true);
-                                    });
-                                },
+            dialog_header(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(UiIcon::Compose, 16.0, move || theme().primary))
+                    .child(
+                        text(move || t!("composer.title"))
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().popover_foreground),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(when(
+                        move || {
+                            let st = lint_status.get();
+                            !st.has_missing_attachment && !st.missing_recipient
+                        },
+                        move || {
+                            ui_badge(
+                                move || SharedString::from(t!("composer.lint_clean")),
+                                BadgeTone::Success,
+                                Some(UiIcon::ShieldCheck),
                             )
-                            .test_id("composer-minimize-btn"),
-                        )
-                        .child(
-                            ui_icon_button(
-                                UiIcon::Maximize,
-                                move || {
-                                    Some(SharedString::from(if docked {
-                                        t!("composer.pop_out")
-                                    } else {
-                                        t!("composer.dock")
-                                    }))
-                                },
-                                ControlSize::Sm,
-                                move || !docked,
-                                move || {
-                                    batch(|| {
-                                        store.composer_docked.set(!docked);
-                                        store.composer_minimized.set(false);
-                                    });
-                                },
-                            )
-                            .test_id("composer-dock-toggle-btn"),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Close,
-                            move || Some(SharedString::from(t!("viewport.close"))),
+                            .test_id("linter-clean-badge")
+                        },
+                    ))
+                    .child(ui_button(
+                        move || {
+                            SharedString::from(if rich_mode.get() {
+                                t!("composer.mode_markdown")
+                            } else {
+                                t!("composer.mode_rich")
+                            })
+                        },
+                        ButtonVariant::Ghost,
+                        ControlSize::Sm,
+                        None,
+                        move || rich_mode.update(|v| *v = !*v),
+                    ))
+                    .child(
+                        ui_icon_button(
+                            UiIcon::Minimize,
+                            move || Some(SharedString::from(t!("composer.minimize"))),
                             ControlSize::Sm,
                             || false,
-                            close_autosave,
-                        )),
-                ),
+                            move || {
+                                batch(|| {
+                                    store.composer_docked.set(true);
+                                    store.composer_minimized.set(true);
+                                });
+                            },
+                        )
+                        .test_id("composer-minimize-btn"),
+                    )
+                    .child(
+                        ui_icon_button(
+                            UiIcon::Maximize,
+                            move || {
+                                Some(SharedString::from(if docked {
+                                    t!("composer.pop_out")
+                                } else {
+                                    t!("composer.dock")
+                                }))
+                            },
+                            ControlSize::Sm,
+                            move || !docked,
+                            move || {
+                                batch(|| {
+                                    store.composer_docked.set(!docked);
+                                    store.composer_minimized.set(false);
+                                });
+                            },
+                        )
+                        .test_id("composer-dock-toggle-btn"),
+                    ),
+            ),
         )
+        .child(ui_separator())
         .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
+            dialog_body()
+                .gap_2p5()
                 .child(
-                    text(move || t!("composer.from"))
-                        .w(px(56.0))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            text(move || t!("composer.from"))
+                                .w(px(56.0))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
                 .child(ui_select(
                     from_items,
                     move || Some(SharedString::from(store.draft_from.get())),
@@ -909,6 +900,7 @@ fn composer_surface(
                     )
                     .test_id("composer-send-btn"),
                 ),
+        ),
         )
 }
 

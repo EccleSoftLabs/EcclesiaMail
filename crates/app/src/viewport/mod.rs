@@ -9,17 +9,22 @@ pub mod grid_view;
 pub mod shield_banner;
 pub mod url_hover;
 
+use std::collections::BTreeSet;
+
 use ecclesiamail_core::MailboxRole;
 use ecclesiamail_sync::dossier::RelationshipCadence;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::state::{AppStore, ComposerOpenMode, ConversationMessage, ReaderMode, WorkspaceSection};
+use crate::state::{
+    AppStore, ComposerOpenMode, ConversationMessage, ReaderMode, ThreadStyle, WorkspaceSection,
+};
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, animate_structural_layout,
-    dialog_card, dismissible_dialog, dynamic_icon, icon, opaque_canvas, ui_avatar_tinted, ui_badge,
-    ui_button, ui_empty_state, ui_hover_card, ui_icon_button, ui_menu, ui_menu_item,
-    ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_textarea, with_row_motion,
+    dialog_body, dialog_card, dialog_close_button, dialog_header, dismissible_dialog, dynamic_icon,
+    icon, opaque_canvas, ui_avatar_tinted, ui_badge, ui_button, ui_button_icon_sized,
+    ui_empty_state, ui_hover_card, ui_icon_button, ui_icon_button_sized, ui_menu, ui_menu_item,
+    ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_textarea, ui_tooltip, with_row_motion,
 };
 
 use self::attachment_preview::{attachment_preview_sheet, attachment_strip};
@@ -77,6 +82,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 .map(|r| (r.message_count, r.timestamp_ms))
                         });
                         let mode = store.reader_mode.get();
+                        let thread_style = store.thread_style.get();
                         let surface = store.effective_surface_mode(&tid);
                         let blind_loaded = store.blind_images_loaded.with(|set| set.contains(&tid));
                         let unsubscribe_target = store.one_click_unsubscribe_target(&tid);
@@ -124,18 +130,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             );
                         }
 
-                        let mut body = view().w_full().min_w(px(0.0)).gap_4().child(subject_block);
-
-                        // Render earlier conversation messages as collapsed-by-default cards.
-                        if conv.len() > 1 {
-                            let mut history = view().w_full().min_w(px(0.0)).gap_2();
-                            for earlier in &conv[..conv.len() - 1] {
-                                history = history.child(earlier_message_card(earlier));
-                            }
-                            body = body.child(history);
-                        }
-
-                        // Full metadata header for the latest message in the conversation.
+                        // Full metadata for the latest message in the conversation.
                         let latest_meta = conv.last();
                         let sender_name = latest_meta
                             .map(|m| m.sender_name.to_string())
@@ -179,6 +174,138 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 rendered.mime.cc.iter().map(|a| a.address.clone()).collect()
                             });
 
+                        let latest_body_view: AnyElement = match mode {
+                            ReaderMode::StructuredGrid => render_native_email_doc(
+                                store,
+                                tid.clone(),
+                                &rendered.native_doc,
+                                blind_loaded,
+                            )
+                            .into_element(),
+                            ReaderMode::EditorialReader => {
+                                editorial_reader_view(store, &rendered.editorial_doc, surface)
+                                    .into_element()
+                            }
+                        };
+
+                        if thread_style == ThreadStyle::Conversational {
+                            let mut body = view()
+                                .test_id("viewport-conversational-stream")
+                                .w_full()
+                                .min_w(px(0.0))
+                                .gap_3p5()
+                                .child(subject_block)
+                                .child(shield_banner_view(
+                                    store,
+                                    tid.clone(),
+                                    &rendered.native_doc.shield,
+                                    &rendered.mime.auth_badges,
+                                    &rendered.native_doc.surface_hint,
+                                    surface,
+                                    blind_loaded,
+                                    unsubscribe_target,
+                                ));
+
+                            let participant_count = count_thread_participants(
+                                &conv,
+                                &sender_email,
+                                &to_recipients,
+                                &cc_recipients,
+                            );
+                            let show_bubble_headers = participant_count >= 3;
+
+                            let mut stream = view().w_full().min_w(px(0.0)).gap_1();
+                            let mut prev_day: Option<String> = None;
+                            let mut prev_sender: Option<String> = None;
+
+                            if conv.len() > 1 {
+                                for earlier in &conv[..conv.len() - 1] {
+                                    let day = earlier.date_group.to_string();
+                                    let sender_key = earlier.sender_email.to_ascii_lowercase();
+                                    let day_changed = prev_day.as_deref() != Some(day.as_str());
+                                    if day_changed && !day.is_empty() {
+                                        stream = stream.child(date_divider_pill(day.clone()));
+                                    }
+                                    let tight_follow = !day_changed
+                                        && prev_sender.as_deref() == Some(sender_key.as_str());
+                                    stream = stream.child(
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .pt(if day_changed || tight_follow {
+                                                px(2.0)
+                                            } else {
+                                                px(8.0)
+                                            })
+                                            .child(conversational_earlier_bubble(
+                                                earlier,
+                                                show_bubble_headers,
+                                            )),
+                                    );
+                                    prev_day = Some(day);
+                                    prev_sender = Some(sender_key);
+                                }
+                            }
+
+                            let latest_day = latest_meta
+                                .map(|m| m.date_group.to_string())
+                                .unwrap_or_default();
+                            let latest_is_outbound = latest_meta.is_some_and(|m| m.is_outbound);
+                            let latest_sender_key = sender_email.to_ascii_lowercase();
+                            let latest_day_changed =
+                                prev_day.as_deref() != Some(latest_day.as_str());
+                            if latest_day_changed && !latest_day.is_empty() {
+                                stream = stream.child(date_divider_pill(latest_day));
+                            }
+                            let latest_tight = !latest_day_changed
+                                && prev_sender.as_deref() == Some(latest_sender_key.as_str());
+
+                            stream = stream.child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .pt(if latest_day_changed || latest_tight {
+                                        px(2.0)
+                                    } else {
+                                        px(8.0)
+                                    })
+                                    .child(conversational_latest_bubble(
+                                        store,
+                                        sender_name,
+                                        sender_email,
+                                        date_label,
+                                        to_recipients,
+                                        cc_recipients,
+                                        latest_is_outbound,
+                                        show_bubble_headers,
+                                        latest_body_view,
+                                        (!rendered.mime.attachments.is_empty()).then(|| {
+                                            attachment_strip(store, &rendered.mime.attachments)
+                                                .into_element()
+                                        }),
+                                    )),
+                            );
+
+                            body = body.child(stream).child(inline_quick_reply_box(store));
+                            return body.into_element();
+                        }
+
+                        let mut body = view()
+                            .test_id("viewport-stacked-stream")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .gap_4()
+                            .child(subject_block);
+
+                        // Render earlier conversation messages as collapsed-by-default cards.
+                        if conv.len() > 1 {
+                            let mut history = view().w_full().min_w(px(0.0)).gap_2();
+                            for earlier in &conv[..conv.len() - 1] {
+                                history = history.child(earlier_message_card(earlier));
+                            }
+                            body = body.child(history);
+                        }
+
                         body = body
                             .child(latest_message_header(
                                 store,
@@ -197,21 +324,8 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 surface,
                                 blind_loaded,
                                 unsubscribe_target,
-                            ));
-
-                        body = match mode {
-                            ReaderMode::StructuredGrid => body.child(render_native_email_doc(
-                                store,
-                                tid.clone(),
-                                &rendered.native_doc,
-                                blind_loaded,
-                            )),
-                            ReaderMode::EditorialReader => body.child(editorial_reader_view(
-                                store,
-                                &rendered.editorial_doc,
-                                surface,
-                            )),
-                        };
+                            ))
+                            .child(latest_body_view);
 
                         if !rendered.mime.attachments.is_empty() {
                             body = body.child(attachment_strip(store, &rendered.mime.attachments));
@@ -301,32 +415,36 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                 .flex_wrap()
                 .min_w(px(0.0))
                 .gap_1p5()
-                .child(ui_button(
+                .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.reply")),
                     ButtonVariant::Secondary,
-                    ControlSize::Sm,
+                    ControlSize::Lg,
                     Some(UiIcon::Reply),
+                    28.0,
                     move || store.open_composer(ComposerOpenMode::Reply),
                 ))
-                .child(ui_button(
+                .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.reply_all")),
                     ButtonVariant::Ghost,
-                    ControlSize::Sm,
+                    ControlSize::Lg,
                     Some(UiIcon::ReplyAll),
+                    28.0,
                     move || store.open_composer(ComposerOpenMode::ReplyAll),
                 ))
-                .child(ui_button(
+                .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.forward")),
                     ButtonVariant::Ghost,
-                    ControlSize::Sm,
+                    ControlSize::Lg,
                     Some(UiIcon::Forward),
+                    28.0,
                     move || store.open_composer(ComposerOpenMode::Forward),
                 ))
                 .child(
-                    ui_icon_button(
+                    ui_icon_button_sized(
                         UiIcon::Code,
+                        28.0,
                         move || Some(SharedString::from(t!("viewport.source_btn"))),
-                        ControlSize::Sm,
+                        ControlSize::Lg,
                         move || store.raw_source_open.get(),
                         move || store.raw_source_open.update(|v| *v = !*v),
                     )
@@ -340,18 +458,18 @@ fn viewport_more_menu(store: AppStore) -> impl IntoElement {
     ui_menu(
         view()
             .test_id("viewport-more-btn")
-            .min_h(px(26.0))
+            .min_h(px(36.0))
             .px_2()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .rounded(px(6.0))
             .border_curve(BorderCurve::Continuous)
             .label(move || SharedString::from(t!("viewport.more_actions")))
             .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
             .active(|s| s.bg(move || theme().accent))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-            .child(icon(UiIcon::MoreHorizontal, 14.0, move || {
+            .child(icon(UiIcon::MoreHorizontal, 28.0, move || {
                 theme().foreground
             }))
             .child(
@@ -556,22 +674,34 @@ fn earlier_message_card(msg: &ConversationMessage) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .gap_0p5()
-                        .children((!to_line.is_empty()).then(|| {
-                            text(t!("viewport.to_line", recipients = to_line.as_str()))
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground)
-                        }))
+                        .child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(view().flex_1().min_w(px(0.0)).children(
+                                    (!to_line.is_empty()).then(|| {
+                                        text(t!("viewport.to_line", recipients = to_line.as_str()))
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground)
+                                    }),
+                                ))
+                                .child(
+                                    text(date_str)
+                                        .flex_shrink(0.0)
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
                         .children((!cc_line.is_empty()).then(|| {
                             text(format!("{}: {cc_line}", t!("composer.cc")))
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground)
-                        }))
-                        .child(
-                            text(date_str)
-                                .text_xs()
-                                .tabular_nums()
-                                .text_color(move || theme().muted_foreground),
-                        ),
+                        })),
                 )
                 .child(
                     text(body_str)
@@ -817,20 +947,35 @@ fn latest_message_header(
                         .text_xs()
                         .text_color(move || theme().muted_foreground),
                 )
-                .children((!to_str.is_empty()).then(|| {
-                    text(t!("viewport.to_line", recipients = to_str.as_str()))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                }))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .children((!to_str.is_empty()).then(|| {
+                                    text(t!("viewport.to_line", recipients = to_str.as_str()))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground)
+                                })),
+                        )
+                        .children((!date_str.is_empty()).then(|| {
+                            text(date_str)
+                                .flex_shrink(0.0)
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground)
+                        })),
+                )
                 .children((!cc_str.is_empty()).then(|| {
                     text(format!("{}: {cc_str}", t!("composer.cc")))
                         .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                }))
-                .children((!date_str.is_empty()).then(|| {
-                    text(date_str)
-                        .text_xs()
-                        .tabular_nums()
                         .text_color(move || theme().muted_foreground)
                 }))
         }))
@@ -956,6 +1101,534 @@ fn sender_avatar_seed(email: &str, name: &str) -> u64 {
     hash
 }
 
+fn canonical_participant_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>'))
+        && end > start + 1
+    {
+        &trimmed[start + 1..end]
+    } else {
+        trimmed
+    };
+    let normalized = addr.trim().to_ascii_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn count_thread_participants(
+    conv: &[ConversationMessage],
+    latest_sender_email: &str,
+    latest_to: &[String],
+    latest_cc: &[String],
+) -> usize {
+    let mut set = BTreeSet::new();
+    for msg in conv {
+        if let Some(addr) = canonical_participant_key(msg.sender_email.as_ref()) {
+            set.insert(addr);
+        }
+        for r in &msg.to_recipients {
+            if let Some(addr) = canonical_participant_key(r.as_ref()) {
+                set.insert(addr);
+            }
+        }
+        for r in &msg.cc_recipients {
+            if let Some(addr) = canonical_participant_key(r.as_ref()) {
+                set.insert(addr);
+            }
+        }
+    }
+    if let Some(addr) = canonical_participant_key(latest_sender_email) {
+        set.insert(addr);
+    }
+    for r in latest_to.iter().chain(latest_cc.iter()) {
+        if let Some(addr) = canonical_participant_key(r) {
+            set.insert(addr);
+        }
+    }
+    set.len()
+}
+
+fn sender_tooltip_text(sender_name: &str, sender_email: &str) -> SharedString {
+    if sender_name.trim().is_empty() {
+        SharedString::from(t!("viewport.from_line", sender = sender_email))
+    } else if sender_email.trim().is_empty() || sender_name.eq_ignore_ascii_case(sender_email) {
+        SharedString::from(t!("viewport.from_line", sender = sender_name))
+    } else {
+        let combined = format!("{sender_name} <{sender_email}>");
+        SharedString::from(t!("viewport.from_line", sender = combined.as_str()))
+    }
+}
+
+fn outbound_bubble_bg() -> AdaptiveColor {
+    let card = theme().card;
+    let primary = theme().primary;
+    AdaptiveColor::new(
+        card.light.mix_oklab(primary.light, 0.11),
+        card.dark.mix_oklab(primary.dark, 0.18),
+    )
+}
+
+fn outbound_bubble_border() -> AdaptiveColor {
+    let border = theme().border;
+    let primary = theme().primary;
+    AdaptiveColor::new(
+        border.light.mix_oklab(primary.light, 0.34),
+        border.dark.mix_oklab(primary.dark, 0.42),
+    )
+}
+
+fn bubble_shell(is_outbound: bool) -> View {
+    let base = view()
+        .max_w(relative(0.84))
+        .min_w(px(240.0))
+        .border_1()
+        .rounded_ss(px(16.0))
+        .rounded_se(px(16.0));
+    if is_outbound {
+        base.self_end()
+            .rounded_es(px(16.0))
+            .rounded_ee(px(0.0))
+            .bg(outbound_bubble_bg)
+            .border_color(outbound_bubble_border)
+    } else {
+        base.self_start()
+            .rounded_ee(px(16.0))
+            .rounded_es(px(0.0))
+            .bg(move || theme().card)
+            .border_color(move || theme().border)
+    }
+}
+
+fn date_divider_pill(label: String) -> View {
+    view()
+        .w_full()
+        .py_1p5()
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .px_3()
+                .py_0p5()
+                .rounded_full()
+                .bg(move || theme().muted.opacity(0.85))
+                .child(
+                    text(label)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
+fn conversational_earlier_bubble(msg: &ConversationMessage, show_header: bool) -> View {
+    let expanded = signal(false);
+    let is_outbound = msg.is_outbound;
+    let seed = sender_avatar_seed(&msg.sender_email, &msg.sender_name);
+    let initials = sender_initials(&msg.sender_name, &msg.sender_email);
+    let sender_name = msg.sender_name.clone();
+    let snippet = msg.snippet.clone();
+    let date_label = msg.date_label.clone();
+    let date_open = date_label.clone();
+    let hover_tip = sender_tooltip_text(msg.sender_name.as_ref(), msg.sender_email.as_ref());
+    let hover_tip_open = hover_tip.clone();
+    let to_joined = msg
+        .to_recipients
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cc_joined = msg
+        .cc_recipients
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body_summary = msg.rendered_body_summary.clone();
+    let attachment_names = msg.attachments.clone();
+    let a11y_label: SharedString = format!("{} - {}", msg.sender_name, msg.date_label).into();
+
+    let header_row = when(
+        move || !expanded.get() || show_header,
+        move || {
+            let sender_name = sender_name.clone();
+            let snippet = snippet.clone();
+            let date_label = date_label.clone();
+            let initials = initials.clone();
+            let a11y_label = a11y_label.clone();
+            let hover_tip = hover_tip.clone();
+            with_row_motion(
+                view()
+                    .focusable(true)
+                    .role(AccessibilityRole::Button)
+                    .label(a11y_label)
+                    .tooltip(ui_tooltip(move || hover_tip.clone()))
+                    .on_press(move || expanded.update(|v| *v = !*v))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px_3()
+                    .py_2()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded_ss(px(15.0))
+                    .rounded_se(px(15.0))
+                    .hover(|s| s.bg(move || theme().accent.opacity(0.32)))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .children(
+                                show_header.then(|| ui_avatar_tinted(initials, move || seed, 22.0)),
+                            )
+                            .children(show_header.then(|| {
+                                text(sender_name)
+                                    .flex_shrink(0.0)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || {
+                                        if is_outbound {
+                                            theme().primary
+                                        } else {
+                                            theme().card_foreground
+                                        }
+                                    })
+                            }))
+                            .child(when(
+                                move || !expanded.get(),
+                                move || {
+                                    text(snippet.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground)
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_shrink(0.0)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(when(
+                                move || !expanded.get(),
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            text(date_label.clone())
+                                                .text_xs()
+                                                .tabular_nums()
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .children(is_outbound.then(|| {
+                                            icon(UiIcon::Check, 12.0, move || theme().primary)
+                                        }))
+                                },
+                            ))
+                            .child(when(expanded, move || {
+                                text(move || t!("viewport.collapse"))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            }))
+                            .child(dynamic_icon(
+                                move || {
+                                    if expanded.get() {
+                                        UiIcon::ChevronDown
+                                    } else {
+                                        UiIcon::ChevronRight
+                                    }
+                                },
+                                14.0,
+                                move || theme().muted_foreground,
+                            )),
+                    ),
+            )
+        },
+    );
+
+    view().w_full().min_w(px(0.0)).child(
+        bubble_shell(is_outbound)
+            .test_id(if show_header {
+                "conv-bubble-group"
+            } else {
+                "conv-bubble-direct"
+            })
+            .child(header_row)
+            .child(when(expanded, move || {
+                let to_line = to_joined.clone();
+                let cc_line = cc_joined.clone();
+                let date_str = date_open.clone();
+                let body_str = body_summary.clone();
+                let atts = attachment_names.clone();
+                let tip = hover_tip_open.clone();
+
+                let meta_bar = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .tooltip(ui_tooltip(move || tip.clone()))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .children((!to_line.is_empty()).then(|| {
+                                text(t!("viewport.to_line", recipients = to_line.as_str()))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            })),
+                    )
+                    .child(
+                        view()
+                            .flex_shrink(0.0)
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text(date_str)
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .children(
+                                is_outbound
+                                    .then(|| icon(UiIcon::Check, 12.0, move || theme().primary)),
+                            )
+                            .children((!show_header).then(|| {
+                                ui_icon_button(
+                                    UiIcon::ChevronDown,
+                                    move || Some(SharedString::from(t!("viewport.collapse"))),
+                                    ControlSize::Sm,
+                                    || false,
+                                    move || expanded.set(false),
+                                )
+                            })),
+                    );
+
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px_3()
+                    .pt(if show_header { px(0.0) } else { px(8.0) })
+                    .pb_3()
+                    .gap_2()
+                    .children(show_header.then(ui_separator))
+                    .child(meta_bar)
+                    .children((!cc_line.is_empty()).then(|| {
+                        text(format!("{}: {cc_line}", t!("composer.cc")))
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    }))
+                    .child(
+                        text(body_str)
+                            .w_full()
+                            .max_w(px(680.0))
+                            .selectable(true)
+                            .text_sm()
+                            .line_height(px(21.0))
+                            .text_color(move || theme().card_foreground),
+                    )
+                    .children((!atts.is_empty()).then(move || {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(atts.into_iter().map(|fname| {
+                                ui_badge(fname, BadgeTone::Neutral, Some(UiIcon::Paperclip))
+                            }))
+                    }))
+            })),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "conversational latest bubble composes full message metadata and body element"
+)]
+fn conversational_latest_bubble(
+    store: AppStore,
+    sender_name: String,
+    sender_email: String,
+    date_label: String,
+    to_recipients: Vec<String>,
+    cc_recipients: Vec<String>,
+    is_outbound: bool,
+    show_header: bool,
+    body_element: AnyElement,
+    attachments_element: Option<AnyElement>,
+) -> View {
+    let details_open = signal(false);
+    let seed = sender_avatar_seed(&sender_email, &sender_name);
+    let initials = sender_initials(&sender_name, &sender_email);
+    let display_name: SharedString = if sender_name.is_empty() {
+        sender_email.clone().into()
+    } else {
+        sender_name.clone().into()
+    };
+    let full_from = if sender_name.eq_ignore_ascii_case(&sender_email) || sender_name.is_empty() {
+        sender_email.clone()
+    } else {
+        format!("{sender_name} <{sender_email}>")
+    };
+    let hover_tip = sender_tooltip_text(&sender_name, &sender_email);
+    let hover_tip_meta = hover_tip.clone();
+    let to_joined = to_recipients.join(", ");
+    let cc_joined = cc_recipients.join(", ");
+    let date_meta = date_label.clone();
+
+    let mut bubble = bubble_shell(is_outbound)
+        .test_id(if show_header {
+            "conv-latest-bubble-group"
+        } else {
+            "conv-latest-bubble-direct"
+        })
+        .p_3p5()
+        .gap_2p5();
+
+    if show_header {
+        bubble = bubble
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .tooltip(ui_tooltip(move || hover_tip.clone()))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(ui_avatar_tinted(initials, move || seed, 24.0))
+                            .child(
+                                ui_button(
+                                    display_name,
+                                    ButtonVariant::Ghost,
+                                    ControlSize::Sm,
+                                    None,
+                                    move || {
+                                        animate_structural_layout();
+                                        store.dossier_open.set(true);
+                                    },
+                                )
+                                .test_id("viewport-sender-card-trigger"),
+                            ),
+                    )
+                    .child(
+                        ui_button(
+                            move || {
+                                SharedString::from(if details_open.get() {
+                                    t!("viewport.hide_details")
+                                } else {
+                                    t!("viewport.show_details")
+                                })
+                            },
+                            ButtonVariant::Ghost,
+                            ControlSize::Sm,
+                            None,
+                            move || details_open.update(|v| *v = !*v),
+                        )
+                        .test_id("viewport-header-details-btn"),
+                    ),
+            )
+            .child(ui_separator());
+    }
+
+    bubble = bubble
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .tooltip(ui_tooltip(move || hover_tip_meta.clone()))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .children((!to_joined.is_empty()).then(|| {
+                            text(t!("viewport.to_line", recipients = to_joined.as_str()))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground)
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_shrink(0.0)
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(date_meta)
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .children(
+                            is_outbound.then(|| icon(UiIcon::Check, 12.0, move || theme().primary)),
+                        )
+                        .children((!show_header).then(|| {
+                            ui_button(
+                                move || {
+                                    SharedString::from(if details_open.get() {
+                                        t!("viewport.hide_details")
+                                    } else {
+                                        t!("viewport.show_details")
+                                    })
+                                },
+                                ButtonVariant::Ghost,
+                                ControlSize::Sm,
+                                None,
+                                move || details_open.update(|v| *v = !*v),
+                            )
+                            .test_id("viewport-header-details-btn")
+                        })),
+                ),
+        )
+        .child(when(details_open, move || {
+            let from_str = full_from.clone();
+            let cc_str = cc_joined.clone();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .py_1()
+                .gap_1()
+                .child(
+                    text(t!("viewport.from_line", sender = from_str.as_str()))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .children((!cc_str.is_empty()).then(|| {
+                    text(format!("{}: {cc_str}", t!("composer.cc")))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                }))
+        }))
+        .child(body_element)
+        .children(attachments_element);
+
+    view().w_full().min_w(px(0.0)).child(bubble)
+}
+
 fn raw_source_modal(store: AppStore) -> impl IntoElement {
     when(
         move || store.raw_source_open.get(),
@@ -971,51 +1644,115 @@ fn raw_source_modal(store: AppStore) -> impl IntoElement {
                         .w(px(720.0))
                         .max_w(relative(1.0))
                         .max_h(px(560.0))
-                        .p_5()
-                        .gap_3()
-                        .child(
+                        .child(dialog_close_button(close))
+                        .child(dialog_header(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
+                                .gap_2()
+                                .child(icon(UiIcon::Code, 16.0, move || theme().primary))
                                 .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(UiIcon::Code, 16.0, move || theme().primary))
-                                        .child(
-                                            text(move || t!("viewport.source_title"))
-                                                .role(AccessibilityRole::Header)
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().popover_foreground),
-                                        ),
-                                )
-                                .child(ui_icon_button(
-                                    UiIcon::Close,
-                                    move || Some(SharedString::from(t!("viewport.close"))),
-                                    ControlSize::Sm,
-                                    || false,
-                                    close,
-                                )),
-                        )
+                                    text(move || t!("viewport.source_title"))
+                                        .role(AccessibilityRole::Header)
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
+                                ),
+                        ))
                         .child(ui_separator())
                         .child(
-                            scroll().h(px(420.0)).child(
-                                text(move || {
-                                    store
-                                        .raw_source_for_selected()
-                                        .unwrap_or_else(|| t!("viewport.empty_body"))
-                                })
-                                .selectable(true)
-                                .font_family("JetBrains Mono, Consolas, monospace")
-                                .text_xs()
-                                .text_color(move || theme().foreground),
+                            dialog_body().child(
+                                scroll().h(px(420.0)).child(
+                                    text(move || {
+                                        store
+                                            .raw_source_for_selected()
+                                            .unwrap_or_else(|| t!("viewport.empty_body"))
+                                    })
+                                    .selectable(true)
+                                    .font_family("JetBrains Mono, Consolas, monospace")
+                                    .text_xs()
+                                    .text_color(move || theme().foreground),
+                                ),
                             ),
                         ),
                 ),
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ecclesiamail_core::MessageId;
+
+    fn sample_msg(
+        sender: &'static str,
+        to: &[&'static str],
+        cc: &[&'static str],
+    ) -> ConversationMessage {
+        ConversationMessage {
+            message_id: MessageId::new("m1"),
+            sender_name: SharedString::from(sender),
+            sender_email: SharedString::from(sender),
+            to_recipients: to.iter().map(|s| SharedString::from(*s)).collect(),
+            cc_recipients: cc.iter().map(|s| SharedString::from(*s)).collect(),
+            date_label: SharedString::from("8:21 AM"),
+            date_ms: 0,
+            date_group: SharedString::from("Today"),
+            is_outbound: false,
+            snippet: SharedString::from("Hello"),
+            is_latest: false,
+            rendered_body_summary: SharedString::from("Hello"),
+            attachments: Vec::new(),
+            raw_index: 0,
+        }
+    }
+
+    #[test]
+    fn participant_count_distinguishes_direct_two_person_from_group_threads() {
+        let direct = vec![
+            sample_msg(
+                "alerts@example.org",
+                &["Local Inbox <me@ecclesiamail.local>"],
+                &[],
+            ),
+            sample_msg(
+                "me@ecclesiamail.local",
+                &["Billing Notice <alerts@example.org>"],
+                &[],
+            ),
+        ];
+        assert_eq!(
+            count_thread_participants(
+                &direct,
+                "me@ecclesiamail.local",
+                &["Billing Notice <alerts@example.org>".to_owned()],
+                &[]
+            ),
+            2
+        );
+
+        let group = vec![
+            sample_msg(
+                "alerts@example.org",
+                &["me@ecclesiamail.local", "security@ecclesiamail.local"],
+                &[],
+            ),
+            sample_msg(
+                "security@ecclesiamail.local",
+                &["me@ecclesiamail.local", "alerts@example.org"],
+                &[],
+            ),
+        ];
+        assert_eq!(
+            count_thread_participants(
+                &group,
+                "me@ecclesiamail.local",
+                &["security@ecclesiamail.local".to_owned()],
+                &["alerts@example.org".to_owned()]
+            ),
+            3
+        );
+    }
 }

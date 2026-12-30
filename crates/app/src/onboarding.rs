@@ -18,9 +18,9 @@ use crate::mail_sync::{AccountConnectionProfile, ManualServerOverrides};
 use crate::state::AppStore;
 use crate::theme::success;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_card,
-    dismissible_dialog, icon, ui_badge, ui_button, ui_card, ui_icon_button, ui_input, ui_select,
-    ui_separator, ui_spinner,
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
+    dialog_close_button, dialog_header, dismissible_dialog, icon, ui_badge, ui_button, ui_card,
+    ui_input, ui_select, ui_separator, ui_spinner,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -389,330 +389,338 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
         .h(px(610.0))
         .max_h(px(660.0))
         .min_h(px(440.0))
-        .p_6()
-        .gap_4()
-        .child(
+        .child(dialog_close_button(close))
+        .child(dialog_header(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(UiIcon::ShieldCheck, 18.0, move || theme().primary))
-                        .child(
-                            text(move || t!("onboarding.welcome"))
-                                .role(AccessibilityRole::Header)
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-                .child(ui_icon_button(
-                    UiIcon::Close,
-                    move || Some(t!("viewport.close").into()),
-                    ControlSize::Sm,
-                    || false,
-                    close,
-                )),
-        )
-        .child(
-            text(move || t!("onboarding.subtitle"))
-                .text_sm()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            view()
-                .test_id("onboarding-steps")
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(step_pill(
-                    "onboarding.step_1",
-                    move || preview.with(Option::is_none),
-                    move || preview.with(Option::is_some),
-                ))
-                .child(step_pill(
-                    "onboarding.step_2",
-                    move || preview.with(Option::is_some) && !import_completed.get(),
-                    move || store.has_connected_external_account(),
-                ))
-                .child(step_pill(
-                    "onboarding.step_3",
-                    move || import_completed.get(),
-                    move || import_completed.get(),
-                )),
-        )
+                .child(icon(UiIcon::ShieldCheck, 18.0, move || theme().primary))
+                .child(
+                    text(move || t!("onboarding.welcome"))
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                ),
+        ))
+        .child(ui_separator())
         .child(
-            scroll().flex_1().min_h(px(0.0)).child(
-                view()
-                    .gap_4()
-                    .pe_2()
-                    .child(
-                        nsh_ui::field()
-                            .invalid(move || email_error.with(Option::is_some))
-                            .child(nsh_ui::field_label().child(text(move || {
-                                SharedString::from(t!("onboarding.email_label"))
-                            })))
+            dialog_body()
+                .flex_1()
+                .min_h(px(0.0))
+                .gap_3()
+                .child(
+                    text(move || t!("onboarding.subtitle"))
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .test_id("onboarding-steps")
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(step_pill(
+                            "onboarding.step_1",
+                            move || preview.with(Option::is_none),
+                            move || preview.with(Option::is_some),
+                        ))
+                        .child(step_pill(
+                            "onboarding.step_2",
+                            move || preview.with(Option::is_some) && !import_completed.get(),
+                            move || store.has_connected_external_account(),
+                        ))
+                        .child(step_pill(
+                            "onboarding.step_3",
+                            move || import_completed.get(),
+                            move || import_completed.get(),
+                        )),
+                )
+                .child(
+                    scroll().flex_1().min_h(px(0.0)).child(
+                        view()
+                            .gap_4()
+                            .pe_2()
                             .child(
+                                nsh_ui::field()
+                                    .invalid(move || email_error.with(Option::is_some))
+                                    .child(nsh_ui::field_label().child(text(move || {
+                                        SharedString::from(t!("onboarding.email_label"))
+                                    })))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                ui_input(
+                                                    email_input,
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "onboarding.email_placeholder"
+                                                        ))
+                                                    },
+                                                    ControlSize::Md,
+                                                )
+                                                .accessibility_label(move || {
+                                                    Some(SharedString::from(t!(
+                                                        "onboarding.email_label"
+                                                    )))
+                                                })
+                                                .test_id("onboarding-email-input")
+                                                .flex_1(),
+                                            )
+                                            .child(ui_button(
+                                                move || {
+                                                    SharedString::from(t!("onboarding.discover"))
+                                                },
+                                                ButtonVariant::Primary,
+                                                ControlSize::Md,
+                                                Some(UiIcon::Search),
+                                                run_discover,
+                                            )),
+                                    )
+                                    .child(nsh_ui::field_error().errors(move || {
+                                        email_error
+                                            .get()
+                                            .into_iter()
+                                            .collect::<nsh_ui::FieldErrors>()
+                                    })),
+                            )
+                            .child(when(discovering, move || {
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
+                                    .child(ui_spinner(ControlSize::Sm))
+                                    .child(
+                                        text(move || t!("onboarding.discovering"))
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                            }))
+                            .child(
+                                nsh_ui::field()
+                                    .child(nsh_ui::field_label().child(text(move || {
+                                        SharedString::from(t!("onboarding.credential_label"))
+                                    })))
+                                    .child(
+                                        nsh_ui::input_group()
+                                            .size(nsh_ui::Size::Md)
+                                            .child(
+                                                nsh_ui::input()
+                                                    .masked(true)
+                                                    .value(move || {
+                                                        Some(SharedString::from(
+                                                            credential_input.get(),
+                                                        ))
+                                                    })
+                                                    .on_change(move |next: &String| {
+                                                        credential_input.set(next.clone());
+                                                    })
+                                                    .placeholder(move || {
+                                                        Some(SharedString::from(t!(
+                                                            "onboarding.credential_placeholder"
+                                                        )))
+                                                    })
+                                                    .accessibility_label(move || {
+                                                        Some(SharedString::from(t!(
+                                                            "onboarding.credential_label"
+                                                        )))
+                                                    })
+                                                    .test_id("onboarding-credential-input"),
+                                            )
+                                            .child(
+                                                nsh_ui::input_group_addon()
+                                                    .align(nsh_ui::InputGroupAlign::InlineEnd)
+                                                    .child(nsh_ui::input_group_password_toggle()),
+                                            ),
+                                    )
+                                    .child(nsh_ui::field_description().child(text(move || {
+                                        SharedString::from(t!("onboarding.credential_help"))
+                                    }))),
+                            )
+                            .child(
+                                nsh_ui::field()
+                                    .child(nsh_ui::field_label().child(text(move || {
+                                        SharedString::from(t!("onboarding.byo_oauth_title"))
+                                    })))
                                     .child(
                                         ui_input(
-                                            email_input,
+                                            byo_client_id,
                                             move || {
                                                 SharedString::from(t!(
-                                                    "onboarding.email_placeholder"
+                                                    "onboarding.byo_oauth_placeholder"
                                                 ))
                                             },
-                                            ControlSize::Md,
+                                            ControlSize::Sm,
                                         )
                                         .accessibility_label(move || {
-                                            Some(SharedString::from(t!("onboarding.email_label")))
+                                            Some(SharedString::from(t!(
+                                                "onboarding.byo_oauth_title"
+                                            )))
                                         })
-                                        .test_id("onboarding-email-input")
-                                        .flex_1(),
-                                    )
-                                    .child(ui_button(
-                                        move || SharedString::from(t!("onboarding.discover")),
-                                        ButtonVariant::Primary,
-                                        ControlSize::Md,
-                                        Some(UiIcon::Search),
-                                        run_discover,
-                                    )),
-                            )
-                            .child(nsh_ui::field_error().errors(move || {
-                                email_error
-                                    .get()
-                                    .into_iter()
-                                    .collect::<nsh_ui::FieldErrors>()
-                            })),
-                    )
-                    .child(when(discovering, move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(ui_spinner(ControlSize::Sm))
-                            .child(
-                                text(move || t!("onboarding.discovering"))
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    }))
-                    .child(
-                        nsh_ui::field()
-                            .child(nsh_ui::field_label().child(text(move || {
-                                SharedString::from(t!("onboarding.credential_label"))
-                            })))
-                            .child(
-                                nsh_ui::input_group()
-                                    .size(nsh_ui::Size::Md)
-                                    .child(
-                                        nsh_ui::input()
-                                            .masked(true)
-                                            .value(move || {
-                                                Some(SharedString::from(credential_input.get()))
-                                            })
-                                            .on_change(move |next: &String| {
-                                                credential_input.set(next.clone());
-                                            })
-                                            .placeholder(move || {
-                                                Some(SharedString::from(t!(
-                                                    "onboarding.credential_placeholder"
-                                                )))
-                                            })
-                                            .accessibility_label(move || {
-                                                Some(SharedString::from(t!(
-                                                    "onboarding.credential_label"
-                                                )))
-                                            })
-                                            .test_id("onboarding-credential-input"),
-                                    )
-                                    .child(
-                                        nsh_ui::input_group_addon()
-                                            .align(nsh_ui::InputGroupAlign::InlineEnd)
-                                            .child(nsh_ui::input_group_password_toggle()),
+                                        .test_id("onboarding-byo-oauth-input"),
                                     ),
                             )
-                            .child(nsh_ui::field_description().child(text(move || {
-                                SharedString::from(t!("onboarding.credential_help"))
-                            }))),
-                    )
-                    .child(
-                        nsh_ui::field()
-                            .child(nsh_ui::field_label().child(text(move || {
-                                SharedString::from(t!("onboarding.byo_oauth_title"))
-                            })))
-                            .child(
-                                ui_input(
-                                    byo_client_id,
-                                    move || {
-                                        SharedString::from(t!("onboarding.byo_oauth_placeholder"))
-                                    },
-                                    ControlSize::Sm,
-                                )
-                                .accessibility_label(move || {
-                                    Some(SharedString::from(t!("onboarding.byo_oauth_title")))
-                                })
-                                .test_id("onboarding-byo-oauth-input"),
-                            ),
-                    )
-                    .child(when(
-                        move || preview.with(Option::is_some),
-                        move || {
-                            let p_for_proton = preview;
-                            let items = protocol_items.clone();
-                            ui_card()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
+                            .child(when(
+                                move || preview.with(Option::is_some),
+                                move || {
+                                    let p_for_proton = preview;
+                                    let items = protocol_items.clone();
+                                    ui_card()
                                         .child(
-                                            text(move || {
-                                                preview
-                                                    .get()
-                                                    .map(|p| {
-                                                        t!(
-                                                            "onboarding.tier_result",
-                                                            provider = p.provider_name.as_ref(),
-                                                            tier = p.tier_label.as_ref()
-                                                        )
-                                                    })
-                                                    .unwrap_or_default()
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().card_foreground),
-                                        )
-                                        .child(when(
-                                            move || {
-                                                preview.with(|p| {
-                                                    p.as_ref()
-                                                        .and_then(|x| x.pkce_badge.as_ref())
-                                                        .is_some()
-                                                })
-                                            },
-                                            move || {
-                                                ui_badge(
-                                                    move || {
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    text(move || {
                                                         preview
                                                             .get()
-                                                            .and_then(|x| x.pkce_badge)
+                                                            .map(|p| {
+                                                                t!(
+                                                                    "onboarding.tier_result",
+                                                                    provider =
+                                                                        p.provider_name.as_ref(),
+                                                                    tier = p.tier_label.as_ref()
+                                                                )
+                                                            })
                                                             .unwrap_or_default()
-                                                    },
-                                                    BadgeTone::Encrypted,
-                                                    Some(UiIcon::Lock),
+                                                    })
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().card_foreground),
                                                 )
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .gap_2()
-                                        .child(
-                                            text(move || t!("onboarding.server_settings_title"))
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().muted_foreground),
+                                                .child(when(
+                                                    move || {
+                                                        preview.with(|p| {
+                                                            p.as_ref()
+                                                                .and_then(|x| x.pkce_badge.as_ref())
+                                                                .is_some()
+                                                        })
+                                                    },
+                                                    move || {
+                                                        ui_badge(
+                                                            move || {
+                                                                preview
+                                                                    .get()
+                                                                    .and_then(|x| x.pkce_badge)
+                                                                    .unwrap_or_default()
+                                                            },
+                                                            BadgeTone::Encrypted,
+                                                            Some(UiIcon::Lock),
+                                                        )
+                                                    },
+                                                )),
                                         )
-                                        .child(ui_select(
-                                            items,
-                                            move || {
-                                                Some(SharedString::from(selected_protocol.get()))
-                                            },
-                                            move || {
-                                                SharedString::from(
+                                        .child(
+                                            view()
+                                                .gap_2()
+                                                .child(
+                                                    text(move || {
+                                                        t!("onboarding.server_settings_title")
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().muted_foreground),
+                                                )
+                                                .child(ui_select(
+                                                    items,
+                                                    move || {
+                                                        Some(SharedString::from(
+                                                            selected_protocol.get(),
+                                                        ))
+                                                    },
+                                                    move || {
+                                                        SharedString::from(
                                                     crate::mail_sync::provider_display_label(
                                                         provider_kind_from_str(
                                                             &selected_protocol.get(),
                                                         ),
                                                     ),
                                                 )
-                                            },
-                                            move || {
-                                                Some(SharedString::from(t!(
-                                                    "onboarding.provider_label"
-                                                )))
-                                            },
-                                            move |v: &Option<SharedString>| {
-                                                if let Some(val) = v {
-                                                    selected_protocol.set(val.to_string());
-                                                }
-                                            },
-                                        ))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .gap_2()
+                                                    },
+                                                    move || {
+                                                        Some(SharedString::from(t!(
+                                                            "onboarding.provider_label"
+                                                        )))
+                                                    },
+                                                    move |v: &Option<SharedString>| {
+                                                        if let Some(val) = v {
+                                                            selected_protocol.set(val.to_string());
+                                                        }
+                                                    },
+                                                ))
                                                 .child(
-                                                    ui_input(
-                                                        inbound_host_input,
-                                                        move || {
-                                                            SharedString::from(t!(
-                                                                "onboarding.imap_host_label"
-                                                            ))
-                                                        },
-                                                        ControlSize::Sm,
-                                                    )
-                                                    .flex_1(),
+                                                    view()
+                                                        .flex_row()
+                                                        .gap_2()
+                                                        .child(
+                                                            ui_input(
+                                                                inbound_host_input,
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "onboarding.imap_host_label"
+                                                                    ))
+                                                                },
+                                                                ControlSize::Sm,
+                                                            )
+                                                            .flex_1(),
+                                                        )
+                                                        .child(
+                                                            ui_input(
+                                                                inbound_port_input,
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "onboarding.imap_port_label"
+                                                                    ))
+                                                                },
+                                                                ControlSize::Sm,
+                                                            )
+                                                            .w(px(76.0)),
+                                                        ),
                                                 )
                                                 .child(
-                                                    ui_input(
-                                                        inbound_port_input,
-                                                        move || {
-                                                            SharedString::from(t!(
-                                                                "onboarding.imap_port_label"
-                                                            ))
-                                                        },
-                                                        ControlSize::Sm,
-                                                    )
-                                                    .w(px(76.0)),
+                                                    view()
+                                                        .flex_row()
+                                                        .gap_2()
+                                                        .child(
+                                                            ui_input(
+                                                                smtp_host_input,
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "onboarding.smtp_host_label"
+                                                                    ))
+                                                                },
+                                                                ControlSize::Sm,
+                                                            )
+                                                            .flex_1(),
+                                                        )
+                                                        .child(
+                                                            ui_input(
+                                                                smtp_port_input,
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "onboarding.smtp_port_label"
+                                                                    ))
+                                                                },
+                                                                ControlSize::Sm,
+                                                            )
+                                                            .w(px(76.0)),
+                                                        ),
                                                 ),
                                         )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .gap_2()
-                                                .child(
-                                                    ui_input(
-                                                        smtp_host_input,
-                                                        move || {
-                                                            SharedString::from(t!(
-                                                                "onboarding.smtp_host_label"
-                                                            ))
-                                                        },
-                                                        ControlSize::Sm,
-                                                    )
-                                                    .flex_1(),
-                                                )
-                                                .child(
-                                                    ui_input(
-                                                        smtp_port_input,
-                                                        move || {
-                                                            SharedString::from(t!(
-                                                                "onboarding.smtp_port_label"
-                                                            ))
-                                                        },
-                                                        ControlSize::Sm,
-                                                    )
-                                                    .w(px(76.0)),
-                                                ),
-                                        ),
-                                )
-                                .child(when(
-                                    move || {
-                                        p_for_proton
-                                            .with(|p| p.as_ref().is_some_and(|x| x.is_proton))
-                                    },
-                                    move || {
-                                        view()
+                                        .child(when(
+                                            move || {
+                                                p_for_proton.with(|p| {
+                                                    p.as_ref().is_some_and(|x| x.is_proton)
+                                                })
+                                            },
+                                            move || {
+                                                view()
                                             .gap_2()
                                             .child(
                                                 text(move || t!("onboarding.proton_notice"))
@@ -752,173 +760,192 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                     Some(UiIcon::ShieldAlert),
                                                 )
                                             }))
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        preview.with(|p| p.as_ref().is_some_and(|x| x.is_expack))
-                                    },
-                                    move || {
-                                        text(move || t!("onboarding.expack_notice"))
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground)
-                                    },
-                                ))
-                                .child(view().flex_row().justify_end().child(ui_button(
-                                    move || SharedString::from(t!("onboarding.add_account")),
-                                    ButtonVariant::Primary,
-                                    ControlSize::Sm,
-                                    Some(UiIcon::Check),
-                                    move || {
-                                        let email = email_input.get_untracked();
-                                        if !is_valid_email_addr(&email) {
-                                            email_error.set(Some(t!("onboarding.email_invalid")));
-                                            return;
-                                        }
-                                        if let Some(info) = preview.get_untracked() {
-                                            let chosen_kind = if info.is_expack {
-                                                info.provider_kind
-                                            } else {
-                                                provider_kind_from_str(
-                                                    &selected_protocol.get_untracked(),
-                                                )
-                                            };
-                                            let overrides = ManualServerOverrides {
-                                                inbound_host: Some(
-                                                    inbound_host_input.get_untracked(),
-                                                ),
-                                                inbound_port: inbound_port_input
-                                                    .get_untracked()
-                                                    .trim()
-                                                    .parse::<u16>()
-                                                    .ok(),
-                                                smtp_host: Some(smtp_host_input.get_untracked()),
-                                                smtp_port: smtp_port_input
-                                                    .get_untracked()
-                                                    .trim()
-                                                    .parse::<u16>()
-                                                    .ok(),
-                                                oauth_client_id: Some(
-                                                    byo_client_id.get_untracked(),
-                                                ),
-                                                use_xoauth2: matches!(
-                                                    chosen_kind,
-                                                    ProviderKind::Gmail
-                                                        | ProviderKind::MicrosoftGraph
-                                                ),
-                                            };
-                                            let profile = AccountConnectionProfile::build(
-                                                email.trim(),
-                                                chosen_kind,
-                                                info.discovered_config.as_ref(),
-                                                &credential_input.get_untracked(),
-                                                &overrides,
-                                            );
-                                            store.add_account_with_profile(
-                                                email.trim(),
-                                                info.provider_name.as_ref(),
-                                                &profile,
-                                            );
-                                            close();
-                                        }
-                                    },
-                                )))
-                        },
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .pt_1()
-                            .child(
-                                text(move || t!("onboarding.step_3"))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().muted_foreground),
-                            )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                preview.with(|p| {
+                                                    p.as_ref().is_some_and(|x| x.is_expack)
+                                                })
+                                            },
+                                            move || {
+                                                text(move || t!("onboarding.expack_notice"))
+                                                    .text_xs()
+                                                    .text_color(move || theme().muted_foreground)
+                                            },
+                                        ))
+                                        .child(view().flex_row().justify_end().child(ui_button(
+                                            move || {
+                                                SharedString::from(t!("onboarding.add_account"))
+                                            },
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Check),
+                                            move || {
+                                                let email = email_input.get_untracked();
+                                                if !is_valid_email_addr(&email) {
+                                                    email_error
+                                                        .set(Some(t!("onboarding.email_invalid")));
+                                                    return;
+                                                }
+                                                if let Some(info) = preview.get_untracked() {
+                                                    let chosen_kind = if info.is_expack {
+                                                        info.provider_kind
+                                                    } else {
+                                                        provider_kind_from_str(
+                                                            &selected_protocol.get_untracked(),
+                                                        )
+                                                    };
+                                                    let overrides = ManualServerOverrides {
+                                                        inbound_host: Some(
+                                                            inbound_host_input.get_untracked(),
+                                                        ),
+                                                        inbound_port: inbound_port_input
+                                                            .get_untracked()
+                                                            .trim()
+                                                            .parse::<u16>()
+                                                            .ok(),
+                                                        smtp_host: Some(
+                                                            smtp_host_input.get_untracked(),
+                                                        ),
+                                                        smtp_port: smtp_port_input
+                                                            .get_untracked()
+                                                            .trim()
+                                                            .parse::<u16>()
+                                                            .ok(),
+                                                        oauth_client_id: Some(
+                                                            byo_client_id.get_untracked(),
+                                                        ),
+                                                        use_xoauth2: matches!(
+                                                            chosen_kind,
+                                                            ProviderKind::Gmail
+                                                                | ProviderKind::MicrosoftGraph
+                                                        ),
+                                                    };
+                                                    let profile = AccountConnectionProfile::build(
+                                                        email.trim(),
+                                                        chosen_kind,
+                                                        info.discovered_config.as_ref(),
+                                                        &credential_input.get_untracked(),
+                                                        &overrides,
+                                                    );
+                                                    store.add_account_with_profile(
+                                                        email.trim(),
+                                                        info.provider_name.as_ref(),
+                                                        &profile,
+                                                    );
+                                                    close();
+                                                }
+                                            },
+                                        )))
+                                },
+                            ))
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
                                     .gap_2()
+                                    .pt_1()
                                     .child(
-                                        ui_button(
-                                            move || SharedString::from(t!("settings.import_mbox")),
-                                            ButtonVariant::Outline,
-                                            ControlSize::Sm,
-                                            Some(UiIcon::Download),
-                                            move || {
-                                                spawn(async move {
-                                                    if let Ok(paths) = file_dialog()
-                                                        .filter(FileFilter::new(
-                                                            "Email Archives",
-                                                            ["mbox", "eml"],
-                                                        ))
-                                                        .open_files()
-                                                        .await
-                                                    {
-                                                        let mut imported = 0usize;
-                                                        for path in paths {
-                                                            let ext = path
-                                                                .extension()
-                                                                .and_then(|e| e.to_str())
-                                                                .map(str::to_ascii_lowercase);
-                                                            if ext.as_deref() == Some("eml") {
-                                                                imported +=
-                                                                    store.import_eml_file(&path);
-                                                            } else {
-                                                                imported +=
-                                                                    store.import_mbox_file(&path);
-                                                            }
-                                                        }
-                                                        if imported > 0 {
-                                                            import_completed.set(true);
-                                                        }
-                                                    }
-                                                });
-                                            },
-                                        )
-                                        .test_id("onboarding-import-btn"),
+                                        text(move || t!("onboarding.step_3"))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().muted_foreground),
                                     )
-                                    .child(when(
-                                        move || store.last_export_summary.with(Option::is_some),
-                                        move || {
-                                            ui_badge(
-                                                move || {
-                                                    store
-                                                        .last_export_summary
-                                                        .get()
-                                                        .unwrap_or_default()
-                                                },
-                                                BadgeTone::Success,
-                                                Some(UiIcon::Check),
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                ui_button(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "settings.import_mbox"
+                                                        ))
+                                                    },
+                                                    ButtonVariant::Outline,
+                                                    ControlSize::Sm,
+                                                    Some(UiIcon::Download),
+                                                    move || {
+                                                        spawn(async move {
+                                                            if let Ok(paths) = file_dialog()
+                                                                .filter(FileFilter::new(
+                                                                    "Email Archives",
+                                                                    ["mbox", "eml"],
+                                                                ))
+                                                                .open_files()
+                                                                .await
+                                                            {
+                                                                let mut imported = 0usize;
+                                                                for path in paths {
+                                                                    let ext = path
+                                                                        .extension()
+                                                                        .and_then(|e| e.to_str())
+                                                                        .map(
+                                                                            str::to_ascii_lowercase,
+                                                                        );
+                                                                    if ext.as_deref() == Some("eml")
+                                                                    {
+                                                                        imported += store
+                                                                            .import_eml_file(&path);
+                                                                    } else {
+                                                                        imported += store
+                                                                            .import_mbox_file(
+                                                                                &path,
+                                                                            );
+                                                                    }
+                                                                }
+                                                                if imported > 0 {
+                                                                    import_completed.set(true);
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                )
+                                                .test_id("onboarding-import-btn"),
                                             )
-                                        },
-                                    )),
+                                            .child(when(
+                                                move || {
+                                                    store.last_export_summary.with(Option::is_some)
+                                                },
+                                                move || {
+                                                    ui_badge(
+                                                        move || {
+                                                            store
+                                                                .last_export_summary
+                                                                .get()
+                                                                .unwrap_or_default()
+                                                        },
+                                                        BadgeTone::Success,
+                                                        Some(UiIcon::Check),
+                                                    )
+                                                },
+                                            )),
+                                    ),
                             ),
                     ),
-            ),
-        )
-        .child(ui_separator())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(ui_badge(
-                    move || SharedString::from(t!("onboarding.status_ready")),
-                    BadgeTone::Neutral,
-                    Some(UiIcon::ShieldCheck),
-                ))
-                .child(ui_button(
-                    move || SharedString::from(t!("onboarding.create_local_vault")),
-                    ButtonVariant::Secondary,
-                    ControlSize::Sm,
-                    Some(UiIcon::Lock),
-                    close,
-                )),
+                )
+                .child(ui_separator())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(ui_badge(
+                            move || SharedString::from(t!("onboarding.status_ready")),
+                            BadgeTone::Neutral,
+                            Some(UiIcon::ShieldCheck),
+                        ))
+                        .child(ui_button(
+                            move || SharedString::from(t!("onboarding.create_local_vault")),
+                            ButtonVariant::Secondary,
+                            ControlSize::Sm,
+                            Some(UiIcon::Lock),
+                            close,
+                        )),
+                ),
         )
 }

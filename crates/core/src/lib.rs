@@ -43,8 +43,8 @@ pub use linter::{
     MAX_REFERENCES_TAIL_IDS, RFC5322_MAX_LINE_OCTETS, build_and_lint_rfc5322,
 };
 pub use models::{
-    AccountId, AccountRecord, AppIconStyle, AttachmentId, AttachmentMeta, BlobHash,
-    CanonicalMessageId, ContactId, EmailAddress, EventId, ICON_VARIANT_COUNT, MailboxId,
+    AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
+    BlobHash, CanonicalMessageId, ContactId, EmailAddress, EventId, ICON_VARIANT_COUNT, MailboxId,
     MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
     ParseEnumError, ProviderKind, RuleId, SenderDecision, StreamCategory, ThreadId, ThreadSummary,
     UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,

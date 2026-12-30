@@ -277,10 +277,11 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                             .text_color(move || theme().muted_foreground),
                     )
                     .child(
-                        ui_icon_button(
+                        ui_icon_button_sized(
                             UiIcon::Close,
+                            25.0,
                             move || Some(SharedString::from(t!("triage.dismiss_tip"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || store.dismiss_coach_tip(),
                         )

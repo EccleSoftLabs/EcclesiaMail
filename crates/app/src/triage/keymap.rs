@@ -351,7 +351,7 @@ pub fn execute_command(store: AppStore, action: CommandAction) {
         CommandAction::OpenSenderGate => store.active_section.set(WorkspaceSection::SenderGate),
         CommandAction::ToggleSidebar => {
             animate_structural_layout();
-            store.sidebar_collapsed.update(|v| *v = !*v);
+            store.cycle_sidebar_mode();
         }
         CommandAction::CheckMail => store.check_mail(),
     }

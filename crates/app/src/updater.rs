@@ -752,11 +752,14 @@ fn enrich_release_outcome(
 }
 
 #[cfg(target_os = "windows")]
+type WindowsMsiLookup = (String, String, Option<u64>, Option<String>, Option<String>);
+
+#[cfg(target_os = "windows")]
 fn lookup_windows_msi_for_tag(
     agent: &ureq::Agent,
     version: &str,
     platform_key: &str,
-) -> Option<(String, String, Option<u64>, Option<String>, Option<String>)> {
+) -> Option<WindowsMsiLookup> {
     let clean = version.trim().trim_start_matches(['v', 'V']);
     let tag_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{clean}");
     let body = fetch_bytes_optional(agent, &tag_url).ok().flatten()?;

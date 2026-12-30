@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{Datelike, Local, TimeZone, Utc, Weekday};
+use chrono::{Datelike, Local, TimeZone, Timelike, Utc, Weekday};
 use ecclesiamail_ai::{
     AiPrivacyMode, ByokClient, ByokProvider, MIN_DESKTOP_RAM_BYTES, SlmPackManager,
     compile_nl_query,
@@ -24,11 +24,11 @@ use ecclesiamail_ai::{
 use ecclesiamail_cli::mbox_eml::{MboxMessage, export_mbox, import_eml, import_mbox};
 use ecclesiamail_cli::pst_import::parse_pst_messages;
 use ecclesiamail_core::{
-    AccountId, AccountRecord, AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine,
-    BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress, LintError,
-    MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
-    MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode,
-    SenderDecision, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322,
+    AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
+    AutomationEngine, BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress,
+    LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId,
+    MessageRecord, MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
+    RuleMatchMode, SenderDecision, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -199,6 +199,88 @@ impl ListDensity {
     }
 }
 
+/// Visual layout style for messages inside the reading pane conversation stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreadStyle {
+    /// Classic stacked vertical message cards with collapsible earlier messages.
+    #[default]
+    Stacked,
+    /// Chat-style conversation bubbles with directional alignment and adaptive group headers.
+    Conversational,
+}
+
+impl ThreadStyle {
+    /// All selectable conversation presentation styles.
+    pub const ALL: [Self; 2] = [Self::Stacked, Self::Conversational];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Stacked => "stacked",
+            Self::Conversational => "conversational",
+        }
+    }
+
+    /// Parses a persisted thread style identifier (`"stacked"` or `"conversational"`).
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "conversational" | "chat" | "bubbles" => Self::Conversational,
+            _ => Self::Stacked,
+        }
+    }
+}
+
+/// Three-state desktop navigation sidebar presentation mode cycling through
+/// `Expanded -> Compact -> Hidden -> Expanded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarMode {
+    /// Full navigation sidebar with icons, labels, folders, and sync status.
+    #[default]
+    Expanded,
+    /// Slim icon-only navigation rail hiding text labels while preserving instant icon access.
+    Compact,
+    /// Sidebar completely hidden until restored via the top-left sidebar toggle.
+    Hidden,
+}
+
+impl SidebarMode {
+    /// All sidebar modes in click cycle order.
+    pub const ALL: [Self; 3] = [Self::Expanded, Self::Compact, Self::Hidden];
+
+    /// Advances to the next mode in the 3-click cycle:
+    /// `Expanded -> Compact -> Hidden -> Expanded`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Expanded => Self::Compact,
+            Self::Compact => Self::Hidden,
+            Self::Hidden => Self::Expanded,
+        }
+    }
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Compact => "compact",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Parses a persisted sidebar mode identifier (`"expanded"`, `"compact"`, or `"hidden"`).
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" | "icons" | "rail" => Self::Compact,
+            "hidden" | "collapsed" | "off" => Self::Hidden,
+            _ => Self::Expanded,
+        }
+    }
+}
+
 /// Single message projected inside a stacked multi-message conversation view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMessage {
@@ -214,6 +296,12 @@ pub struct ConversationMessage {
     pub cc_recipients: Vec<SharedString>,
     /// Date-aware display timestamp.
     pub date_label: SharedString,
+    /// Raw UTC timestamp in milliseconds for chronological grouping.
+    pub date_ms: i64,
+    /// Day divider label (`Today`, `Yesterday`, or localized month/day) for conversational view.
+    pub date_group: SharedString,
+    /// True when the sender matches one of the user's own accounts or the local inbox.
+    pub is_outbound: bool,
     /// Single-line snippet for collapsed older messages.
     pub snippet: SharedString,
     /// True when this is the newest message in the conversation.
@@ -1611,8 +1699,8 @@ pub struct AppStore {
     pub active_mailbox: Signal<MailboxRole>,
     /// Active Stream Tab category.
     pub active_stream: Signal<StreamCategory>,
-    /// Whether the left navigation rail is collapsed.
-    pub sidebar_collapsed: Signal<bool>,
+    /// Desktop left navigation sidebar mode (`Expanded` -> `Compact` icon rail -> `Hidden`).
+    pub sidebar_mode: Signal<SidebarMode>,
     /// Live connectivity / background sync status pill.
     pub sync_status: Signal<SyncStatus>,
     /// Accurate unread count strictly for the `Inbox` mailbox (independent of active folder).
@@ -1772,6 +1860,8 @@ pub struct AppStore {
     pub list_pane_width: Signal<f32>,
     /// Reading pane placement (`Right`, `Bottom`, `Hidden`).
     pub reading_pane_layout: Signal<ReadingPaneLayout>,
+    /// Reading pane thread presentation (`Stacked` vs `Conversational`).
+    pub thread_style: Signal<ThreadStyle>,
     /// Conversation list vertical density (`Comfortable`, `Compact`).
     pub list_density: Signal<ListDensity>,
     /// Focus mode flag hiding navigation and thread list while reading.
@@ -1983,6 +2073,8 @@ impl AppStore {
         let initial_shortcuts = loaded_settings.custom_shortcuts.clone();
         let initial_list_width = loaded_settings.list_pane_width.clamp(260.0, 520.0);
         let initial_layout = ReadingPaneLayout::from_id(&loaded_settings.reading_pane_layout);
+        let initial_thread_style = ThreadStyle::from_id(&loaded_settings.thread_style);
+        let initial_sidebar_mode = SidebarMode::from_id(&loaded_settings.sidebar_mode);
         let initial_density = ListDensity::from_id(&loaded_settings.list_density);
         let initial_focus_mode = loaded_settings.focus_mode;
         let initial_welcome_dismissed = loaded_settings.welcome_dismissed;
@@ -2029,7 +2121,7 @@ impl AppStore {
             active_account_id: signal(None),
             active_mailbox: signal(MailboxRole::Inbox),
             active_stream: signal(StreamCategory::All),
-            sidebar_collapsed: signal(false),
+            sidebar_mode: signal(initial_sidebar_mode),
             sync_status: signal(SyncStatus::Synced),
             inbox_unread_count: signal(0),
             threads: signal(Vec::new()),
@@ -2109,6 +2201,7 @@ impl AppStore {
             window_width: signal(initial_window_width),
             list_pane_width: signal(initial_list_width),
             reading_pane_layout: signal(initial_layout),
+            thread_style: signal(initial_thread_style),
             list_density: signal(initial_density),
             focus_mode: signal(initial_focus_mode),
             mobile_reader_open: signal(false),
@@ -2681,7 +2774,7 @@ impl AppStore {
 
         let external_dispatch = resolved_account
             .filter(|a| a.provider != ProviderKind::LocalOnly)
-            .and_then(|acct| {
+            .map(|acct| {
                 let cred_opt = self.backend.with(|opt| {
                     opt.as_ref()
                         .and_then(|b| b.pool.get_account_credentials(&acct.id).ok().flatten())
@@ -2691,7 +2784,7 @@ impl AppStore {
                     acct.provider,
                     cred_opt.as_ref().map(|z| z.as_slice()),
                 );
-                Some((acct, profile))
+                (acct, profile)
             });
 
         if let Some((acct, profile)) = external_dispatch {
@@ -5902,6 +5995,41 @@ impl AppStore {
         self.cues.play(CueKind::Toggle);
     }
 
+    /// Updates conversation thread presentation (`Stacked` or `Conversational`) and persists it.
+    pub fn set_thread_style(&self, style: ThreadStyle) {
+        self.thread_style.set(style);
+        self.update_and_persist_settings(|s| s.thread_style = style.id().to_owned());
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Sets the desktop sidebar mode (`Expanded`, `Compact`, or `Hidden`) and persists it.
+    pub fn set_sidebar_mode(&self, mode: SidebarMode) {
+        self.sidebar_mode.set(mode);
+        self.update_and_persist_settings(|s| s.sidebar_mode = mode.id().to_owned());
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Advances the desktop sidebar through `Expanded -> Compact -> Hidden -> Expanded`.
+    pub fn cycle_sidebar_mode(&self) {
+        let next = self.sidebar_mode.get_untracked().next();
+        self.set_sidebar_mode(next);
+    }
+
+    /// Mutates one or more [`AdvancedThemeOverrides`] fields live and persists them cleanly.
+    pub fn update_advanced_theme(&self, mutate: impl FnOnce(&mut AdvancedThemeOverrides)) {
+        let mut choice = self.theme_choice.get_untracked();
+        mutate(&mut choice.look.advanced);
+        self.set_theme_choice(choice);
+    }
+
+    /// Resets all [`AdvancedThemeOverrides`] fields back to style defaults while preserving the
+    /// user's selected color palette and base visual style.
+    pub fn reset_advanced_theme(&self) {
+        let mut choice = self.theme_choice.get_untracked();
+        choice.look.advanced = AdvancedThemeOverrides::default();
+        self.set_theme_choice(choice);
+    }
+
     /// Updates conversation list spacing density (`Comfortable` or `Compact`) and persists it.
     pub fn set_list_density(&self, density: ListDensity) {
         self.list_density.set(density);
@@ -5968,6 +6096,18 @@ impl AppStore {
     #[must_use]
     pub fn conversation_messages(&self, thread_id: &ThreadId) -> Vec<ConversationMessage> {
         let now_local = Local::now();
+        let own_emails: Vec<String> = {
+            let mut list: Vec<String> = self
+                .accounts
+                .with_untracked(|accs| accs.iter().map(|a| a.email.clone()).collect());
+            let draft_from = self.draft_from.get_untracked();
+            if !draft_from.trim().is_empty() {
+                list.push(draft_from);
+            }
+            list.push("me@ecclesiamail.local".to_owned());
+            list
+        };
+        let local_account_name = t!("seed.account_name");
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return Vec::new();
@@ -5985,6 +6125,10 @@ impl AppStore {
                         .clone()
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| sender_email.clone());
+                    let is_outbound = own_emails
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(&sender_email))
+                        || sender_name.eq_ignore_ascii_case(&local_account_name);
                     let to_recipients = msg
                         .to
                         .iter()
@@ -5996,6 +6140,7 @@ impl AppStore {
                         .map(|a| SharedString::from(format_email_display(a)))
                         .collect();
                     let (date_label, _) = format_date_context(msg.date_ms, now_local);
+                    let date_group = format_day_divider(msg.date_ms, now_local);
                     let body_src = msg
                         .body_plain
                         .as_deref()
@@ -6015,6 +6160,9 @@ impl AppStore {
                         to_recipients,
                         cc_recipients,
                         date_label: date_label.into(),
+                        date_ms: msg.date_ms,
+                        date_group: date_group.into(),
+                        is_outbound,
                         snippet: msg.snippet.into(),
                         is_latest: idx + 1 == total,
                         rendered_body_summary: cleaned.into(),
@@ -7556,6 +7704,51 @@ fn compute_scheduled_timestamp_ms(label: &str) -> Option<i64> {
     Some(local_dt.with_timezone(&Utc).timestamp_millis())
 }
 
+fn format_day_divider(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> String {
+    let dt = Utc
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .map_or(now_local, |utc| utc.with_timezone(&Local));
+    let days_ago = now_local
+        .date_naive()
+        .signed_duration_since(dt.date_naive())
+        .num_days();
+    if days_ago == 0 {
+        t!("triage.date_today")
+    } else if days_ago == 1 {
+        t!("triage.date_yesterday")
+    } else {
+        let month_key = match dt.month() {
+            1 => "date.month_jan",
+            2 => "date.month_feb",
+            3 => "date.month_mar",
+            4 => "date.month_apr",
+            5 => "date.month_may",
+            6 => "date.month_jun",
+            7 => "date.month_jul",
+            8 => "date.month_aug",
+            9 => "date.month_sep",
+            10 => "date.month_oct",
+            11 => "date.month_nov",
+            _ => "date.month_dec",
+        };
+        t!(
+            "date.month_day",
+            month = t!(month_key),
+            day = dt.day().to_string()
+        )
+    }
+}
+
+fn format_clock_time(dt: chrono::DateTime<Local>) -> String {
+    let meridiem = if dt.hour() < 12 {
+        t!("date.am")
+    } else {
+        t!("date.pm")
+    };
+    format!("{} {meridiem}", dt.format("%-I:%M"))
+}
+
 fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> (String, String) {
     let today_word = t!("triage.date_today");
     let yesterday_word = t!("triage.date_yesterday");
@@ -7577,18 +7770,13 @@ fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) ->
         Weekday::Sat => "date.weekday_sat",
         Weekday::Sun => "date.weekday_sun",
     };
+    let clock = format_clock_time(dt);
     if days_ago == 0 {
-        (dt.format("%-I:%M %p").to_string(), today_word)
+        (clock, today_word)
     } else if days_ago == 1 {
-        (
-            format!("{} {}", t!(weekday_key), dt.format("%-I:%M %p")),
-            yesterday_word,
-        )
+        (format!("{} {clock}", t!(weekday_key)), yesterday_word)
     } else if (2..=6).contains(&days_ago) {
-        (
-            format!("{} {}", t!(weekday_key), dt.format("%-I:%M %p")),
-            earlier_word,
-        )
+        (format!("{} {clock}", t!(weekday_key)), earlier_word)
     } else {
         let month_key = match dt.month() {
             1 => "date.month_jan",
@@ -7910,6 +8098,15 @@ mod tests {
         for density in ListDensity::ALL {
             assert_eq!(ListDensity::from_id(density.id()), density);
         }
+        for style in ThreadStyle::ALL {
+            assert_eq!(ThreadStyle::from_id(style.id()), style);
+        }
+        for mode in SidebarMode::ALL {
+            assert_eq!(SidebarMode::from_id(mode.id()), mode);
+        }
+        assert_eq!(SidebarMode::Expanded.next(), SidebarMode::Compact);
+        assert_eq!(SidebarMode::Compact.next(), SidebarMode::Hidden);
+        assert_eq!(SidebarMode::Hidden.next(), SidebarMode::Expanded);
     }
 
     #[test]

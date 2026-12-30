@@ -12,7 +12,6 @@ use nsh_base::{
 use nsh_core::LiveRegion;
 use nsh_core::prelude::*;
 use nsh_core::time::now;
-use nsh_ui::components::dialog::DIALOG_RADIUS;
 use nsh_ui::components::sheet::{SHEET, SHEET_BORDER, SHEET_SHADOW};
 use nsh_ui::components::toast::{
     TOAST, TOAST_BORDER, TOAST_FOREGROUND, TOAST_RADIUS, TOAST_SHADOW,
@@ -30,7 +29,8 @@ use nsh_ui::{TooltipElement, tooltip as nsh_ui_tooltip};
 
 use crate::ui::controls::{ButtonVariant, ControlSize, ui_button, ui_kbd};
 use crate::ui::glass::floating_popup_style;
-use crate::ui::icons::{UiIcon, icon};
+use crate::ui::icons::{UiIcon, icon, ui_inline_arrow};
+use crate::ui::list_dialog::DIALOG_CORNER_RADIUS;
 use crate::ui::motion::{FAST_MS, with_row_motion};
 
 /// Styled dropdown menu anchored to `trigger` using the unified floating popup surface.
@@ -148,9 +148,10 @@ pub fn ui_sheet(open: Signal<bool>, content: impl IntoElement) -> SheetElement {
         })
         .child(
             view()
-                .p_6()
-                .rounded_t(move || t.length(DIALOG_RADIUS))
-                .border_curve(BorderCurve::Continuous)
+                .relative()
+                .overflow_hidden()
+                .rounded_t(px(DIALOG_CORNER_RADIUS))
+                .border_curve(BorderCurve::Circular)
                 .bg(move || t.color(SHEET))
                 .border_t(move || t.length(BORDER_WIDTH))
                 .border_color(move || t.color(SHEET_BORDER))
@@ -351,13 +352,46 @@ impl ToastController {
                                         .starting_class("opacity-0 translate-y-2")
                                         .ending_class("opacity-0 scale-95")
                                 })
-                                .child(
-                                    text(move || entry.get().1.message)
-                                        .accessibility_live_region(|| LiveRegion::Polite)
-                                        .flex_1()
-                                        .text_sm()
-                                        .text_color(move || t.color(TOAST_FOREGROUND)),
-                                )
+                                .child(dynamic(move || {
+                                    let msg = entry.get().1.message;
+                                    let sep = if msg.contains(" \u{2192} ") {
+                                        Some(" \u{2192} ")
+                                    } else if msg.contains(" \u{2190} ") {
+                                        Some(" \u{2190} ")
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(delim) = sep {
+                                        let mut row = view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1();
+                                        for (idx, part) in msg.split(delim).enumerate() {
+                                            if idx > 0 {
+                                                row = row.child(ui_inline_arrow(13.0, move || {
+                                                    t.color(TOAST_FOREGROUND)
+                                                }));
+                                            }
+                                            row = row.child(
+                                                text(part.to_owned())
+                                                    .text_sm()
+                                                    .text_color(move || t.color(TOAST_FOREGROUND)),
+                                            );
+                                        }
+                                        row.accessibility_live_region(|| LiveRegion::Polite)
+                                            .into_element()
+                                    } else {
+                                        text(msg)
+                                            .accessibility_live_region(|| LiveRegion::Polite)
+                                            .flex_1()
+                                            .text_sm()
+                                            .text_color(move || t.color(TOAST_FOREGROUND))
+                                            .into_element()
+                                    }
+                                }))
                                 .child(when(action_btn_visible, move || {
                                     ui_button(
                                         move || entry.get().1.action_label.unwrap_or_default(),

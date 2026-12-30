@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    AdvancedThemeOverrides, AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
+    UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -97,6 +97,12 @@ pub struct AppSettings {
     pub list_pane_width: f32,
     /// Reading pane placement (`"right"`, `"bottom"`, or `"hidden"`).
     pub reading_pane_layout: String,
+    /// Thread conversation presentation style (`"stacked"` or `"conversational"`).
+    pub thread_style: String,
+    /// Desktop left navigation sidebar presentation mode (`"expanded"`, `"compact"`, or `"hidden"`).
+    pub sidebar_mode: String,
+    /// Advanced `theme.json` token and sidebar geometry overrides.
+    pub advanced_theme: AdvancedThemeOverrides,
     /// Thread list spacing density (`"comfortable"` or `"compact"`).
     pub list_density: String,
     /// Focus mode flag hiding navigation and thread list while reading.
@@ -172,6 +178,9 @@ impl Default for AppSettings {
             window_placement: None,
             list_pane_width: 340.0,
             reading_pane_layout: "right".to_owned(),
+            thread_style: "stacked".to_owned(),
+            sidebar_mode: "expanded".to_owned(),
+            advanced_theme: AdvancedThemeOverrides::default(),
             list_density: "comfortable".to_owned(),
             focus_mode: false,
             welcome_dismissed: false,
@@ -226,6 +235,7 @@ impl AppSettings {
                 control_height: self.ui_control_height,
                 menu_style: self.ui_menu_style,
                 menu_accent: self.ui_menu_accent,
+                advanced: self.advanced_theme,
             },
         }
     }
@@ -248,6 +258,7 @@ impl AppSettings {
         self.ui_control_height = choice.look.control_height;
         self.ui_menu_style = choice.look.menu_style;
         self.ui_menu_accent = choice.look.menu_accent;
+        self.advanced_theme = choice.look.advanced;
     }
 
     /// Resolves the saved [`AppLanguage`].
@@ -789,6 +800,14 @@ mod tests {
             cues_enabled: true,
             list_pane_width: 410.0,
             reading_pane_layout: "bottom".to_owned(),
+            thread_style: "conversational".to_owned(),
+            sidebar_mode: "compact".to_owned(),
+            advanced_theme: AdvancedThemeOverrides {
+                sidebar_width_px: Some(268),
+                sidebar_item_gap_px: Some(8),
+                card_padding_px: Some(18),
+                ..Default::default()
+            },
             list_density: "compact".to_owned(),
             focus_mode: true,
             welcome_dismissed: true,
@@ -831,6 +850,11 @@ mod tests {
         assert!(loaded.cues_enabled);
         assert!((loaded.list_pane_width - 410.0).abs() < f32::EPSILON);
         assert_eq!(loaded.reading_pane_layout, "bottom");
+        assert_eq!(loaded.thread_style, "conversational");
+        assert_eq!(loaded.sidebar_mode, "compact");
+        assert_eq!(loaded.advanced_theme.sidebar_width_px, Some(268));
+        assert_eq!(loaded.advanced_theme.sidebar_item_gap_px, Some(8));
+        assert_eq!(loaded.advanced_theme.card_padding_px, Some(18));
         assert_eq!(loaded.list_density, "compact");
         assert!(loaded.focus_mode);
         assert!(loaded.welcome_dismissed);

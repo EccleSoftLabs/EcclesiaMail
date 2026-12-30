@@ -269,10 +269,8 @@ impl AccountConnectionProfile {
                     profile.api_base_url = Some(DEFAULT_GMAIL_API_BASE.to_owned());
                 }
             }
-            ProviderKind::MicrosoftGraph => {
-                if profile.api_base_url.is_none() {
-                    profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
-                }
+            ProviderKind::MicrosoftGraph if profile.api_base_url.is_none() => {
+                profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
             }
             _ => {}
         }
@@ -668,7 +666,12 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
     }
     let ehlo_domain = extract_domain(&profile.email)
         .ok()
-        .filter(|d| !d.ends_with(".local") && *d != "localhost")
+        .filter(|d| {
+            d.rsplit('.')
+                .next()
+                .is_none_or(|tld| !tld.eq_ignore_ascii_case("local"))
+                && *d != "localhost"
+        })
         .unwrap_or("ecclesiamail.org")
         .to_owned();
     let auth = if profile.use_xoauth2 {

@@ -48,7 +48,7 @@ pub fn installer_auto_check_updates_preference() -> Option<bool> {
                     RRF_RT_REG_SZ,
                     None,
                     None,
-                    Some(&mut size),
+                    Some(&raw mut size),
                 )
             };
             if status.is_err() || !(2..=4096).contains(&size) {
@@ -64,7 +64,7 @@ pub fn installer_auto_check_updates_preference() -> Option<bool> {
                     RRF_RT_REG_SZ,
                     None,
                     Some(buf.as_mut_ptr().cast()),
-                    Some(&mut size),
+                    Some(&raw mut size),
                 )
             };
             if status.is_err() {

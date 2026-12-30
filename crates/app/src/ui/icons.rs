@@ -102,7 +102,8 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::ChevronDown
         | UiIcon::ChevronRight
         | UiIcon::MoreHorizontal
-        | UiIcon::ArrowLeft => pair(224.0, 0.44, 0.46, 0.68),
+        | UiIcon::ArrowLeft
+        | UiIcon::ArrowRight => pair(224.0, 0.44, 0.46, 0.68),
     }
 }
 
@@ -229,6 +230,8 @@ pub enum UiIcon {
     MoreHorizontal,
     /// Back arrow navigation.
     ArrowLeft,
+    /// Forward / transition arrow indicator.
+    ArrowRight,
     /// Contextual help circle.
     HelpCircle,
     /// Spam / stop octagon alert.
@@ -261,7 +264,7 @@ pub enum UiIcon {
 
 impl UiIcon {
     /// Total number of registered icons.
-    const COUNT: usize = 74;
+    const COUNT: usize = 75;
 
     const fn index(self) -> usize {
         match self {
@@ -339,6 +342,7 @@ impl UiIcon {
             Self::Info => 71,
             Self::GitBranch => 72,
             Self::Package => 73,
+            Self::ArrowRight => 74,
         }
     }
 
@@ -510,6 +514,9 @@ impl UiIcon {
             Self::ArrowLeft => {
                 r#"<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>"#
             }
+            Self::ArrowRight => {
+                r#"<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>"#
+            }
             Self::HelpCircle => {
                 r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>"#
             }
@@ -618,6 +625,7 @@ impl UiIcon {
             Self::FolderPlus => line::folder_plus(),
             Self::MoreHorizontal => line::more_horizontal(),
             Self::ArrowLeft => line::arrow_left(),
+            Self::ArrowRight => line::arrow_right(),
             Self::HelpCircle => line::circle_help(),
             Self::AlertOctagon => line::octagon_alert(),
             Self::Bell => line::bell(),
@@ -695,6 +703,7 @@ impl UiIcon {
             Self::FolderPlus => duotone::folder_plus(),
             Self::MoreHorizontal => duotone::more_horizontal(),
             Self::ArrowLeft => duotone::circle_arrow_left(),
+            Self::ArrowRight => duotone::circle_arrow_right(),
             Self::HelpCircle => duotone::circle_help(),
             Self::AlertOctagon => duotone::octagon_alert(),
             Self::Bell => duotone::bell(),
@@ -774,6 +783,7 @@ impl UiIcon {
             Self::FolderPlus => layered::folder_plus(),
             Self::MoreHorizontal => layered::more_horizontal(),
             Self::ArrowLeft => layered::arrow_left(),
+            Self::ArrowRight => layered::arrow_right(),
             Self::HelpCircle => layered::circle_help(),
             Self::AlertOctagon => layered::shield_alert(),
             Self::Bell => layered::bell(),
@@ -880,7 +890,7 @@ pub fn icon_in_pack(
 ) -> AnyElement {
     let colored_sig = use_context::<AppStore>().map(|s| s.colored_icons);
     dynamic(move || {
-        let colored = colored_sig.map_or(true, |sig| sig.get());
+        let colored = colored_sig.is_none_or(|sig| sig.get());
         icon_in_pack_styled(pack, kind, size_pt, colored, tint)
     })
     .into_element()
@@ -895,7 +905,7 @@ pub fn sized_icon_in_pack(
 ) -> impl IntoElement {
     let colored_sig = use_context::<AppStore>().map(|s| s.colored_icons);
     dynamic(move || {
-        let colored = colored_sig.map_or(true, |sig| sig.get());
+        let colored = colored_sig.is_none_or(|sig| sig.get());
         icon_in_pack_styled(pack, kind, size_pt(), colored, tint)
     })
 }
@@ -910,7 +920,7 @@ pub fn icon(
     let store = use_context::<AppStore>();
     dynamic(move || {
         let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
-        let colored = store.map_or(true, |s| s.colored_icons.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
         icon_in_pack_styled(active, kind, size_pt, colored, tint)
     })
 }
@@ -925,7 +935,7 @@ pub fn sized_icon(
     let store = use_context::<AppStore>();
     dynamic(move || {
         let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
-        let colored = store.map_or(true, |s| s.colored_icons.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
         icon_in_pack_styled(active, kind, size_pt(), colored, tint)
     })
 }
@@ -954,7 +964,7 @@ pub fn dynamic_icon(
     let store = use_context::<AppStore>();
     dynamic(move || {
         let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
-        let colored = store.map_or(true, |s| s.colored_icons.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
         icon_in_pack_styled(active, kind(), size_pt, colored, tint)
     })
 }
@@ -974,4 +984,42 @@ pub fn brand_mark(size_pt: f32) -> impl IntoElement {
         .h(px(size_pt))
         .flex_shrink(0.0)
         .accessibility_elements_hidden(true)
+}
+
+fn inline_arrow_source(rtl: bool) -> ImageSrc {
+    static LTR: OnceLock<ImageSrc> = OnceLock::new();
+    static RTL: OnceLock<ImageSrc> = OnceLock::new();
+    if rtl {
+        RTL.get_or_init(|| {
+            ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m11 6-6 6 6 6"/></svg>"#,
+            )
+        })
+        .clone()
+    } else {
+        LTR.get_or_init(|| {
+            ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>"#,
+            )
+        })
+        .clone()
+    }
+}
+
+/// Renders the crisp circle-free inline transition vector arrow (`->`) used across version
+/// upgrades, workflow cycles, and navigation paths, automatically mirroring in RTL locales.
+pub fn ui_inline_arrow(
+    size_pt: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let rtl = crate::i18n::current_direction() == LayoutDirection::Rtl;
+        svg(inline_arrow_source(rtl))
+            .w(px(size_pt))
+            .h(px(size_pt))
+            .flex_shrink(0.0)
+            .text_color(tint)
+            .accessibility_elements_hidden(true)
+            .into_element()
+    })
 }

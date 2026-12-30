@@ -88,6 +88,27 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     app.press("id:ui-icon-pack-tile-kubai_layered")?;
     app.press("id:ui-icon-pack-tile-classic")?;
     assert!(app.screen().shows("Layout and density"));
+    assert!(app.screen().shows("Conversation style"));
+    assert!(app.screen().shows("Sidebar mode"));
+
+    // Advanced tab exposes live sidebar spacing and theme.json token controls.
+    app.press("Advanced")?;
+    app.wait_for("Advanced theme tokens")?;
+    assert!(app.screen().shows("Sidebar spacing and geometry"));
+    assert!(app.screen().shows("Surface and card spacing (theme.json)"));
+    assert!(
+        app.screen()
+            .shows("Elevation, borders, and strokes (theme.json)")
+    );
+    assert!(app.screen().shows("Host conventions (theme.json)"));
+    app.press("id:adv-sidebar-item-gap-inc")?;
+    app.wait_for("5 px")?;
+    app.press("id:adv-sidebar-width-inc")?;
+    app.wait_for("252 px")?;
+    app.press("id:settings-advanced-copy-json-btn")?;
+    app.wait_for("Copied theme.json to clipboard")?;
+    app.press("id:settings-advanced-reset-btn")?;
+    app.wait_for("244 px")?;
 
     // Add-ons tab reports friendly message while PACKS_VERIFYING_KEY is None.
     app.press("Add-ons")?;
@@ -180,5 +201,41 @@ fn lazy_calendar_dossier_team_notes_and_rules_views_operate() -> Result<(), Stri
         "Verify it's you on Proton's website",
         Duration::from_secs(2),
     )?;
+    Ok(())
+}
+
+#[test]
+fn sidebar_toggle_cycles_expanded_compact_icon_rail_and_hidden() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("EcclesiaMail")?;
+
+    // Initial state: full expanded navigation rail with text labels.
+    assert!(app.screen().id("id:navigation-rail").is_ok());
+    assert!(app.screen().id("id:navigation-rail-compact").is_err());
+    assert!(app.screen().shows("Reading List"));
+
+    // Click 1: Expanded -> Compact (icon-only rail, no sidebar text labels).
+    app.press("id:titlebar-sidebar-btn")?;
+    assert!(
+        app.screen().id("id:navigation-rail-compact").is_ok(),
+        "first click should show compact icon-only rail"
+    );
+    assert!(app.screen().id("id:navigation-rail").is_err());
+    assert!(!app.screen().shows("Reading List"));
+
+    // Clicking an icon in the compact icon rail switches sections immediately.
+    app.press("id:compact-rail-calendar-btn")?;
+    app.wait_for("EcclesiaMail Q1 Security and Design Review")?;
+
+    // Click 2: Compact -> Hidden (sidebar completely hidden).
+    app.press("id:titlebar-sidebar-btn")?;
+    assert!(app.screen().id("id:navigation-rail-compact").is_err());
+    assert!(app.screen().id("id:navigation-rail").is_err());
+
+    // Click 3: Hidden -> Expanded (full sidebar restored).
+    app.press("id:titlebar-sidebar-btn")?;
+    assert!(app.screen().id("id:navigation-rail").is_ok());
+    assert!(app.screen().id("id:navigation-rail-compact").is_err());
+    assert!(app.screen().shows("Reading List"));
     Ok(())
 }
