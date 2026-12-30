@@ -219,10 +219,12 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
         .bg(move || theme().background)
         .child(
             view()
-                .p_3()
-                .gap_2()
+                .px_3()
+                .py_2()
+                .gap_1p5()
                 .min_w(px(0.0))
                 .child(search_bar_row(store, search_ref))
+                .child(stream_tabs_bar(store))
                 .child(filter_chips_strip(store))
                 .child(when(
                     move || store.compiled_nl_query.with(Option::is_some),
@@ -237,7 +239,6 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                         )
                     },
                 ))
-                .child(stream_tabs_bar(store))
                 .child(when(
                     move || !store.multi_selected.with(|s| s.is_empty()),
                     move || bulk_selection_bar(store),

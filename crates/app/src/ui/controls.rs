@@ -899,6 +899,18 @@ pub fn ui_avatar_tinted(
     color_seed: impl Fn() -> u64 + Copy + 'static,
     size_pt: f32,
 ) -> View {
+    let label = text(initials)
+        .font_weight(if size_pt >= 34.0 {
+            FontWeight::BOLD
+        } else {
+            FontWeight::SEMIBOLD
+        })
+        .text_color(move || avatar_tint_bg(color_seed()).map(|c| c.readable_text()));
+    let label = if size_pt >= 34.0 {
+        label.text_sm()
+    } else {
+        label.text_xs()
+    };
     view()
         .w(px(size_pt))
         .h(px(size_pt))
@@ -907,12 +919,9 @@ pub fn ui_avatar_tinted(
         .items_center()
         .justify_center()
         .bg(move || avatar_tint_bg(color_seed()))
-        .child(
-            text(initials)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || avatar_tint_bg(color_seed()).map(|c| c.readable_text())),
-        )
+        .border_1()
+        .border_color(move || theme().border.opacity(0.35))
+        .child(label)
 }
 
 /// Compact 6pt primary unread dot for crisp scannability in the conversation thread list.

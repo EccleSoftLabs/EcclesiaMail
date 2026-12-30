@@ -7357,24 +7357,27 @@ fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) ->
         .date_naive()
         .signed_duration_since(dt.date_naive())
         .num_days();
+    let weekday_key = match dt.weekday() {
+        Weekday::Mon => "date.weekday_mon",
+        Weekday::Tue => "date.weekday_tue",
+        Weekday::Wed => "date.weekday_wed",
+        Weekday::Thu => "date.weekday_thu",
+        Weekday::Fri => "date.weekday_fri",
+        Weekday::Sat => "date.weekday_sat",
+        Weekday::Sun => "date.weekday_sun",
+    };
     if days_ago == 0 {
-        (
-            format!("{today_word} {}", dt.format("%-I:%M %p")),
-            today_word,
-        )
+        (dt.format("%-I:%M %p").to_string(), today_word)
     } else if days_ago == 1 {
-        (yesterday_word.clone(), yesterday_word)
+        (
+            format!("{} {}", t!(weekday_key), dt.format("%-I:%M %p")),
+            yesterday_word,
+        )
     } else if (2..=6).contains(&days_ago) {
-        let key = match dt.weekday() {
-            Weekday::Mon => "date.weekday_mon",
-            Weekday::Tue => "date.weekday_tue",
-            Weekday::Wed => "date.weekday_wed",
-            Weekday::Thu => "date.weekday_thu",
-            Weekday::Fri => "date.weekday_fri",
-            Weekday::Sat => "date.weekday_sat",
-            Weekday::Sun => "date.weekday_sun",
-        };
-        (t!(key), earlier_word)
+        (
+            format!("{} {}", t!(weekday_key), dt.format("%-I:%M %p")),
+            earlier_word,
+        )
     } else {
         let month_key = match dt.month() {
             1 => "date.month_jan",
