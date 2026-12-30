@@ -2238,8 +2238,8 @@ impl AppStore {
     /// interaction when Settings is open in its own peer desktop window).
     #[must_use]
     pub fn any_modal_open(&self) -> bool {
-        let settings_is_in_window_modal =
-            self.settings_open.get_untracked() && self.settings_window_ref.with(Option::is_none);
+        let settings_is_in_window_modal = self.settings_open.get_untracked()
+            && self.settings_window_ref.with(|slot| slot.is_none());
         (self.composer_open.get_untracked() && !self.composer_minimized.get_untracked())
             || self.palette_open.get_untracked()
             || self.theme_picker_open.get_untracked()
