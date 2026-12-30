@@ -522,6 +522,26 @@ impl VaultPool {
         })
     }
 
+    /// Removes an account and all cascading mailboxes, messages, threads, and queued mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn delete_account(&self, account_id: &AccountId) -> Result<bool, StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM accounts WHERE id = ?1",
+            params![account_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
     /// Inserts or updates a mailbox or server label record.
     ///
     /// # Errors
@@ -1285,6 +1305,113 @@ impl VaultPool {
         tx.execute(
             "DELETE FROM mutation_queue WHERE id = ?1",
             params![mutation_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all pending mutations matching `op_kind` across all accounts (ordered oldest first)
+    /// without advancing their lease or attempt counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or decryption failure.
+    pub fn list_mutations_by_op(
+        &self,
+        op_kind: &str,
+        limit: usize,
+    ) -> Result<Vec<QueuedMutation>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_id, canonical_msg_id, mailbox_id, remote_uid, op_kind,
+                        payload_enc, created_at_ms, leased_until_ms, attempt_count
+                 FROM mutation_queue
+                 WHERE op_kind = ?1
+                 ORDER BY created_at_ms ASC, id ASC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(
+                params![op_kind, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Vec<u8>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for item in mapped {
+                let (
+                    id,
+                    acct,
+                    cmid,
+                    mb,
+                    ruid,
+                    kind,
+                    payload_enc,
+                    created_at_ms,
+                    leased_until_ms,
+                    attempts,
+                ) = item?;
+                let payload = open_column(
+                    &self.vault_key,
+                    "mutation_queue",
+                    &id,
+                    "payload_enc",
+                    &payload_enc,
+                )?;
+                out.push(QueuedMutation {
+                    id: MutationId::new(id),
+                    account_id: AccountId::new(acct),
+                    canonical_msg_id: CanonicalMessageId::new(cmid),
+                    mailbox_id: mb.map(MailboxId::new),
+                    remote_uid: ruid.and_then(|v| u32::try_from(v).ok()),
+                    op_kind: kind,
+                    payload,
+                    created_at_ms,
+                    leased_until_ms,
+                    attempt_count: u32::try_from(attempts).unwrap_or(u32::MAX),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Updates a queued mutation's next eligibility timestamp and encrypted payload atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or encryption failure.
+    pub fn update_mutation_schedule(
+        &self,
+        mutation_id: &MutationId,
+        leased_until_ms: i64,
+        payload: &[u8],
+    ) -> Result<(), StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let payload_enc = seal_column(
+            &self.vault_key,
+            "mutation_queue",
+            mutation_id.as_str(),
+            "payload_enc",
+            payload,
+        )?;
+        tx.execute(
+            "UPDATE mutation_queue SET leased_until_ms = ?1, payload_enc = ?2 WHERE id = ?3",
+            params![leased_until_ms, payload_enc, mutation_id.as_str()],
         )?;
         tx.commit()?;
         Ok(())

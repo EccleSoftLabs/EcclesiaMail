@@ -1320,15 +1320,7 @@ fn accounts_tab(store: AppStore) -> View {
 
 fn privacy_tab(store: AppStore) -> View {
     let reveal_recovery = signal(false);
-    let cached_recovery_key = signal(None::<String>);
-    let ensure_recovery_key = move || -> Option<String> {
-        if let Some(existing) = cached_recovery_key.get_untracked() {
-            return Some(existing);
-        }
-        let generated = store.export_recovery_key()?;
-        cached_recovery_key.set(Some(generated.clone()));
-        Some(generated)
-    };
+    let ensure_recovery_key = move || -> Option<String> { store.ensure_session_recovery_key() };
     let policy_items = vec![
         SelectItem::new("block_all", t!("settings.ohttp_block")),
         SelectItem::new("ask_blind", t!("settings.ohttp_ask")),
@@ -1531,11 +1523,30 @@ fn privacy_tab(store: AppStore) -> View {
                                 Some(UiIcon::Check),
                                 move || store.mark_recovery_key_backed_up(),
                             )
+                            .disabled(move || !store.recovery_key_revealed.get())
                             .test_id("recovery-key-saved-btn"),
-                        ),
+                        )
+                        .child(when(
+                            move || store.recovery_key_revealed.get(),
+                            move || {
+                                ui_button(
+                                    move || {
+                                        SharedString::from(t!("settings.recovery_key_regenerate"))
+                                    },
+                                    ButtonVariant::Ghost,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Refresh),
+                                    move || {
+                                        let _ = store.regenerate_recovery_key();
+                                        reveal_recovery.set(true);
+                                    },
+                                )
+                                .test_id("recovery-key-regenerate-btn")
+                            },
+                        )),
                 )
                 .child(when(reveal_recovery, move || {
-                    text(move || cached_recovery_key.get().unwrap_or_default())
+                    text(move || store.session_recovery_key.get().unwrap_or_default())
                         .test_id("recovery-key-value")
                         .selectable(true)
                         .font_family("JetBrains Mono, Consolas, monospace")

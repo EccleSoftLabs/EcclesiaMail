@@ -1,6 +1,7 @@
 //! Lazy Bi-Directional Calendar Agenda, reactive one-click `.ics` RSVP (`ecclesiamail_sync::ics`),
 //! `.ics` file import, and `/meet` Availability Booking Links (`ecclesiamail_sync::availability`).
 
+use chrono::Local;
 use ecclesiamail_sync::ics::RsvpStatus;
 use nsh_base::theme;
 use nsh_core::file_dialog::FileFilter;
@@ -149,11 +150,21 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                                     text(move || {
                                         let e = ev.get();
                                         let loc = e.location.unwrap_or_default();
-                                        format!(
-                                            "{} - {} ({loc})",
-                                            e.start_utc.format("%Y-%m-%d %H:%M UTC"),
-                                            e.end_utc.format("%H:%M UTC")
-                                        )
+                                        let start_local = e.start_utc.with_timezone(&Local);
+                                        let end_local = e.end_utc.with_timezone(&Local);
+                                        if loc.trim().is_empty() {
+                                            format!(
+                                                "{} - {}",
+                                                start_local.format("%Y-%m-%d %-I:%M %p"),
+                                                end_local.format("%-I:%M %p")
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} - {} ({loc})",
+                                                start_local.format("%Y-%m-%d %-I:%M %p"),
+                                                end_local.format("%-I:%M %p")
+                                            )
+                                        }
                                     })
                                     .text_xs()
                                     .tabular_nums()

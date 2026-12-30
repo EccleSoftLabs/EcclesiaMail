@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{Datelike, TimeZone, Utc, Weekday};
+use chrono::{Datelike, Local, TimeZone, Utc, Weekday};
 use ecclesiamail_ai::{
     AiPrivacyMode, ByokClient, ByokProvider, MIN_DESKTOP_RAM_BYTES, SlmPackManager,
     compile_nl_query,
@@ -50,12 +50,14 @@ use ecclesiamail_sync::outbox::UndoSendQueue;
 use nsh_core::desktop::WindowPlacement;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cli_ipc::{LaunchIntent, drain_launch_intents};
 use crate::i18n::{AppLanguage, apply_language};
 use crate::persistence::{
-    AppSettings, VaultKeyMaterial, append_redacted_diagnostic, scrub_orphaned_ephemeral_files,
+    AppSettings, VaultKeyMaterial, append_redacted_diagnostic, desktop_support_dir,
+    migrate_legacy_default_dir, scrub_orphaned_ephemeral_files,
 };
 use crate::theme::{
     Contrast, ReadingFont, ThemeChoice, apply_app_font_scale, apply_choice, apply_scrollbar_width,
@@ -408,6 +410,91 @@ pub struct AttachmentPreviewItem {
     pub transcoded_rgba: Option<(u32, u32, Vec<u8>)>,
 }
 
+/// Active vault lock state surfaced when an existing encrypted `vault.db` cannot be unlocked
+/// with the current OS enclave key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum VaultLockState {
+    /// Encrypted local vault opened normally.
+    #[default]
+    Unlocked,
+    /// An existing vault database is present on disk, but its master key could not be unsealed.
+    Locked {
+        /// Support folder containing `vault/vault.db` and `vault/enclave/`.
+        support_dir: PathBuf,
+        /// Plain-language failure detail shown on the recovery screen.
+        reason: SharedString,
+        /// Whether `<vault_dir>/enclave/recovery.wrap` exists for in-app Recovery Key unlock.
+        has_recovery_wrap: bool,
+    },
+}
+
+/// Lifecycle state of a message waiting inside the persisted Outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxStatus {
+    /// Active 5-60s Undo-Send countdown before dispatch.
+    WaitingUndo,
+    /// Restored across restart or waiting for delivery / user confirmation.
+    WaitingToSend,
+    /// Held until a scheduled recipient-local delivery time.
+    Scheduled,
+    /// Currently transmitting to the configured mail server.
+    Sending,
+    /// Delivery failed and can be retried, edited, or cancelled without losing text.
+    Failed(SharedString),
+}
+
+/// One queued outbound message persisted inside `VaultPool`'s encrypted `mutation_queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOutboxItem {
+    /// Persisted mutation queue identifier in [`VaultPool`].
+    pub mutation_id: MutationId,
+    /// In-memory [`UndoSendQueue`] identifier (matches `mutation_id` for restored items).
+    pub outbox_id: SharedString,
+    /// Originating account identifier.
+    pub account_id: AccountId,
+    /// Sender address.
+    pub from: SharedString,
+    /// Primary recipients line.
+    pub to: SharedString,
+    /// Cc recipients line.
+    pub cc: SharedString,
+    /// Bcc recipients line.
+    pub bcc: SharedString,
+    /// Subject line.
+    pub subject: SharedString,
+    /// Plain-text body preserved for recall/edit.
+    pub body: SharedString,
+    /// Linted RFC 5322 message bytes.
+    pub raw_rfc5322: Vec<u8>,
+    /// Remaining Undo-Send countdown seconds (`0` when no longer in recall countdown).
+    pub remaining_secs: u64,
+    /// Optional human-readable Send Later label.
+    pub scheduled_label: Option<SharedString>,
+    /// Optional Unix-ms target timestamp for scheduled delivery.
+    pub scheduled_at_ms: Option<i64>,
+    /// Current delivery state.
+    pub status: OutboxStatus,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedOutboxEnvelope {
+    from: String,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+    raw_rfc5322_b64: String,
+    #[serde(default)]
+    scheduled_label: Option<String>,
+    #[serde(default)]
+    scheduled_at_ms: Option<i64>,
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
 /// Active 5-60 second Undo-Send countdown item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveUndoSend {
@@ -554,23 +641,35 @@ impl std::fmt::Debug for VaultBackend {
 }
 
 impl VaultBackend {
-    /// Opens an encrypted local vault using real OS enclave keys (when persistent `data_dir()` is
-    /// configured) or fresh CSPRNG keys (in isolated ephemeral headless tests).
+    /// Opens an encrypted local vault using real OS enclave keys (when persistent desktop
+    /// `data_dir()` is configured) or fresh CSPRNG keys (in isolated ephemeral headless tests).
+    ///
+    /// On persistent desktop launches this resolves the canonical [`desktop_support_dir`]
+    /// (`%LOCALAPPDATA%\EcclesiaMail` on Windows) and safely migrates any legacy EcclesiaMail
+    /// files from `%APPDATA%\default` before opening the vault.
     ///
     /// # Errors
     /// Returns an error if the OS enclave key store, SQLite vault pool, or encrypted blob store
     /// cannot be opened or initialized.
     pub fn open_or_seed() -> Result<(Self, AppSettings), String> {
-        let (support_dir, use_os_enclave) = match data_dir() {
-            Some(dir) => (dir, true),
-            None => {
-                let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = std::env::temp_dir()
-                    .join(format!("ecclesiamail-vault-{}-{seq}", std::process::id()));
-                (tmp, false)
-            }
+        let (backend, settings, _) = Self::open_or_seed_with_report().map_err(|(_, msg)| msg)?;
+        Ok((backend, settings))
+    }
+
+    fn open_or_seed_with_report() -> Result<(Self, AppSettings, Option<String>), (PathBuf, String)>
+    {
+        let (support_dir, use_os_enclave) = if data_dir().is_some() {
+            let dir = desktop_support_dir();
+            let _ = migrate_legacy_default_dir(&dir);
+            (dir, true)
+        } else {
+            let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = std::env::temp_dir()
+                .join(format!("ecclesiamail-vault-{}-{seq}", std::process::id()));
+            (tmp, false)
         };
-        Self::open_at_dir(support_dir, use_os_enclave)
+        Self::open_at_dir_with_report(support_dir.clone(), use_os_enclave)
+            .map_err(|err| (support_dir, err))
     }
 
     /// Opens or initializes a sovereign encrypted vault at an explicit directory (`support_dir`).
@@ -584,6 +683,14 @@ impl VaultBackend {
         support_dir: PathBuf,
         use_os_enclave: bool,
     ) -> Result<(Self, AppSettings), String> {
+        let (backend, settings, _) = Self::open_at_dir_with_report(support_dir, use_os_enclave)?;
+        Ok((backend, settings))
+    }
+
+    fn open_at_dir_with_report(
+        support_dir: PathBuf,
+        use_os_enclave: bool,
+    ) -> Result<(Self, AppSettings, Option<String>), String> {
         let vault_dir = support_dir.join("vault");
         let _ = scrub_orphaned_ephemeral_files(&vault_dir);
 
@@ -637,6 +744,7 @@ impl VaultBackend {
         let mut mailbox_ids = HashMap::new();
         for (role, id_str, name) in [
             (MailboxRole::Inbox, "mb-inbox", "Inbox"),
+            (MailboxRole::Outbox, "mb-outbox", "Outbox"),
             (MailboxRole::Sent, "mb-sent", "Sent"),
             (MailboxRole::Drafts, "mb-drafts", "Drafts"),
             (MailboxRole::Archive, "mb-archive", "Archive"),
@@ -664,7 +772,7 @@ impl VaultBackend {
             }
         }
 
-        let settings = AppSettings::load_from_dir(&support_dir);
+        let (settings, settings_warning) = AppSettings::load_from_dir_with_report(&support_dir);
 
         let mut backend = Self {
             support_dir,
@@ -688,7 +796,7 @@ impl VaultBackend {
         if is_fresh_vault {
             backend.seed_initial_messages();
         }
-        Ok((backend, settings))
+        Ok((backend, settings, settings_warning))
     }
 
     /// Lazily opens the encrypted Tantivy [`DualTierSearch`] index on first search query and
@@ -1404,8 +1512,13 @@ fn default_sender_gate_queue() -> Vec<PendingSenderItem> {
 /// Copyable root application state store provided through NSH context.
 #[derive(Clone, Copy)]
 pub struct AppStore {
+    /// Root reactive [`Owner`] captured at startup so background tickers survive modal dismissal.
+    root_owner: Owner,
     /// Encrypted local storage and rendering backend.
     pub backend: Stored<Option<Rc<VaultBackend>>>,
+    /// Vault unlock status (non-empty `Locked` state renders the Recovery Key screen instead of
+    /// pretending the mailbox is empty).
+    pub vault_lock_state: Signal<VaultLockState>,
     /// Persisted `settings.toml` mirror updated atomically whenever preferences change.
     settings_cache: Stored<AppSettings>,
     /// Active primary workspace section.
@@ -1480,10 +1593,16 @@ pub struct AppStore {
     pub draft_send_later: Signal<Option<SharedString>>,
     /// Real atomic 5-60s Undo-Send queue.
     outbox: Stored<UndoSendQueue>,
-    /// Currently counting-down Undo-Send item.
+    /// Persisted multi-item Outbox queue backing Undo-Send, Send Later, and offline retry.
+    pub pending_outbox: Signal<Vec<PendingOutboxItem>>,
+    /// Currently counting-down Undo-Send item (newest `WaitingUndo` item in `pending_outbox`).
     pub active_undo_send: Signal<Option<ActiveUndoSend>>,
     /// Guards the on-demand Undo-Send countdown task so zero timers run while idle.
     undo_ticker_active: Stored<bool>,
+    /// Session-cached Vault Recovery Key (`EMRK-...`) so repeated Reveal clicks do not rotate it.
+    pub session_recovery_key: Signal<Option<String>>,
+    /// Whether the user revealed or copied the Recovery Key during this session.
+    pub recovery_key_revealed: Signal<bool>,
     /// Command palette open flag (`Cmd+K` / `Ctrl+K`).
     pub palette_open: Signal<bool>,
     /// Live theme picker open flag.
@@ -1648,17 +1767,61 @@ impl AppStore {
     /// keys, restores persisted preferences & collections, and runs zero idle timers.
     #[must_use]
     pub fn new() -> Self {
-        let (backend_rc, loaded_settings) = match VaultBackend::open_or_seed() {
-            Ok((b, settings)) => (Some(Rc::new(b)), settings),
-            Err(err) => {
-                log::error!("failed opening encrypted local vault: {err}");
-                (None, AppSettings::default())
-            }
+        let root_owner = Owner::current();
+        let (backend_rc, loaded_settings, settings_warning, initial_lock_state) =
+            match VaultBackend::open_or_seed_with_report() {
+                Ok((b, settings, warning)) => (
+                    Some(Rc::new(b)),
+                    settings,
+                    warning,
+                    VaultLockState::Unlocked,
+                ),
+                Err((support_dir, err)) => {
+                    log::error!("failed opening encrypted local vault: {err}");
+                    let vault_dir = support_dir.join("vault");
+                    let lock_state = if vault_dir.join("vault.db").exists() {
+                        VaultLockState::Locked {
+                            support_dir: support_dir.clone(),
+                            reason: SharedString::from(err),
+                            has_recovery_wrap: VaultKeyMaterial::has_recovery_wrap(&vault_dir),
+                        }
+                    } else {
+                        VaultLockState::Unlocked
+                    };
+                    let (settings, warning) = AppSettings::load_from_dir_with_report(&support_dir);
+                    (None, settings, warning, lock_state)
+                }
+            };
+
+        let initial_choice = loaded_settings.theme_choice();
+        let initial_lang = if data_dir().is_some() {
+            loaded_settings.app_language()
+        } else {
+            AppLanguage::from_tag(locale().as_str())
         };
+        let initial_zoom = loaded_settings.ui_zoom.clamp(0.85, 1.50);
+        let initial_app_font_size = loaded_settings.app_font_size.clamp(11.0, 22.0);
+        let initial_colored_icons = loaded_settings.colored_icons;
+        let initial_ui_icon_size = loaded_settings.ui_icon_size.clamp(16.0, 36.0);
+        let initial_scrollbar_width = loaded_settings.scrollbar_width.clamp(6.0, 24.0);
+
+        // Apply saved language, theme, font scale, and desktop scrollbar width BEFORE building
+        // localized UI labels so Arabic / RTL persists cleanly across restarts.
+        if data_dir().is_some() {
+            apply_language(initial_lang);
+            apply_choice(initial_choice);
+            apply_app_font_scale(initial_app_font_size, initial_zoom);
+            apply_scrollbar_width(initial_scrollbar_width);
+        }
 
         let accounts = backend_rc
             .as_ref()
             .and_then(|b| b.pool.list_accounts().ok())
+            .unwrap_or_default();
+
+        let restored_outbox = backend_rc
+            .as_ref()
+            .map(|b| load_pending_outbox_from_pool(&b.pool))
             .unwrap_or_default();
 
         // Restore encrypted rules, calendar events, and Sender Gate queue from `VaultPool`.
@@ -1693,29 +1856,9 @@ impl AppStore {
             })
             .unwrap_or_default();
 
-        let initial_choice = loaded_settings.theme_choice();
-        let initial_lang = if data_dir().is_some() {
-            loaded_settings.app_language()
-        } else {
-            AppLanguage::from_tag(locale().as_str())
-        };
         let cues = StudioCues::new();
         cues.set_enabled(loaded_settings.cues_enabled);
         let toasts = ToastController::new();
-
-        let initial_zoom = loaded_settings.ui_zoom.clamp(0.85, 1.50);
-        let initial_app_font_size = loaded_settings.app_font_size.clamp(11.0, 22.0);
-        let initial_colored_icons = loaded_settings.colored_icons;
-        let initial_ui_icon_size = loaded_settings.ui_icon_size.clamp(16.0, 36.0);
-        let initial_scrollbar_width = loaded_settings.scrollbar_width.clamp(6.0, 24.0);
-
-        // Apply saved theme, font scale, and desktop scrollbar width when running in persistent
-        // desktop mode.
-        if data_dir().is_some() {
-            apply_choice(initial_choice);
-            apply_app_font_scale(initial_app_font_size, initial_zoom);
-            apply_scrollbar_width(initial_scrollbar_width);
-        }
 
         let initial_shared_text = "Drafting sovereign privacy summary together.".to_owned();
 
@@ -1759,7 +1902,9 @@ impl AppStore {
             .map_or(1280.0_f32, |p| p.bounds.size.width.0.clamp(360.0, 3840.0));
 
         let store = Self {
+            root_owner,
             backend: stored(backend_rc),
+            vault_lock_state: signal(initial_lock_state),
             settings_cache: stored(loaded_settings),
             active_section: signal(WorkspaceSection::Mail),
             active_account_id: signal(None),
@@ -1797,8 +1942,11 @@ impl AppStore {
             draft_attachments: signal(Vec::new()),
             draft_send_later: signal(None),
             outbox: stored(UndoSendQueue::new()),
+            pending_outbox: signal(restored_outbox),
             active_undo_send: signal(None),
             undo_ticker_active: stored(false),
+            session_recovery_key: signal(None),
+            recovery_key_revealed: signal(false),
             palette_open: signal(false),
             theme_picker_open: signal(false),
             onboarding_open: signal(false),
@@ -1875,7 +2023,70 @@ impl AppStore {
 
         store.reload_threads();
         store.process_pending_launch_intents();
+        if let Some(detail) = settings_warning {
+            store.toasts.push(
+                t!("settings.recovered_toast", detail = detail),
+                Duration::from_secs(6),
+            );
+        }
         store
+    }
+
+    /// Unlocks a locked vault using the user's checksummed `EMRK-...` Vault Recovery Key,
+    /// re-sealing the master key into the OS enclave and reloading accounts, Outbox, and mail.
+    ///
+    /// # Errors
+    /// Returns an error string if the vault is not locked, the recovery key is invalid, or
+    /// reopening the vault fails.
+    pub fn unlock_vault_with_recovery_key(&self, recovery_key: &str) -> Result<(), String> {
+        let support_dir = match self.vault_lock_state.get_untracked() {
+            VaultLockState::Locked { support_dir, .. } => support_dir,
+            VaultLockState::Unlocked => return Ok(()),
+        };
+        let vault_dir = support_dir.join("vault");
+        let _restored =
+            VaultKeyMaterial::restore_from_recovery_key(&vault_dir, recovery_key.trim(), true)?;
+        let (backend, settings, _) = VaultBackend::open_at_dir_with_report(support_dir, true)?;
+
+        let accounts = backend.pool.list_accounts().unwrap_or_default();
+        let restored_outbox = load_pending_outbox_from_pool(&backend.pool);
+        let rules: Vec<Rule> = backend
+            .pool
+            .get_setting(SETTING_RULES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_rules);
+        let calendar: Vec<IcsEvent> = backend
+            .pool
+            .get_setting(SETTING_CALENDAR_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_calendar_events);
+        let gate: Vec<PendingSenderItem> = backend
+            .pool
+            .get_setting(SETTING_SENDER_GATE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_sender_gate_queue);
+
+        self.backend.with(|slot| *slot = Some(Rc::new(backend)));
+        self.settings_cache.with(|s| *s = settings);
+        batch(|| {
+            self.accounts.set(accounts);
+            self.pending_outbox.set(restored_outbox);
+            self.rules.set(rules);
+            self.calendar_events.set(calendar);
+            self.sender_gate_queue.set(gate);
+            self.vault_lock_state.set(VaultLockState::Unlocked);
+        });
+        self.reload_threads();
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("vault_locked.unlocked_toast"), Duration::from_secs(4));
+        Ok(())
     }
 
     /// Registers the vault search input [`ComponentRef`] so `/` and Command Palette can focus it.
@@ -2088,10 +2299,34 @@ impl AppStore {
     /// and returns a checksummed Vault Recovery Key (`EMRK-...`) for offline backup.
     #[must_use]
     pub fn export_recovery_key(&self) -> Option<String> {
-        self.backend.with(|opt| {
+        let generated = self.backend.with(|opt| {
             let b = opt.as_ref()?;
             b.keys.generate_and_persist_recovery_key(&b.vault_dir).ok()
-        })
+        })?;
+        self.session_recovery_key.set(Some(generated.clone()));
+        self.recovery_key_revealed.set(true);
+        Some(generated)
+    }
+
+    /// Returns the session-cached Recovery Key if already revealed, or generates and wraps one
+    /// once without silently invalidating an already-displayed key on repeat presses.
+    #[must_use]
+    pub fn ensure_session_recovery_key(&self) -> Option<String> {
+        if let Some(existing) = self.session_recovery_key.get_untracked() {
+            self.recovery_key_revealed.set(true);
+            return Some(existing);
+        }
+        self.export_recovery_key()
+    }
+
+    /// Explicitly rotates the Recovery Key, replacing `recovery.wrap` and resetting the backup
+    /// confirmation flag until the user saves the new key.
+    #[must_use]
+    pub fn regenerate_recovery_key(&self) -> Option<String> {
+        let key = self.export_recovery_key()?;
+        self.recovery_key_backed_up.set(false);
+        self.update_and_persist_settings(|s| s.recovery_key_backed_up = false);
+        Some(key)
     }
 
     fn persist_json_setting<T: serde::Serialize>(&self, key: &str, value: &T) {
@@ -2123,6 +2358,7 @@ impl AppStore {
                 subject,
                 body,
             } => {
+                self.save_current_draft_if_non_empty("composer.previous_draft_saved_toast");
                 batch(|| {
                     self.draft_to.set(to.join(", "));
                     self.draft_cc.set(cc.join(", "));
@@ -2167,7 +2403,31 @@ impl AppStore {
         }
     }
 
+    fn sync_active_undo_banner(&self) {
+        let newest = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .rev()
+                .find(|it| it.status == OutboxStatus::WaitingUndo && it.remaining_secs > 0)
+                .map(|it| ActiveUndoSend {
+                    outbox_id: it.outbox_id.clone(),
+                    mutation_id: it.mutation_id.clone(),
+                    subject: it.subject.clone(),
+                    to: it.to.clone(),
+                    cc: it.cc.clone(),
+                    bcc: it.bcc.clone(),
+                    body: it.body.clone(),
+                    raw_rfc5322: it.raw_rfc5322.clone(),
+                    remaining_secs: it.remaining_secs,
+                })
+        });
+        self.active_undo_send.set(newest);
+    }
+
     fn ensure_undo_ticker_running(&self) {
+        if !self.root_owner.is_live() {
+            return;
+        }
         let already = self.undo_ticker_active.with(|active| {
             if *active {
                 true
@@ -2180,72 +2440,110 @@ impl AppStore {
             return;
         }
         let store = *self;
-        spawn(async move {
-            loop {
-                timer(Duration::from_secs(1)).await;
-                let Some(mut active) = store.active_undo_send.get_untracked() else {
-                    store.undo_ticker_active.with(|a| *a = false);
-                    break;
-                };
-                if active.remaining_secs > 1 {
-                    active.remaining_secs -= 1;
-                    store.active_undo_send.set(Some(active));
-                } else {
-                    store.commit_active_undo_send(active);
-                    store.undo_ticker_active.with(|a| *a = false);
-                    break;
+        self.root_owner.run(|| {
+            spawn(async move {
+                loop {
+                    timer(Duration::from_secs(1)).await;
+                    let now_ms = Utc::now().timestamp_millis();
+                    let mut due_ids: Vec<MutationId> = Vec::new();
+                    let mut still_active = false;
+
+                    store.pending_outbox.update(|items| {
+                        for item in items.iter_mut() {
+                            match item.status {
+                                OutboxStatus::WaitingUndo => {
+                                    if item.remaining_secs > 1 {
+                                        item.remaining_secs -= 1;
+                                        still_active = true;
+                                    } else {
+                                        item.remaining_secs = 0;
+                                        due_ids.push(item.mutation_id.clone());
+                                    }
+                                }
+                                OutboxStatus::Scheduled => {
+                                    if let Some(target_ms) = item.scheduled_at_ms {
+                                        if now_ms >= target_ms {
+                                            due_ids.push(item.mutation_id.clone());
+                                        } else {
+                                            still_active = true;
+                                        }
+                                    }
+                                }
+                                OutboxStatus::WaitingToSend
+                                | OutboxStatus::Sending
+                                | OutboxStatus::Failed(_) => {}
+                            }
+                        }
+                    });
+
+                    for mid in due_ids {
+                        store.commit_outbox_item_by_id(&mid);
+                    }
+                    store.sync_active_undo_banner();
+
+                    if !still_active {
+                        store.undo_ticker_active.with(|a| *a = false);
+                        break;
+                    }
                 }
-            }
+            });
         });
     }
 
-    fn commit_active_undo_send(&self, active: ActiveUndoSend) {
-        let id = active.outbox_id.to_string();
+    /// Commits a queued Outbox item (delivering locally to `Sent` for local-only accounts while
+    /// preserving full `To`, `Cc`, `Bcc`, body, and signature, and removing it from `mutation_queue`).
+    fn commit_outbox_item_by_id(&self, mutation_id: &MutationId) {
+        let item_opt = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .find(|it| &it.mutation_id == mutation_id)
+                .cloned()
+        });
+        let Some(item) = item_opt else {
+            return;
+        };
+        let id = item.outbox_id.to_string();
         self.outbox.with(|q| {
             let _ = q.mark_dispatched(&id);
         });
-        // Persist dispatched message into `BlobStore` + `VaultPool` Sent mailbox & search index.
         let now_ms = Utc::now().timestamp_millis();
+        let parse_addrs = |raw: &str| -> Vec<EmailAddress> {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(EmailAddress::bare)
+                .collect()
+        };
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return;
             };
-            let blob_hash = b.blobs.put(&active.raw_rfc5322, BlobRetention::Pinned).ok();
+            let blob_hash = b.blobs.put(&item.raw_rfc5322, BlobRetention::Pinned).ok();
             let thread_id = ThreadId::new(format!("thread-sent-{}", Uuid::new_v4()));
             let msg_id = MessageId::new(format!("msg-sent-{}", Uuid::new_v4()));
-            let to_addrs: Vec<EmailAddress> = active
-                .to
-                .split([',', ';'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(EmailAddress::bare)
-                .collect();
             let msg = MessageRecord {
                 id: msg_id.clone(),
-                account_id: b.primary_account_id.clone(),
+                account_id: item.account_id.clone(),
                 thread_id: thread_id.clone(),
                 canonical_msg_id: CanonicalMessageId::new(format!(
                     "{}@ecclesiamail.local",
                     msg_id.as_str()
                 )),
-                subject: active.subject.to_string(),
-                from: EmailAddress::new(
-                    Some(t!("seed.account_name")),
-                    self.draft_from.get_untracked(),
-                ),
-                to: to_addrs,
-                cc: Vec::new(),
-                bcc: Vec::new(),
+                subject: item.subject.to_string(),
+                from: EmailAddress::new(Some(t!("seed.account_name")), item.from.to_string()),
+                to: parse_addrs(&item.to),
+                cc: parse_addrs(&item.cc),
+                bcc: parse_addrs(&item.bcc),
                 reply_to: Vec::new(),
                 in_reply_to: None,
                 references: Vec::new(),
                 date_ms: now_ms,
                 received_ms: now_ms,
-                snippet: active.body.chars().take(120).collect(),
-                body_plain: Some(active.body.to_string()),
+                snippet: item.body.chars().take(120).collect(),
+                body_plain: Some(item.body.to_string()),
                 body_html: None,
                 raw_blob_hash: blob_hash,
-                size_bytes: active.raw_rfc5322.len() as u64,
+                size_bytes: item.raw_rfc5322.len() as u64,
                 flags: MessageFlags::SEEN,
                 stream_category: StreamCategory::All,
                 sender_decision: SenderDecision::Allowed,
@@ -2266,17 +2564,89 @@ impl AppStore {
                 }],
             );
             b.index_message_if_search_loaded(&msg, true);
-            let _ = b.pool.complete_mutation(&active.mutation_id);
+            let _ = b.pool.complete_mutation(&item.mutation_id);
             b.raw_messages
                 .borrow_mut()
-                .insert(thread_id, active.raw_rfc5322);
+                .insert(thread_id, item.raw_rfc5322);
             append_redacted_diagnostic(&b.support_dir, "outbound message committed to Sent");
         });
 
-        self.active_undo_send.set(None);
+        self.pending_outbox
+            .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
+        self.sync_active_undo_banner();
         self.reload_threads();
         self.toasts
             .push(t!("composer.sent_toast"), Duration::from_secs(3));
+    }
+
+    /// Immediately dispatches a waiting or scheduled Outbox item without waiting for its timer.
+    pub fn send_outbox_item_now(&self, mutation_id: &MutationId) {
+        self.commit_outbox_item_by_id(mutation_id);
+    }
+
+    /// Cancels and permanently removes a queued Outbox item without reopening the composer.
+    pub fn discard_outbox_item(&self, mutation_id: &MutationId) {
+        if let Some(item) = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .find(|it| &it.mutation_id == mutation_id)
+                .cloned()
+        }) {
+            self.outbox.with(|q| {
+                let _ = q.recall(item.outbox_id.as_ref(), Utc::now());
+            });
+            self.backend.with(|opt| {
+                if let Some(b) = opt.as_ref() {
+                    let _ = b.pool.complete_mutation(&item.mutation_id);
+                }
+            });
+            self.pending_outbox
+                .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
+            self.sync_active_undo_banner();
+            self.cues.play(CueKind::Recall);
+            self.toasts
+                .push(t!("composer.undo_recalled_toast"), Duration::from_secs(3));
+        }
+    }
+
+    /// Recalls a specific Outbox item by `mutation_id`, cancelling its mutation and restoring the
+    /// draft cleanly into the composer.
+    pub fn recall_outbox_item(&self, mutation_id: &MutationId) {
+        let item_opt = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .find(|it| &it.mutation_id == mutation_id)
+                .cloned()
+        });
+        let Some(item) = item_opt else {
+            return;
+        };
+        self.save_current_draft_if_non_empty("composer.previous_draft_saved_toast");
+        self.outbox.with(|q| {
+            let _ = q.recall(item.outbox_id.as_ref(), Utc::now());
+        });
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b.pool.complete_mutation(&item.mutation_id);
+            }
+        });
+        self.pending_outbox
+            .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
+        batch(|| {
+            self.draft_from.set(item.from.to_string());
+            self.draft_to.set(item.to.to_string());
+            self.draft_cc.set(item.cc.to_string());
+            self.draft_bcc.set(item.bcc.to_string());
+            self.draft_subject.set(item.subject.to_string());
+            self.draft_body.set(item.body.to_string());
+            self.draft_send_later.set(item.scheduled_label);
+            self.composer_minimized.set(false);
+            self.composer_open.set(true);
+        });
+        self.sync_active_undo_banner();
+        self.cues.play(CueKind::Recall);
+        self.toasts
+            .push(t!("composer.undo_recalled_toast"), Duration::from_secs(3));
     }
 
     /// Runs a real local-vault sync & outbox drain pass on demand (never fabricates fake emails).
@@ -2301,7 +2671,7 @@ impl AppStore {
             self.sync_status.set(SyncStatus::Synced);
         }
         self.last_synced_label.set(SharedString::from(
-            Utc::now().format("%-I:%M %p").to_string(),
+            Local::now().format("%-I:%M %p").to_string(),
         ));
         self.cues.play(CueKind::Commit);
     }
@@ -2322,7 +2692,7 @@ impl AppStore {
         let snoozed_map = self.snoozed_threads.get_untracked();
         let folder_map = self.thread_folders.get_untracked();
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
-        let now_utc = Utc::now();
+        let now_local = Local::now();
 
         let (rows, compiled_display, inbox_unread) = self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
@@ -2382,7 +2752,7 @@ impl AppStore {
             let mut compiled_note: Option<SharedString> = None;
 
             if !trimmed_q.is_empty() {
-                let nl = compile_nl_query(&trimmed_q, now_utc.date_naive());
+                let nl = compile_nl_query(&trimmed_q, now_local.date_naive());
                 let effective_q = if nl.tantivy_query.is_empty() {
                     trimmed_q.clone()
                 } else {
@@ -2407,7 +2777,7 @@ impl AppStore {
                     .and_then(|a| a.display_name.clone())
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| sender_email.clone());
-                let (ts_label, date_group) = format_date_context(s.latest_timestamp_ms, now_utc);
+                let (ts_label, date_group) = format_date_context(s.latest_timestamp_ms, now_local);
                 let snooze_label = snoozed_map.get(&s.thread_id).cloned();
                 let is_snoozed = snooze_label.is_some();
                 let folder_label = folder_map.get(&s.thread_id).cloned();
@@ -3156,8 +3526,10 @@ impl AppStore {
     }
 
     /// Opens the composer prefilled for a new message, reply, reply-all (preserving To + Cc
-    /// excluding self), or forward. Closes floating modals first so overlays never stack.
+    /// excluding self), or forward. Auto-saves any in-progress unsent draft first so user writing
+    /// is never silently overwritten, and closes floating modals so overlays never stack.
     pub fn open_composer(&self, mode: ComposerOpenMode) {
+        self.save_current_draft_if_non_empty("composer.previous_draft_saved_toast");
         self.close_all_modals();
         let selected_row = self.selected_thread_id.get_untracked().and_then(|id| {
             self.threads
@@ -3226,91 +3598,122 @@ impl AppStore {
         });
     }
 
-    /// Auto-saves a non-empty unsent composer draft into `VaultPool` `Drafts` when closing cleanly.
-    pub fn close_composer_autosave(&self) {
+    /// Saves the active composer fields into `VaultPool` `Drafts` (preserving `To`, `Cc`, `Bcc`,
+    /// subject, and full body) whenever any field is non-empty, returning `true` if saved.
+    fn save_current_draft_if_non_empty(&self, toast_key: &'static str) -> bool {
         let to = self.draft_to.get_untracked();
+        let cc = self.draft_cc.get_untracked();
+        let bcc = self.draft_bcc.get_untracked();
         let subj = self.draft_subject.get_untracked();
         let body = self.draft_body.get_untracked();
-        if !to.trim().is_empty() || !subj.trim().is_empty() || !body.trim().is_empty() {
-            let now_ms = Utc::now().timestamp_millis();
-            self.backend.with(|opt| {
-                let Some(b) = opt.as_ref() else {
-                    return;
-                };
-                let drafts_mb = b
-                    .mailbox_ids
-                    .get(&MailboxRole::Drafts)
-                    .cloned()
-                    .unwrap_or_else(|| MailboxId::new("mb-drafts"));
-                let tid = ThreadId::new(format!("thread-draft-{}", Uuid::new_v4()));
-                let mid = MessageId::new(format!("msg-draft-{}", Uuid::new_v4()));
-                let raw = build_multipart_seed_eml(
-                    &self.draft_from.get_untracked(),
-                    &to,
-                    if subj.is_empty() {
-                        "(No Subject)"
-                    } else {
-                        &subj
-                    },
-                    "none",
-                    &body,
-                    &format!("<!DOCTYPE html><html><body><p>{body}</p></body></html>"),
-                    None,
-                    None,
-                );
-                let hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
-                let msg = MessageRecord {
-                    id: mid.clone(),
-                    account_id: b.primary_account_id.clone(),
-                    thread_id: tid.clone(),
-                    canonical_msg_id: CanonicalMessageId::new(format!(
-                        "{}@ecclesiamail.local",
-                        mid.as_str()
-                    )),
-                    subject: if subj.is_empty() {
-                        "(Draft)".to_owned()
-                    } else {
-                        subj
-                    },
-                    from: EmailAddress::bare(self.draft_from.get_untracked()),
-                    to: to
-                        .split([',', ';'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(EmailAddress::bare)
-                        .collect(),
-                    cc: Vec::new(),
-                    bcc: Vec::new(),
-                    reply_to: Vec::new(),
-                    in_reply_to: None,
-                    references: Vec::new(),
-                    date_ms: now_ms,
-                    received_ms: now_ms,
-                    snippet: body.chars().take(120).collect(),
-                    body_plain: Some(body),
-                    body_html: None,
-                    raw_blob_hash: hash,
-                    size_bytes: raw.len() as u64,
-                    flags: MessageFlags::DRAFT | MessageFlags::SEEN,
-                    stream_category: StreamCategory::All,
-                    sender_decision: SenderDecision::Allowed,
-                    attachments: Vec::new(),
-                };
-                let _ = b.pool.upsert_message_with_labels(
-                    &msg,
-                    &[MailboxLink {
-                        message_id: msg.id.clone(),
-                        mailbox_id: drafts_mb,
-                        remote_uid: None,
-                        mod_seq: None,
-                    }],
-                );
-                b.raw_messages.borrow_mut().insert(tid, raw);
-            });
-            self.toasts
-                .push(t!("composer.draft_saved_toast"), Duration::from_secs(3));
+        if to.trim().is_empty()
+            && cc.trim().is_empty()
+            && bcc.trim().is_empty()
+            && subj.trim().is_empty()
+            && body.trim().is_empty()
+        {
+            return false;
         }
-        self.composer_open.set(false);
+        let now_ms = Utc::now().timestamp_millis();
+        let parse_addrs = |raw: &str| -> Vec<EmailAddress> {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(EmailAddress::bare)
+                .collect()
+        };
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let drafts_mb = b
+                .mailbox_ids
+                .get(&MailboxRole::Drafts)
+                .cloned()
+                .unwrap_or_else(|| MailboxId::new("mb-drafts"));
+            let tid = ThreadId::new(format!("thread-draft-{}", Uuid::new_v4()));
+            let mid = MessageId::new(format!("msg-draft-{}", Uuid::new_v4()));
+            let raw = build_multipart_seed_eml(
+                &self.draft_from.get_untracked(),
+                &to,
+                if subj.is_empty() {
+                    "(No Subject)"
+                } else {
+                    &subj
+                },
+                "none",
+                &body,
+                &format!("<!DOCTYPE html><html><body><p>{body}</p></body></html>"),
+                None,
+                None,
+            );
+            let hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
+            let msg = MessageRecord {
+                id: mid.clone(),
+                account_id: b.primary_account_id.clone(),
+                thread_id: tid.clone(),
+                canonical_msg_id: CanonicalMessageId::new(format!(
+                    "{}@ecclesiamail.local",
+                    mid.as_str()
+                )),
+                subject: if subj.is_empty() {
+                    "(Draft)".to_owned()
+                } else {
+                    subj
+                },
+                from: EmailAddress::bare(self.draft_from.get_untracked()),
+                to: parse_addrs(&to),
+                cc: parse_addrs(&cc),
+                bcc: parse_addrs(&bcc),
+                reply_to: Vec::new(),
+                in_reply_to: None,
+                references: Vec::new(),
+                date_ms: now_ms,
+                received_ms: now_ms,
+                snippet: body.chars().take(120).collect(),
+                body_plain: Some(body),
+                body_html: None,
+                raw_blob_hash: hash,
+                size_bytes: raw.len() as u64,
+                flags: MessageFlags::DRAFT | MessageFlags::SEEN,
+                stream_category: StreamCategory::All,
+                sender_decision: SenderDecision::Allowed,
+                attachments: Vec::new(),
+            };
+            let _ = b.pool.upsert_message_with_labels(
+                &msg,
+                &[MailboxLink {
+                    message_id: msg.id.clone(),
+                    mailbox_id: drafts_mb,
+                    remote_uid: None,
+                    mod_seq: None,
+                }],
+            );
+            b.index_message_if_search_loaded(&msg, true);
+            b.raw_messages.borrow_mut().insert(tid, raw);
+        });
+        self.toasts.push(t!(toast_key), Duration::from_secs(3));
+        true
+    }
+
+    /// Auto-saves a non-empty unsent composer draft into `VaultPool` `Drafts` when closing cleanly.
+    pub fn close_composer_autosave(&self) {
+        let saved = self.save_current_draft_if_non_empty("composer.draft_saved_toast");
+        batch(|| {
+            if saved {
+                self.draft_to.set(String::new());
+                self.draft_cc.set(String::new());
+                self.draft_bcc.set(String::new());
+                self.draft_subject.set(String::new());
+                self.draft_body.set(String::new());
+                self.draft_attachments.set(Vec::new());
+                self.draft_send_later.set(None);
+            }
+            self.composer_open.set(false);
+        });
+        if saved {
+            self.reload_threads();
+        }
     }
 
     /// Seals an encrypted payload into [`BlobStore`] and returns its real SHA-256 content hash
@@ -3411,18 +3814,24 @@ impl AppStore {
             save_to_sent_mailbox: Some("mb-sent".to_owned()),
         };
 
-        let hold_secs = if self.draft_send_later.with_untracked(Option::is_some) {
-            30_u64
+        let scheduled_label = self.draft_send_later.get_untracked();
+        let scheduled_at_ms = scheduled_label
+            .as_deref()
+            .and_then(compute_scheduled_timestamp_ms);
+        let hold_secs = if scheduled_at_ms.is_some() {
+            0_u64
         } else {
             10_u64
-        }
-        .clamp(
-            ecclesiamail_sync::outbox::MIN_UNDO_HOLD_SECS,
-            ecclesiamail_sync::outbox::MAX_UNDO_HOLD_SECS,
-        );
+        };
+        let queue_hold = hold_secs
+            .max(ecclesiamail_sync::outbox::MIN_UNDO_HOLD_SECS)
+            .clamp(
+                ecclesiamail_sync::outbox::MIN_UNDO_HOLD_SECS,
+                ecclesiamail_sync::outbox::MAX_UNDO_HOLD_SECS,
+            );
         let outbox_id = match self
             .outbox
-            .with(|q| q.enqueue_with_undo(outbound, Utc::now(), hold_secs))
+            .with(|q| q.enqueue_with_undo(outbound, Utc::now(), queue_hold))
         {
             Ok(id) => id,
             Err(err) => {
@@ -3438,77 +3847,120 @@ impl AppStore {
 
         let mutation_id = MutationId::new(format!("send-{}", Uuid::new_v4()));
         let now_ms = Utc::now().timestamp_millis();
+        let full_body = draft.body_plain.clone().unwrap_or_default();
+        let from_str = draft.from.address.clone();
+        let to_str = self.draft_to.get_untracked();
+        let cc_str = self.draft_cc.get_untracked();
+        let bcc_str = self.draft_bcc.get_untracked();
+        let subj_str = self.draft_subject.get_untracked();
+
+        let envelope = PersistedOutboxEnvelope {
+            from: from_str.clone(),
+            to: to_str.clone(),
+            cc: cc_str.clone(),
+            bcc: bcc_str.clone(),
+            subject: subj_str.clone(),
+            body: full_body.clone(),
+            raw_rfc5322_b64: base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
+            scheduled_label: scheduled_label.as_ref().map(ToString::to_string),
+            scheduled_at_ms,
+            last_error: None,
+        };
+        let payload_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| raw_bytes.clone());
+        let lease_target_ms = scheduled_at_ms.unwrap_or(now_ms + (hold_secs as i64 * 1000));
+        let account_id = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| b.primary_account_id.clone())
+                .unwrap_or_else(|| AccountId::new("acc-local-sovereign"))
+        });
+
         self.backend.with(|opt| {
             if let Some(b) = opt.as_ref() {
                 let _ = b.pool.enqueue_mutation(&QueuedMutation {
                     id: mutation_id.clone(),
-                    account_id: b.primary_account_id.clone(),
+                    account_id: account_id.clone(),
                     canonical_msg_id: CanonicalMessageId::new(linted.message_id.clone()),
                     mailbox_id: b.mailbox_ids.get(&MailboxRole::Sent).cloned(),
                     remote_uid: None,
                     op_kind: "send".to_owned(),
-                    payload: raw_bytes.clone(),
+                    payload: payload_bytes,
                     created_at_ms: now_ms,
-                    leased_until_ms: now_ms + (hold_secs as i64 * 1000),
+                    leased_until_ms: lease_target_ms,
                     attempt_count: 0,
                 });
             }
         });
 
-        let active = ActiveUndoSend {
-            outbox_id: outbox_id.clone().into(),
+        let status = if scheduled_at_ms.is_some() {
+            OutboxStatus::Scheduled
+        } else {
+            OutboxStatus::WaitingUndo
+        };
+        let item = PendingOutboxItem {
             mutation_id,
-            subject: self.draft_subject.get_untracked().into(),
-            to: self.draft_to.get_untracked().into(),
-            cc: self.draft_cc.get_untracked().into(),
-            bcc: self.draft_bcc.get_untracked().into(),
-            body: self.draft_body.get_untracked().into(),
+            outbox_id: outbox_id.clone().into(),
+            account_id,
+            from: from_str.into(),
+            to: to_str.into(),
+            cc: cc_str.into(),
+            bcc: bcc_str.into(),
+            subject: subj_str.into(),
+            body: full_body.into(),
             raw_rfc5322: raw_bytes,
             remaining_secs: hold_secs,
+            scheduled_label: scheduled_label.clone(),
+            scheduled_at_ms,
+            status,
+            created_at_ms: now_ms,
         };
+
         self.undo_stack
             .with(|s| s.push(UndoAction::RecallOutbox { outbox_id }));
         batch(|| {
-            self.active_undo_send.set(Some(active));
+            self.pending_outbox.update(|items| items.push(item));
+            self.draft_to.set(String::new());
+            self.draft_cc.set(String::new());
+            self.draft_bcc.set(String::new());
+            self.draft_subject.set(String::new());
+            self.draft_body.set(String::new());
+            self.draft_attachments.set(Vec::new());
+            self.draft_send_later.set(None);
             self.composer_open.set(false);
         });
+        self.sync_active_undo_banner();
         self.ensure_undo_ticker_running();
         self.cues.play(CueKind::Send);
-        self.toasts.push_with_action(
-            t!("composer.undo_send_banner", seconds = hold_secs.to_string()),
-            Some(t!("composer.undo_send_recall").into()),
-            Some("recall_send".into()),
-            Duration::from_secs(hold_secs),
-        );
+        if let Some(when) = scheduled_label {
+            self.toasts.push(
+                t!("outbox.status_scheduled", when = when.as_ref()),
+                Duration::from_secs(4),
+            );
+        } else {
+            self.toasts.push_with_action(
+                t!("composer.undo_send_banner", seconds = hold_secs.to_string()),
+                Some(t!("composer.undo_send_recall").into()),
+                Some("recall_send".into()),
+                Duration::from_secs(hold_secs),
+            );
+        }
         Ok(())
     }
 
     /// Atomically recalls a queued Undo-Send message, cancels its mutation, and restores the draft.
     pub fn recall_active_undo_send(&self, outbox_id: &str) {
-        let recalled = self.outbox.with(|q| q.recall(outbox_id, Utc::now()));
-        if recalled.is_ok() {
-            if let Some(active) = self.active_undo_send.get_untracked() {
-                self.backend.with(|opt| {
-                    if let Some(b) = opt.as_ref() {
-                        let _ = b.pool.complete_mutation(&active.mutation_id);
-                    }
-                });
-                batch(|| {
-                    self.draft_to.set(active.to.to_string());
-                    self.draft_cc.set(active.cc.to_string());
-                    self.draft_bcc.set(active.bcc.to_string());
-                    self.draft_subject.set(active.subject.to_string());
-                    self.draft_body.set(active.body.to_string());
-                    self.active_undo_send.set(None);
-                    self.composer_open.set(true);
-                });
-            } else {
-                self.active_undo_send.set(None);
-            }
-            self.cues.play(CueKind::Recall);
-            self.toasts
-                .push(t!("composer.undo_recalled_toast"), Duration::from_secs(3));
+        let mid_opt = self.pending_outbox.with_untracked(|items| {
+            items
+                .iter()
+                .rev()
+                .find(|it| it.outbox_id.as_ref() == outbox_id)
+                .map(|it| it.mutation_id.clone())
+        });
+        if let Some(mid) = mid_opt {
+            self.recall_outbox_item(&mid);
+            return;
         }
+        let _ = self.outbox.with(|q| q.recall(outbox_id, Utc::now()));
+        self.sync_active_undo_banner();
     }
 
     /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) and persists it in `VaultPool`.
@@ -4137,8 +4589,17 @@ impl AppStore {
         self.reload_threads();
     }
 
-    /// Records that the user saved their Recovery Key offline and dismisses backup reminders.
+    /// Records that the user saved their Recovery Key offline and dismisses backup reminders,
+    /// requiring the key to have been revealed or copied first.
     pub fn mark_recovery_key_backed_up(&self) {
+        if !self.recovery_key_revealed.get_untracked() {
+            self.cues.play(CueKind::Warning);
+            self.toasts.push(
+                t!("settings.recovery_key_reveal_first"),
+                Duration::from_secs(4),
+            );
+            return;
+        }
         self.recovery_key_backed_up.set(true);
         self.update_and_persist_settings(|s| s.recovery_key_backed_up = true);
         self.cues.play(CueKind::Commit);
@@ -4148,7 +4609,7 @@ impl AppStore {
     /// conversation rendering (older messages collapsible, quoted replies trimmed).
     #[must_use]
     pub fn conversation_messages(&self, thread_id: &ThreadId) -> Vec<ConversationMessage> {
-        let now_utc = Utc::now();
+        let now_local = Local::now();
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return Vec::new();
@@ -4176,7 +4637,7 @@ impl AppStore {
                         .iter()
                         .map(|a| SharedString::from(format_email_display(a)))
                         .collect();
-                    let (date_label, _) = format_date_context(msg.date_ms, now_utc);
+                    let (date_label, _) = format_date_context(msg.date_ms, now_local);
                     let body_src = msg
                         .body_plain
                         .as_deref()
@@ -4917,7 +5378,7 @@ impl AppStore {
         let snoozed_map = self.snoozed_threads.get_untracked();
         let folder_map = self.thread_folders.get_untracked();
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
-        let now_utc = Utc::now();
+        let now_local = Local::now();
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return Vec::new();
@@ -4946,7 +5407,7 @@ impl AppStore {
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| sender_email.clone());
                     let (ts_label, date_group) =
-                        format_date_context(s.latest_timestamp_ms, now_utc);
+                        format_date_context(s.latest_timestamp_ms, now_local);
                     let snooze_label = snoozed_map.get(&s.thread_id).cloned();
                     let is_snoozed = snooze_label.is_some();
                     let folder_label = folder_map.get(&s.thread_id).cloned();
@@ -5466,15 +5927,109 @@ pub enum ComposerOpenMode {
     Forward,
 }
 
-fn format_date_context(timestamp_ms: i64, now_utc: chrono::DateTime<Utc>) -> (String, String) {
+fn load_pending_outbox_from_pool(pool: &VaultPool) -> Vec<PendingOutboxItem> {
+    let Ok(rows) = pool.list_mutations_by_op("send", 256) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .map(|m| {
+            if let Ok(env) = serde_json::from_slice::<PersistedOutboxEnvelope>(&m.payload) {
+                let raw_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&env.raw_rfc5322_b64)
+                    .unwrap_or_default();
+                let status = if let Some(err) = env.last_error {
+                    OutboxStatus::Failed(err.into())
+                } else if env.scheduled_at_ms.is_some() {
+                    OutboxStatus::Scheduled
+                } else {
+                    OutboxStatus::WaitingToSend
+                };
+                PendingOutboxItem {
+                    outbox_id: SharedString::from(m.id.as_str().to_owned()),
+                    mutation_id: m.id,
+                    account_id: m.account_id,
+                    from: env.from.into(),
+                    to: env.to.into(),
+                    cc: env.cc.into(),
+                    bcc: env.bcc.into(),
+                    subject: env.subject.into(),
+                    body: env.body.into(),
+                    raw_rfc5322: raw_bytes,
+                    remaining_secs: 0,
+                    scheduled_label: env.scheduled_label.map(Into::into),
+                    scheduled_at_ms: env.scheduled_at_ms,
+                    status,
+                    created_at_ms: m.created_at_ms,
+                }
+            } else {
+                // Legacy raw-RFC5322 mutation payload fallback.
+                let text = String::from_utf8_lossy(&m.payload);
+                let subject = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Subject:").map(str::trim))
+                    .unwrap_or("(Queued Message)")
+                    .to_owned();
+                let to = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("To:").map(str::trim))
+                    .unwrap_or("")
+                    .to_owned();
+                let from = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("From:").map(str::trim))
+                    .unwrap_or("me@ecclesiamail.local")
+                    .to_owned();
+                PendingOutboxItem {
+                    outbox_id: SharedString::from(m.id.as_str().to_owned()),
+                    mutation_id: m.id,
+                    account_id: m.account_id,
+                    from: from.into(),
+                    to: to.into(),
+                    cc: SharedString::default(),
+                    bcc: SharedString::default(),
+                    subject: subject.into(),
+                    body: SharedString::default(),
+                    raw_rfc5322: m.payload,
+                    remaining_secs: 0,
+                    scheduled_label: None,
+                    scheduled_at_ms: None,
+                    status: OutboxStatus::WaitingToSend,
+                    created_at_ms: m.created_at_ms,
+                }
+            }
+        })
+        .collect()
+}
+
+fn compute_scheduled_timestamp_ms(label: &str) -> Option<i64> {
+    let lower = label.to_ascii_lowercase();
+    let now_local = Local::now();
+    let target_date = if lower.contains("tomorrow") || lower.contains("غد") {
+        now_local.date_naive() + chrono::Days::new(1)
+    } else if lower.contains("monday") || lower.contains("الاثنين") {
+        let days_until_mon = (7 - now_local.weekday().num_days_from_monday()).max(1);
+        now_local.date_naive() + chrono::Days::new(u64::from(days_until_mon))
+    } else {
+        // Unrecognized preset: schedule 1 hour from now instead of a hardcoded 30s hold.
+        return Some((Utc::now() + chrono::Duration::hours(1)).timestamp_millis());
+    };
+    let naive = target_date.and_hms_opt(8, 0, 0)?;
+    let local_dt = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .unwrap_or_else(|| now_local + chrono::Duration::hours(12));
+    Some(local_dt.with_timezone(&Utc).timestamp_millis())
+}
+
+fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> (String, String) {
     let today_word = t!("triage.date_today");
     let yesterday_word = t!("triage.date_yesterday");
     let earlier_word = t!("triage.date_earlier");
     let dt = Utc
         .timestamp_millis_opt(timestamp_ms)
         .single()
-        .unwrap_or(now_utc);
-    let days_ago = now_utc
+        .map_or(now_local, |utc| utc.with_timezone(&Local));
+    let days_ago = now_local
         .date_naive()
         .signed_duration_since(dt.date_naive())
         .num_days();

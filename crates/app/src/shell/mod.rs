@@ -23,14 +23,17 @@ use crate::onboarding::onboarding_modal;
 use crate::rules_ui::rules_view;
 use crate::settings_window::settings_window_host;
 use crate::shell::app_menu::{sync_native_application_menu, titlebar_app_menu};
-use crate::state::{AppStore, ComposerOpenMode, ReadingPaneLayout, SyncStatus, WorkspaceSection};
+use crate::state::{
+    AppStore, ComposerOpenMode, ReadingPaneLayout, SyncStatus, VaultLockState, WorkspaceSection,
+};
 use crate::theme::{success, warning};
 use crate::triage::keymap::bind_workspace_shortcuts;
 use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, shell_rail_surface,
-    ui_button, ui_icon_button, ui_input, ui_nav_row, ui_section_header, ui_separator,
+    ui_alert, ui_button, ui_card, ui_icon_button, ui_input, ui_nav_row, ui_section_header,
+    ui_separator,
 };
 use crate::viewport::email_viewport;
 use crate::viewport::url_hover::phishing_confirm_modal;
@@ -112,103 +115,133 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
         "undo" | "recall_send" => store.undo_last(),
         _ => {}
     };
+    let is_vault_locked =
+        computed(move || !matches!(store.vault_lock_state.get(), VaultLockState::Unlocked));
 
     view()
         .flex_1()
         .min_h(px(0.0))
+        .relative()
         .direction(current_direction)
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .child(custom_title_bar(store))
         .child(ui_separator())
-        .child(undo_send_live_banner(store))
+        .child(when(is_vault_locked, move || {
+            vault_locked_recovery_screen(store)
+        }))
         .child(when(
-            move || !store.has_connected_external_account() && !store.welcome_dismissed.get(),
-            move || first_run_welcome_strip(store),
-        ))
-        .child(when(
+            move || !is_vault_locked.get(),
             move || {
-                store.has_connected_external_account()
-                    && !store.recovery_key_backed_up.get()
-                    && !backup_banner_dismissed.get()
-            },
-            move || backup_reminder_strip(store, backup_banner_dismissed),
-        ))
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .relative()
-                .flex_row()
-                .child(when(
-                    move || {
-                        !is_compact()
-                            && !store.sidebar_collapsed.get()
-                            && !store.focus_mode.get()
-                    },
-                    move || navigation_rail(store),
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .flex_row()
-                        .child(dynamic(move || {
-                            let section = store.active_section.get();
-                            untracked(|| match section {
-                                WorkspaceSection::Mail => {
-                                    mail_workspace(store, search_ref, mail_layout).into_element()
-                                }
-                                WorkspaceSection::Today => today_view(store).into_element(),
-                                WorkspaceSection::ReadingList => {
-                                    reading_list_view(store).into_element()
-                                }
-                                WorkspaceSection::Attachments => {
-                                    attachments_view(store).into_element()
-                                }
-                                WorkspaceSection::Unsubscribe => {
-                                    unsubscribe_view(store).into_element()
-                                }
-                                WorkspaceSection::SenderGate => {
-                                    sender_gate_view(store).into_element()
-                                }
-                                WorkspaceSection::Calendar => calendar_view(store).into_element(),
-                                WorkspaceSection::Contacts => {
-                                    contacts_section_view(store).into_element()
-                                }
-                                WorkspaceSection::Rules => rules_view(store).into_element(),
-                                WorkspaceSection::TeamNotes => collab_view(store).into_element(),
-                                WorkspaceSection::About => about_view(store).into_element(),
-                            })
-                        })),
-                )
-                .child(when(
-                    move || is_compact() && store.sidebar_drawer_open.get(),
-                    move || {
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(undo_send_live_banner(store))
+                    .child(when(
+                        move || {
+                            !store.has_connected_external_account()
+                                && !store.welcome_dismissed.get()
+                        },
+                        move || first_run_welcome_strip(store),
+                    ))
+                    .child(when(
+                        move || {
+                            store.has_connected_external_account()
+                                && !store.recovery_key_backed_up.get()
+                                && !backup_banner_dismissed.get()
+                        },
+                        move || backup_reminder_strip(store, backup_banner_dismissed),
+                    ))
+                    .child(
                         view()
-                            .test_id("sidebar-drawer-overlay")
-                            .absolute()
-                            .inset_0()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .relative()
                             .flex_row()
+                            .child(when(
+                                move || {
+                                    !is_compact()
+                                        && !store.sidebar_collapsed.get()
+                                        && !store.focus_mode.get()
+                                },
+                                move || navigation_rail(store),
+                            ))
                             .child(
                                 view()
-                                    .h_full()
-                                    .min_h(px(0.0))
-                                    .shadow_lg()
-                                    .child(navigation_rail(store)),
-                            )
-                            .child(
-                                view()
-                                    .test_id("sidebar-drawer-backdrop")
                                     .flex_1()
-                                    .h_full()
-                                    .bg(move || theme().background.opacity(0.35))
-                                    .on_press(move || store.sidebar_drawer_open.set(false)),
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .flex_row()
+                                    .child(dynamic(move || {
+                                        let section = store.active_section.get();
+                                        untracked(|| match section {
+                                            WorkspaceSection::Mail => {
+                                                mail_workspace(store, search_ref, mail_layout)
+                                                    .into_element()
+                                            }
+                                            WorkspaceSection::Today => {
+                                                today_view(store).into_element()
+                                            }
+                                            WorkspaceSection::ReadingList => {
+                                                reading_list_view(store).into_element()
+                                            }
+                                            WorkspaceSection::Attachments => {
+                                                attachments_view(store).into_element()
+                                            }
+                                            WorkspaceSection::Unsubscribe => {
+                                                unsubscribe_view(store).into_element()
+                                            }
+                                            WorkspaceSection::SenderGate => {
+                                                sender_gate_view(store).into_element()
+                                            }
+                                            WorkspaceSection::Calendar => {
+                                                calendar_view(store).into_element()
+                                            }
+                                            WorkspaceSection::Contacts => {
+                                                contacts_section_view(store).into_element()
+                                            }
+                                            WorkspaceSection::Rules => {
+                                                rules_view(store).into_element()
+                                            }
+                                            WorkspaceSection::TeamNotes => {
+                                                collab_view(store).into_element()
+                                            }
+                                            WorkspaceSection::About => {
+                                                about_view(store).into_element()
+                                            }
+                                        })
+                                    })),
                             )
-                    },
-                )),
-        )
+                            .child(when(
+                                move || is_compact() && store.sidebar_drawer_open.get(),
+                                move || {
+                                    view()
+                                        .test_id("sidebar-drawer-overlay")
+                                        .absolute()
+                                        .inset_0()
+                                        .flex_row()
+                                        .child(
+                                            view()
+                                                .h_full()
+                                                .min_h(px(0.0))
+                                                .shadow_lg()
+                                                .child(navigation_rail(store)),
+                                        )
+                                        .child(
+                                            view()
+                                                .test_id("sidebar-drawer-backdrop")
+                                                .flex_1()
+                                                .h_full()
+                                                .bg(move || theme().background.opacity(0.35))
+                                                .on_press(move || {
+                                                    store.sidebar_drawer_open.set(false)
+                                                }),
+                                        )
+                                },
+                            )),
+                    )
+            },
+        ))
         // Strictly lazy overlay hosts (zero startup construction cost when closed).
         .child(when(
             move || store.palette_open.get(),
@@ -244,6 +277,114 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
         ))
         .child(phishing_confirm_modal(store))
         .child(store.toasts.view(on_toast_action))
+}
+
+fn vault_locked_recovery_screen(store: AppStore) -> impl IntoElement {
+    let key_input = signal(String::new());
+    let unlock_error = signal(None::<String>);
+
+    let submit_unlock = move || {
+        let raw = key_input.get_untracked();
+        match store.unlock_vault_with_recovery_key(&raw) {
+            Ok(()) => {
+                unlock_error.set(None);
+                key_input.set(String::new());
+            }
+            Err(reason) => {
+                unlock_error.set(Some(t!("vault_locked.invalid_key", reason = reason)));
+            }
+        }
+    };
+
+    view()
+        .test_id("vault-locked-screen")
+        .flex_1()
+        .min_h(px(0.0))
+        .p_6()
+        .items_center()
+        .justify_center()
+        .child(
+            ui_card()
+                .w(px(520.0))
+                .max_w(relative(1.0))
+                .child(ui_alert(
+                    nsh_ui::AlertVariant::Destructive,
+                    move || SharedString::from(t!("vault_locked.title")),
+                    move || SharedString::from(t!("vault_locked.subtitle")),
+                ))
+                .child(dynamic(move || match store.vault_lock_state.get() {
+                    VaultLockState::Locked {
+                        support_dir,
+                        reason,
+                        has_recovery_wrap,
+                    } => {
+                        let vault_path = support_dir.join("vault").display().to_string();
+                        view()
+                            .gap_3()
+                            .child(
+                                text(format!("{}: {}", t!("vault_locked.reason_label"), reason))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(if has_recovery_wrap {
+                                nsh_ui::field()
+                                    .invalid(move || unlock_error.with(Option::is_some))
+                                    .child(nsh_ui::field_label().child(text(move || {
+                                        SharedString::from(t!("vault_locked.key_label"))
+                                    })))
+                                    .child(
+                                        ui_input(
+                                            key_input,
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "vault_locked.key_placeholder"
+                                                ))
+                                            },
+                                            ControlSize::Md,
+                                        )
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(t!("vault_locked.key_label")))
+                                        })
+                                        .test_id("vault-recovery-key-input"),
+                                    )
+                                    .child(nsh_ui::field_description().child(text(move || {
+                                        SharedString::from(t!("vault_locked.key_help"))
+                                    })))
+                                    .child(nsh_ui::field_error().errors(move || {
+                                        unlock_error
+                                            .get()
+                                            .into_iter()
+                                            .collect::<nsh_ui::FieldErrors>()
+                                    }))
+                                    .into_element()
+                            } else {
+                                text(t!("vault_locked.no_wrap_notice", path = vault_path))
+                                    .text_sm()
+                                    .text_color(move || theme().muted_foreground)
+                                    .into_element()
+                            })
+                            .child(when(
+                                move || has_recovery_wrap,
+                                move || {
+                                    view().flex_row().justify_end().child(
+                                        ui_button(
+                                            move || {
+                                                SharedString::from(t!("vault_locked.unlock_btn"))
+                                            },
+                                            ButtonVariant::Primary,
+                                            ControlSize::Md,
+                                            Some(UiIcon::Key),
+                                            submit_unlock,
+                                        )
+                                        .test_id("vault-recovery-unlock-btn"),
+                                    )
+                                },
+                            ))
+                            .into_element()
+                    }
+                    VaultLockState::Unlocked => view().into_element(),
+                })),
+        )
 }
 
 fn mail_workspace(
@@ -903,7 +1044,35 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                     close_drawer_if_compact();
                                 },
                             )
-                        })),
+                        }))
+                        .child(when(
+                            move || {
+                                !store.pending_outbox.with(Vec::is_empty)
+                                    || store.active_mailbox.get() == MailboxRole::Outbox
+                            },
+                            move || {
+                                ui_nav_row(
+                                    UiIcon::Clock,
+                                    move || SharedString::from(t!("nav.outbox")),
+                                    move || {
+                                        store.active_section.get() == WorkspaceSection::Mail
+                                            && store.active_custom_folder.with(Option::is_none)
+                                            && store.active_mailbox.get() == MailboxRole::Outbox
+                                    },
+                                    move || Some(store.pending_outbox.with(Vec::len)),
+                                    move || {
+                                        batch(|| {
+                                            store.active_custom_folder.set(None);
+                                            store.active_section.set(WorkspaceSection::Mail);
+                                            store.active_mailbox.set(MailboxRole::Outbox);
+                                            store.mobile_reader_open.set(false);
+                                        });
+                                        close_drawer_if_compact();
+                                    },
+                                )
+                                .test_id("rail-outbox-btn")
+                            },
+                        )),
                 )
                 .child(ui_separator())
                 .child(

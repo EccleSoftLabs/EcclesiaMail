@@ -182,10 +182,12 @@ pub struct ToastItem {
 
 /// Copyable handle for pushing transient notifications into the app's single `ToastStack`.
 ///
-/// Uses an on-demand self-terminating animation loop so zero background timer ticks occur while
-/// idle (`0` wakeups/sec when no toast is active).
+/// Uses an on-demand self-terminating animation loop spawned under the root `App` [`Owner`] so
+/// closing a modal or dismissing a trigger button can never orphan an active toast ticker while
+/// still keeping `0` wakeups/sec at idle.
 #[derive(Clone, Copy)]
 pub struct ToastController {
+    root_owner: Owner,
     manager: Stored<ToastManager<u64, ToastItem>>,
     visible: Signal<Vec<(u64, ToastItem, nsh_base::ToastTransitionStatus)>>,
     next_id: Stored<u64>,
@@ -194,11 +196,12 @@ pub struct ToastController {
 }
 
 impl ToastController {
-    /// Creates a new idle [`ToastController`] with zero background timers running until a toast
-    /// is pushed.
+    /// Creates a new idle [`ToastController`] anchored to the current (root) [`Owner`] with
+    /// zero background timers running until a toast is pushed.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            root_owner: Owner::current(),
             manager: stored(ToastManager::new(ToastMotion::sonner())),
             visible: signal(Vec::new()),
             next_id: stored(1),
@@ -214,6 +217,9 @@ impl ToastController {
     }
 
     fn ensure_ticker_running(&self) {
+        if !self.root_owner.is_live() {
+            return;
+        }
         let already = self.ticker_active.with(|active| {
             if *active {
                 true
@@ -226,23 +232,25 @@ impl ToastController {
             return;
         }
         let controller = *self;
-        spawn(async move {
-            loop {
-                timer(Duration::from_millis(120)).await;
-                let expanded = controller.state.with(|s| s.is_expanded());
-                let (changed, remaining) = controller.manager.with(|m| {
-                    let adv = m.advance(now(), expanded);
-                    let rem = m.visible(8).count();
-                    (adv.changed, rem)
-                });
-                if changed {
-                    controller.sync();
+        self.root_owner.run(|| {
+            spawn(async move {
+                loop {
+                    timer(Duration::from_millis(120)).await;
+                    let expanded = controller.state.with(|s| s.is_expanded());
+                    let (changed, remaining) = controller.manager.with(|m| {
+                        let adv = m.advance(now(), expanded);
+                        let rem = m.visible(8).count();
+                        (adv.changed, rem)
+                    });
+                    if changed {
+                        controller.sync();
+                    }
+                    if remaining == 0 {
+                        controller.ticker_active.with(|active| *active = false);
+                        break;
+                    }
                 }
-                if remaining == 0 {
-                    controller.ticker_active.with(|active| *active = false);
-                    break;
-                }
-            }
+            });
         });
     }
 
@@ -292,73 +300,82 @@ impl ToastController {
         self.visible.set(rows);
     }
 
-    /// Renders the mounted app-level [`ToastStack`] anchored at bottom-center.
+    /// Renders the mounted app-level [`ToastStack`] as a floating bottom-end overlay so notices
+    /// never shift workspace layout upward.
     pub fn view(&self, on_action: impl Fn(&str) + Copy + 'static) -> impl IntoElement {
         let controller = *self;
         let stack_state = controller.state.with(|s| *s);
         let t = nsh_ui_theme();
-        toast_stack()
-            .placement(Anchor::BottomCenter)
-            .state(stack_state)
-            .w(px(380.0))
-            .child(each(
-                controller.visible,
-                |(id, _, _)| *id,
-                move |entry, _| {
-                    let action_btn_visible = move || entry.with(|e| e.1.action_label.is_some());
-                    toast()
-                        .transition_status(move || entry.get().2)
-                        .accessibility_label(move || Some(entry.get().1.message))
-                        .on_dismiss_request(move || {
-                            controller.dismiss(entry.get_untracked().0);
-                        })
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_4()
-                        .py_2p5()
-                        .rounded(move || t.length(TOAST_RADIUS))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || t.color(TOAST))
-                        .border(move || t.length(BORDER_WIDTH))
-                        .border_color(move || t.color(TOAST_BORDER))
-                        .style_with(move |s| {
-                            s.shadow(nsh_shadow::box_shadows(
-                                t,
-                                nsh_shadow::level(t.number(TOAST_SHADOW)),
-                            ))
-                        })
-                        .when(!reduce_motion(), |el| {
-                            el.transition_all()
-                                .duration(FAST_MS)
-                                .starting_class("opacity-0 translate-y-2")
-                                .ending_class("opacity-0 scale-95")
-                        })
-                        .child(
-                            text(move || entry.get().1.message)
-                                .accessibility_live_region(|| LiveRegion::Polite)
-                                .flex_1()
-                                .text_sm()
-                                .text_color(move || t.color(TOAST_FOREGROUND)),
-                        )
-                        .child(when(action_btn_visible, move || {
-                            ui_button(
-                                move || entry.get().1.action_label.unwrap_or_default(),
-                                ButtonVariant::Secondary,
-                                ControlSize::Sm,
-                                Some(UiIcon::Undo),
-                                move || {
-                                    let (id, item, _) = entry.get_untracked();
-                                    if let Some(action_id) = item.action_id.as_deref() {
-                                        on_action(action_id);
-                                    }
-                                    controller.dismiss(id);
-                                },
-                            )
-                        }))
-                },
-            ))
+        view()
+            .absolute()
+            .bottom(px(16.0))
+            .end(px(20.0))
+            .z_index(60)
+            .child(
+                toast_stack()
+                    .placement(Anchor::BottomRight)
+                    .state(stack_state)
+                    .w(px(380.0))
+                    .child(each(
+                        controller.visible,
+                        |(id, _, _)| *id,
+                        move |entry, _| {
+                            let action_btn_visible =
+                                move || entry.with(|e| e.1.action_label.is_some());
+                            toast()
+                                .transition_status(move || entry.get().2)
+                                .accessibility_label(move || Some(entry.get().1.message))
+                                .on_dismiss_request(move || {
+                                    controller.dismiss(entry.get_untracked().0);
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .px_4()
+                                .py_2p5()
+                                .rounded(move || t.length(TOAST_RADIUS))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || t.color(TOAST))
+                                .border(move || t.length(BORDER_WIDTH))
+                                .border_color(move || t.color(TOAST_BORDER))
+                                .style_with(move |s| {
+                                    s.shadow(nsh_shadow::box_shadows(
+                                        t,
+                                        nsh_shadow::level(t.number(TOAST_SHADOW)),
+                                    ))
+                                })
+                                .when(!reduce_motion(), |el| {
+                                    el.transition_all()
+                                        .duration(FAST_MS)
+                                        .starting_class("opacity-0 translate-y-2")
+                                        .ending_class("opacity-0 scale-95")
+                                })
+                                .child(
+                                    text(move || entry.get().1.message)
+                                        .accessibility_live_region(|| LiveRegion::Polite)
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(move || t.color(TOAST_FOREGROUND)),
+                                )
+                                .child(when(action_btn_visible, move || {
+                                    ui_button(
+                                        move || entry.get().1.action_label.unwrap_or_default(),
+                                        ButtonVariant::Secondary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::Undo),
+                                        move || {
+                                            let (id, item, _) = entry.get_untracked();
+                                            if let Some(action_id) = item.action_id.as_deref() {
+                                                on_action(action_id);
+                                            }
+                                            controller.dismiss(id);
+                                        },
+                                    )
+                                }))
+                        },
+                    )),
+            )
     }
 }
 

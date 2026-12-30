@@ -1194,7 +1194,16 @@ pub fn undo_send_live_banner(store: AppStore) -> impl IntoElement {
                             text(move || {
                                 let secs =
                                     store.active_undo_send.get().map_or(0, |a| a.remaining_secs);
-                                t!("composer.undo_send_banner", seconds = secs.to_string())
+                                let total = store.pending_outbox.with(Vec::len);
+                                if total > 1 {
+                                    format!(
+                                        "{} ({})",
+                                        t!("composer.undo_send_banner", seconds = secs.to_string()),
+                                        t!("outbox.queued_count", count = total.to_string())
+                                    )
+                                } else {
+                                    t!("composer.undo_send_banner", seconds = secs.to_string())
+                                }
                             })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1203,18 +1212,44 @@ pub fn undo_send_live_banner(store: AppStore) -> impl IntoElement {
                         ),
                 )
                 .child(
-                    ui_button(
-                        move || SharedString::from(t!("composer.undo_send_recall")),
-                        ButtonVariant::Primary,
-                        ControlSize::Sm,
-                        Some(UiIcon::Undo),
-                        move || {
-                            if let Some(active) = store.active_undo_send.get_untracked() {
-                                store.recall_active_undo_send(&active.outbox_id);
-                            }
-                        },
-                    )
-                    .test_id("undo-send-recall-btn"),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("outbox.view_outbox")),
+                                ButtonVariant::Ghost,
+                                ControlSize::Sm,
+                                Some(UiIcon::Send),
+                                move || {
+                                    batch(|| {
+                                        store.active_custom_folder.set(None);
+                                        store
+                                            .active_section
+                                            .set(crate::state::WorkspaceSection::Mail);
+                                        store
+                                            .active_mailbox
+                                            .set(ecclesiamail_core::MailboxRole::Outbox);
+                                    });
+                                },
+                            )
+                            .test_id("undo-send-view-outbox-btn"),
+                        )
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("composer.undo_send_recall")),
+                                ButtonVariant::Primary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Undo),
+                                move || {
+                                    if let Some(active) = store.active_undo_send.get_untracked() {
+                                        store.recall_active_undo_send(&active.outbox_id);
+                                    }
+                                },
+                            )
+                            .test_id("undo-send-recall-btn"),
+                        ),
                 )
         },
     )

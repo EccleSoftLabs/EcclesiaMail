@@ -7,6 +7,7 @@
 //! - [`move_to_modal`]: `v` move-to-folder picker with inline folder creation.
 //! - [`snooze_picker_modal`]: `h` snooze preset picker.
 
+use chrono::Local;
 use ecclesiamail_core::{MailboxRole, SenderDecision, StreamCategory, ThreadId};
 use ecclesiamail_sync::ics::RsvpStatus;
 use nsh_base::theme;
@@ -74,6 +75,16 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
         let _ = store.threads.get();
         store.snoozed_thread_rows()
     });
+    let todays_events = computed(move || {
+        let today = Local::now().date_naive();
+        store.calendar_events.with(|events| {
+            events
+                .iter()
+                .filter(|ev| ev.start_utc.with_timezone(&Local).date_naive() == today)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
 
     view()
         .test_id("today-view")
@@ -134,8 +145,18 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                             .child(ui_section_header(move || {
                                 SharedString::from(t!("today.meetings"))
                             }))
+                            .child(when(
+                                move || todays_events.with(Vec::is_empty),
+                                move || {
+                                    ui_card().child(
+                                        text(move || t!("today.no_meetings"))
+                                            .text_sm()
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                },
+                            ))
                             .child(each(
-                                store.calendar_events,
+                                todays_events,
                                 |ev| ev.uid.clone(),
                                 move |ev, _| {
                                     let status = move || {
@@ -169,21 +190,25 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                                                             let e = ev.get();
                                                             let loc =
                                                                 e.location.unwrap_or_default();
+                                                            let start_local =
+                                                                e.start_utc.with_timezone(&Local);
+                                                            let end_local =
+                                                                e.end_utc.with_timezone(&Local);
                                                             if loc.is_empty() {
                                                                 format!(
                                                                     "{} - {}",
-                                                                    e.start_utc.format(
-                                                                        "%b %-d, %H:%M UTC"
+                                                                    start_local.format(
+                                                                        "%b %-d, %-I:%M %p"
                                                                     ),
-                                                                    e.end_utc.format("%H:%M UTC")
+                                                                    end_local.format("%-I:%M %p")
                                                                 )
                                                             } else {
                                                                 format!(
                                                                     "{} - {} ({loc})",
-                                                                    e.start_utc.format(
-                                                                        "%b %-d, %H:%M UTC"
+                                                                    start_local.format(
+                                                                        "%b %-d, %-I:%M %p"
                                                                     ),
-                                                                    e.end_utc.format("%H:%M UTC")
+                                                                    end_local.format("%-I:%M %p")
                                                                 )
                                                             }
                                                         })

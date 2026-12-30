@@ -102,11 +102,32 @@ pub fn translations() -> Translations {
         .clone()
 }
 
-/// Switches the active NSH locale at runtime (`"en"` or `"ar"`).
+/// Switches the active NSH locale at runtime (`"en"` or `"ar"`) and updates `nsh-ui`'s
+/// built-in accessibility and control labels to match.
 pub fn apply_language(lang: AppLanguage) {
     if let Some(parsed) = Locale::parse(lang.tag()) {
         set_locale(Some(parsed));
     }
+    sync_nsh_ui_translator(lang);
+}
+
+/// Synchronizes `nsh-ui`'s internal component labels (`Loading`, `Close`, `Back`, weekdays,
+/// months) with EcclesiaMail's active [`AppLanguage`].
+pub fn sync_nsh_ui_translator(lang: AppLanguage) {
+    use nsh_ui::labels::Label;
+    nsh_ui::set_translator(move |label| match (lang, label) {
+        (AppLanguage::Arabic, Label::Loading) => Some(SharedString::from("جارٍ التحميل")),
+        (AppLanguage::Arabic, Label::Close) => Some(SharedString::from("إغلاق")),
+        (AppLanguage::Arabic, Label::Back) => Some(SharedString::from("رجوع")),
+        (AppLanguage::Arabic, Label::Weekday0) => Some(SharedString::from("أح")),
+        (AppLanguage::Arabic, Label::Weekday1) => Some(SharedString::from("إث")),
+        (AppLanguage::Arabic, Label::Weekday2) => Some(SharedString::from("ثل")),
+        (AppLanguage::Arabic, Label::Weekday3) => Some(SharedString::from("أر")),
+        (AppLanguage::Arabic, Label::Weekday4) => Some(SharedString::from("خم")),
+        (AppLanguage::Arabic, Label::Weekday5) => Some(SharedString::from("جم")),
+        (AppLanguage::Arabic, Label::Weekday6) => Some(SharedString::from("سب")),
+        _ => None,
+    });
 }
 
 /// Returns the current reactive layout direction (`Rtl` for Arabic, `Ltr` otherwise).

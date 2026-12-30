@@ -257,13 +257,67 @@ impl AppSettings {
     }
 
     /// Loads `settings.toml` from `dir`, returning [`Default`] if missing or unreadable.
+    ///
+    /// When a single entry inside `settings.toml` is malformed, all other valid settings are
+    /// preserved and the original file is copied to `settings.toml.bak`.
     #[must_use]
     pub fn load_from_dir(dir: &Path) -> Self {
+        Self::load_from_dir_with_report(dir).0
+    }
+
+    /// Loads `settings.toml` from `dir` with per-field fault tolerance, returning the recovered
+    /// settings alongside an optional warning description when a corrupt entry was repaired.
+    #[must_use]
+    pub fn load_from_dir_with_report(dir: &Path) -> (Self, Option<String>) {
         let path = dir.join(SETTINGS_FILENAME);
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
-        toml::from_str(&raw).unwrap_or_default()
+        match toml::from_str::<Self>(&raw) {
+            Ok(parsed) => (parsed, None),
+            Err(parse_err) => {
+                // Keep an untouched backup copy before repairing invalid keys.
+                let backup_path = dir.join("settings.toml.bak");
+                if let Err(err) = fs::write(&backup_path, raw.as_bytes()) {
+                    log::warn!("failed writing settings.toml.bak backup: {err}");
+                }
+
+                // Recover every individually valid top-level key so a single bad value never
+                // resets theme, language, signature, or custom shortcuts.
+                let mut recovered = Self::default();
+                let mut skipped_keys = Vec::new();
+                if let Ok(user_table) = raw.parse::<toml::Table>()
+                    && let Ok(toml::Value::Table(base_table)) = toml::Value::try_from(&recovered)
+                {
+                    let mut merged = base_table.clone();
+                    for (k, v) in user_table {
+                        let mut probe = base_table.clone();
+                        probe.insert(k.clone(), v.clone());
+                        if toml::Value::Table(probe).try_into::<Self>().is_ok() {
+                            merged.insert(k, v);
+                        } else {
+                            skipped_keys.push(k);
+                        }
+                    }
+                    if let Ok(partial) = toml::Value::Table(merged).try_into::<Self>() {
+                        recovered = partial;
+                    }
+                }
+
+                let detail = if skipped_keys.is_empty() {
+                    format!(
+                        "invalid settings.toml ({parse_err}); backup saved to settings.toml.bak"
+                    )
+                } else {
+                    format!(
+                        "reset invalid setting(s) [{}]; kept all other settings (backup: settings.toml.bak)",
+                        skipped_keys.join(", ")
+                    )
+                };
+                log::warn!("settings recovery: {detail}");
+                (recovered, Some(detail))
+            }
+        }
     }
 
     /// Atomically persists `settings.toml` into `dir` (`tmp` write + `sync_all` + atomic replace).
@@ -336,6 +390,93 @@ pub fn desktop_support_dir() -> PathBuf {
     std::env::temp_dir().join("ecclesiamail-support")
 }
 
+/// Safely migrates known EcclesiaMail-owned files (`settings.toml` and `vault/*`) from earlier
+/// builds that stored data inside `%APPDATA%\default` into `target_dir` (`%LOCALAPPDATA%\EcclesiaMail`)
+/// without touching any unrelated files that may live in the shared folder.
+///
+/// Only copies items that do not already exist in `target_dir` so existing data at the canonical
+/// location is never overwritten.
+pub fn migrate_legacy_default_dir(target_dir: &Path) -> usize {
+    #[cfg(windows)]
+    let legacy_dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("default"));
+    #[cfg(not(windows))]
+    let legacy_dir: Option<PathBuf> = None;
+
+    let Some(src_root) = legacy_dir else {
+        return 0;
+    };
+    if !src_root.is_dir() || src_root == target_dir {
+        return 0;
+    }
+
+    // Only migrate if the legacy folder actually contains an EcclesiaMail vault or settings file.
+    let src_vault = src_root.join("vault");
+    let src_settings = src_root.join(SETTINGS_FILENAME);
+    if !src_vault.join("vault.db").exists() && !src_settings.exists() {
+        return 0;
+    }
+    // If target already has an initialized vault.db, never overwrite it.
+    if target_dir.join("vault").join("vault.db").exists() {
+        return 0;
+    }
+
+    let mut copied = 0usize;
+    let _ = fs::create_dir_all(target_dir);
+
+    if src_settings.is_file()
+        && !target_dir.join(SETTINGS_FILENAME).exists()
+        && fs::copy(&src_settings, target_dir.join(SETTINGS_FILENAME)).is_ok()
+    {
+        copied += 1;
+    }
+
+    // Copy strictly known EcclesiaMail vault files and subdirectories.
+    let dst_vault = target_dir.join("vault");
+    if src_vault.is_dir() {
+        let _ = fs::create_dir_all(&dst_vault);
+        for file_name in ["vault.db", "vault.db-wal", "vault.db-shm"] {
+            let from = src_vault.join(file_name);
+            let to = dst_vault.join(file_name);
+            if from.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+                copied += 1;
+            }
+        }
+        for subdir in ["enclave", "blobs", "search_enc"] {
+            copied += copy_dir_missing(&src_vault.join(subdir), &dst_vault.join(subdir));
+        }
+    }
+
+    if copied > 0 {
+        log::info!(
+            "migrated {copied} legacy EcclesiaMail file(s) from {} to {}",
+            src_root.display(),
+            target_dir.display()
+        );
+    }
+    copied
+}
+
+fn copy_dir_missing(src: &Path, dst: &Path) -> usize {
+    if !src.is_dir() {
+        return 0;
+    }
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            count += copy_dir_missing(&from, &to);
+        } else if from.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Active vault cryptographic material (256-bit master key + HKDF-expanded domain subkeys).
 pub struct VaultKeyMaterial {
     /// Root 256-bit vault master key (sealed in OS enclave on desktop).
@@ -358,23 +499,37 @@ impl VaultKeyMaterial {
     /// Opens or creates vault keys for `vault_dir`.
     ///
     /// When `use_os_enclave` is `true` (persistent desktop directory), the master key is sealed
-    /// and unsealed through [`ecclesiamail_crypto::enclave::KeyStore`]. When `false` (isolated
-    /// ephemeral headless test vault), a fresh CSPRNG master key is generated in memory without
-    /// touching user OS keychains or using any hardcoded constant.
+    /// and unsealed through [`ecclesiamail_crypto::enclave::KeyStore`]. If `vault.db` already
+    /// exists on disk, this refuses to silently generate a fresh replacement master key when the
+    /// sealed enclave key is missing or unreadable, returning an error so the UI can present the
+    /// Vault Recovery Key screen instead of losing access to existing mail.
+    ///
+    /// When `use_os_enclave` is `false` (isolated ephemeral headless test vault), a fresh CSPRNG
+    /// master key is generated in memory without touching user OS keychains or using any
+    /// hardcoded constant.
     ///
     /// # Errors
-    /// Returns an error if the OS enclave key store cannot be opened, loading or sealing the
-    /// master key fails, or HKDF subkey derivation fails.
+    /// Returns an error if the OS enclave key store cannot be opened, an existing vault's master
+    /// key is missing or cannot be unsealed, loading or sealing a new master key fails, or HKDF
+    /// subkey derivation fails.
     pub fn open_or_create(vault_dir: &Path, use_os_enclave: bool) -> Result<Self, String> {
         let (master_key, enclave_backed) = if use_os_enclave {
             let enclave_dir = vault_dir.join("enclave");
             let ks = KeyStore::open(&enclave_dir)
                 .map_err(|e| format!("failed opening OS enclave key store: {e}"))?;
-            match ks.load_or_create_master_key(MASTER_KEY_NAME) {
+            let existing_vault = vault_dir.join("vault.db").exists();
+            let result = if existing_vault {
+                ks.load_master_key(MASTER_KEY_NAME)
+            } else {
+                ks.load_or_create_master_key(MASTER_KEY_NAME)
+            };
+            match result {
                 Ok(key) => (key, true),
                 Err(err) => {
-                    log::warn!("OS enclave unavailable ({err}); refusing static fallback");
-                    return Err(format!("OS enclave error: {err}"));
+                    log::warn!(
+                        "OS enclave unavailable or master key missing ({err}); refusing replacement key"
+                    );
+                    return Err(format!("OS enclave key error: {err}"));
                 }
             }
         } else {
@@ -388,6 +543,15 @@ impl VaultKeyMaterial {
             subkeys,
             enclave_backed,
         })
+    }
+
+    /// Returns `true` when an Argon2id-wrapped `recovery.wrap` envelope exists inside `vault_dir`.
+    #[must_use]
+    pub fn has_recovery_wrap(vault_dir: &Path) -> bool {
+        vault_dir
+            .join("enclave")
+            .join(RECOVERY_WRAP_FILENAME)
+            .is_file()
     }
 
     /// Generates a fresh checksummed [`VaultRecoveryKey`], wraps the active 256-bit master key

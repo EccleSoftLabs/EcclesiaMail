@@ -130,10 +130,12 @@ pub fn App() -> impl IntoElement {
     workspace_shell(store).into_element()
 }
 
-/// Builds the configured NSH [`Root`] with translations, OKLCH tokens, and appearance polarity.
+/// Builds the configured NSH [`Root`] with application id, translations, OKLCH tokens, and
+/// appearance polarity.
 #[must_use]
 pub fn root() -> Root {
     Root::of::<App>()
+        .app_id(APP_ID)
         .translations(i18n::translations())
         .tokens(theme::default_tokens())
         .appearance(theme::default_appearance())

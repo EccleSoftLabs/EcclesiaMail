@@ -12,14 +12,144 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
 
-use crate::state::{AppStore, ReadingPaneLayout};
+use crate::state::{AppStore, OutboxStatus, ReadingPaneLayout};
 use crate::triage::keymap::{CommandAction, execute_command};
 use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button, ui_card,
-    ui_empty_state, ui_icon_button, ui_input, ui_menu, ui_menu_item, ui_separator, ui_tab, ui_tabs,
-    ui_tooltip,
+    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_badge_reactive, ui_button,
+    ui_card, ui_empty_state, ui_icon_button, ui_input, ui_menu, ui_menu_item, ui_separator, ui_tab,
+    ui_tabs, ui_tooltip,
 };
+
+/// Renders the persistent Outbox list when `MailboxRole::Outbox` is selected, exposing live
+/// delivery status (`Sending in Xs`, `Scheduled`, `Waiting to send`, `Failed`) and explicit
+/// Send Now / Edit Draft / Cancel Send actions so queued mail is always visible and recoverable.
+fn outbox_list_view(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("outbox-list")
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || store.pending_outbox.with(Vec::is_empty),
+            move || {
+                ui_empty_state(
+                    UiIcon::Send,
+                    move || SharedString::from(t!("outbox.empty_title")),
+                    move || SharedString::from(t!("outbox.empty_desc")),
+                )
+            },
+        ))
+        .child(when(
+            move || !store.pending_outbox.with(Vec::is_empty),
+            move || {
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(view().p_3().gap_2p5().child(each(
+                        store.pending_outbox,
+                        |item| item.mutation_id.as_str().to_owned(),
+                        move |item, _| {
+                            let mid_send = item.get_untracked().mutation_id;
+                            let mid_edit = mid_send.clone();
+                            let mid_cancel = mid_send.clone();
+                            ui_card()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            text(move || {
+                                                let s = item.get().subject;
+                                                if s.trim().is_empty() {
+                                                    SharedString::from("(No Subject)")
+                                                } else {
+                                                    s
+                                                }
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().card_foreground),
+                                        )
+                                        .child(ui_badge_reactive(
+                                            move || {
+                                                let it = item.get();
+                                                SharedString::from(match it.status {
+                                                    OutboxStatus::WaitingUndo => t!(
+                                                        "outbox.status_countdown",
+                                                        seconds = it.remaining_secs.to_string()
+                                                    ),
+                                                    OutboxStatus::WaitingToSend => {
+                                                        t!("outbox.status_waiting")
+                                                    }
+                                                    OutboxStatus::Sending => {
+                                                        t!("outbox.status_sending")
+                                                    }
+                                                    OutboxStatus::Scheduled => t!(
+                                                        "outbox.status_scheduled",
+                                                        when = it
+                                                            .scheduled_label
+                                                            .as_deref()
+                                                            .unwrap_or("")
+                                                    ),
+                                                    OutboxStatus::Failed(ref err) => t!(
+                                                        "outbox.status_failed",
+                                                        reason = err.as_ref()
+                                                    ),
+                                                })
+                                            },
+                                            move || match item.get().status {
+                                                OutboxStatus::Failed(_) => BadgeTone::Danger,
+                                                OutboxStatus::Sending => BadgeTone::Primary,
+                                                OutboxStatus::Scheduled => BadgeTone::Neutral,
+                                                OutboxStatus::WaitingUndo
+                                                | OutboxStatus::WaitingToSend => BadgeTone::Warning,
+                                            },
+                                            Some(UiIcon::Clock),
+                                        )),
+                                )
+                                .child(
+                                    text(move || item.get().to)
+                                        .number_of_lines(1)
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("outbox.send_now")),
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Send),
+                                            move || store.send_outbox_item_now(&mid_send),
+                                        ))
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("outbox.edit_draft")),
+                                            ButtonVariant::Secondary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Compose),
+                                            move || store.recall_outbox_item(&mid_edit),
+                                        ))
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("outbox.discard")),
+                                            ButtonVariant::Ghost,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Trash),
+                                            move || store.discard_outbox_item(&mid_cancel),
+                                        )),
+                                )
+                        },
+                    )))
+            },
+        ))
+}
 
 /// Ordered Stream Tabs displayed across the thread-list header.
 const STREAMS: [(StreamCategory, &str); 6] = [
@@ -115,7 +245,13 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                 .child(triage_toolbar_row(store)),
         )
         .child(ui_separator())
-        .child(thread_list_view(store))
+        .child(dynamic(move || {
+            if store.active_mailbox.get() == MailboxRole::Outbox {
+                outbox_list_view(store).into_element()
+            } else {
+                thread_list_view(store).into_element()
+            }
+        }))
         .child(when(
             move || !store.tip_dismissed.get(),
             move || {
