@@ -6,7 +6,7 @@
 use ecclesiamail_core::{FolderSortOrder, MailboxRole, ProviderKind, SidebarColor};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
-use nsh_ui::theme::{radius::RADIUS_MD, theme as nsh_ui_theme};
+use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
 
 use crate::state::{
     AppStore, MailFilterScope, SidebarCustomSection, SidebarNavGroup, SidebarNavItem, SyncStatus,

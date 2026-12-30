@@ -33,7 +33,7 @@ use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, ui_alert, ui_button,
-    ui_card, ui_icon_button_sized, ui_input,
+    ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator,
 };
 use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
