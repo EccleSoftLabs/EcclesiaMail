@@ -1053,7 +1053,7 @@ impl VaultBackend {
                     acct.provider,
                     Some(cred_bytes.as_slice()),
                 );
-                if let Some(host) = profile.inbound_host {
+                if let Some(ref host) = profile.inbound_host {
                     let norm = host.trim().to_ascii_lowercase();
                     if !norm.is_empty() {
                         trusted.push(norm);
@@ -4934,7 +4934,7 @@ impl AppStore {
                             changed = true;
                         }
                         if !eval.flags_to_remove.is_empty()
-                            && msg.flags.intersects(eval.flags_to_remove)
+                            && (msg.flags.bits() & eval.flags_to_remove.bits()) != 0
                         {
                             msg.flags.remove(eval.flags_to_remove);
                             changed = true;
