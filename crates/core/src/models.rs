@@ -1678,11 +1678,215 @@ impl AdvancedThemeOverrides {
     }
 }
 
+/// Calibrated semantic swatch palette for custom sidebar folders and labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarColor {
+    /// Crisp Azure Blue (default).
+    #[default]
+    Blue,
+    /// Vivid Emerald Green.
+    Emerald,
+    /// Warm Amber Gold.
+    Amber,
+    /// Crimson Red.
+    Crimson,
+    /// Royal Violet.
+    Violet,
+    /// Rich Teal Cyan.
+    Cyan,
+    /// Soft Rose Magenta.
+    Rose,
+    /// Neutral Slate.
+    Slate,
+}
+
+impl SidebarColor {
+    /// All selectable swatch colors in palette order.
+    pub const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Emerald,
+        Self::Amber,
+        Self::Crimson,
+        Self::Violet,
+        Self::Cyan,
+        Self::Rose,
+        Self::Slate,
+    ];
+
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+            Self::Crimson => "crimson",
+            Self::Violet => "violet",
+            Self::Cyan => "cyan",
+            Self::Rose => "rose",
+            Self::Slate => "slate",
+        }
+    }
+
+    /// Localization key for accessible swatch descriptions.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Blue => "nav.color_blue",
+            Self::Emerald => "nav.color_emerald",
+            Self::Amber => "nav.color_amber",
+            Self::Crimson => "nav.color_crimson",
+            Self::Violet => "nav.color_violet",
+            Self::Cyan => "nav.color_cyan",
+            Self::Rose => "nav.color_rose",
+            Self::Slate => "nav.color_slate",
+        }
+    }
+
+    /// Parses a persisted color identifier, defaulting to [`Self::Blue`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "emerald" | "green" => Self::Emerald,
+            "amber" | "gold" | "orange" => Self::Amber,
+            "crimson" | "red" => Self::Crimson,
+            "violet" | "purple" => Self::Violet,
+            "cyan" | "teal" => Self::Cyan,
+            "rose" | "pink" => Self::Rose,
+            "slate" | "gray" => Self::Slate,
+            _ => Self::Blue,
+        }
+    }
+}
+
+impl fmt::Display for SidebarColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl FromStr for SidebarColor {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blue" => Ok(Self::Blue),
+            "emerald" => Ok(Self::Emerald),
+            "amber" => Ok(Self::Amber),
+            "crimson" => Ok(Self::Crimson),
+            "violet" => Ok(Self::Violet),
+            "cyan" => Ok(Self::Cyan),
+            "rose" => Ok(Self::Rose),
+            "slate" => Ok(Self::Slate),
+            other => Err(ParseEnumError::new("SidebarColor", other)),
+        }
+    }
+}
+
+/// Sort order for custom user folders in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSortOrder {
+    /// Preserve user creation / manual order.
+    #[default]
+    Manual,
+    /// Sort alphabetically ascending (`A` to `Z`).
+    NameAsc,
+    /// Sort alphabetically descending (`Z` to `A`).
+    NameDesc,
+}
+
+impl FolderSortOrder {
+    /// All sort modes in click cycle order.
+    pub const ALL: [Self; 3] = [Self::Manual, Self::NameAsc, Self::NameDesc];
+
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::NameAsc => "asc",
+            Self::NameDesc => "desc",
+        }
+    }
+
+    /// Localization key describing the active sort mode.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Manual => "nav.sort_manual",
+            Self::NameAsc => "nav.sort_asc",
+            Self::NameDesc => "nav.sort_desc",
+        }
+    }
+
+    /// Advances to the next folder sort mode (`Manual -> NameAsc -> NameDesc -> Manual`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::NameAsc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::Manual,
+        }
+    }
+
+    /// Parses a persisted folder sort identifier, defaulting to [`Self::Manual`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "asc" | "name_asc" => Self::NameAsc,
+            "desc" | "name_desc" => Self::NameDesc,
+            _ => Self::Manual,
+        }
+    }
+}
+
+/// User-defined sidebar label with semantic color swatch and hide state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarLabel {
+    /// Display name of the label.
+    pub name: String,
+    /// Swatch color rendered beside the label and on tagged conversations.
+    #[serde(default)]
+    pub color: SidebarColor,
+    /// Whether this label is currently hidden from the sidebar list.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// User-defined email alias shown in the sidebar and available as a composer sender identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarAlias {
+    /// Email alias address (for example `billing+news@example.org`).
+    pub address: String,
+    /// Whether this alias is currently hidden from the sidebar list.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
 #[cfg(test)]
 mod app_icon_style_tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn sidebar_color_and_folder_sort_roundtrip() {
+        assert_eq!(SidebarColor::default(), SidebarColor::Blue);
+        assert_eq!(SidebarColor::ALL.len(), 8);
+        for c in SidebarColor::ALL {
+            assert_eq!(SidebarColor::from_id(c.id()), c);
+            assert_eq!(c.to_string().parse::<SidebarColor>().ok(), Some(c));
+        }
+        assert_eq!(FolderSortOrder::default(), FolderSortOrder::Manual);
+        assert_eq!(FolderSortOrder::Manual.next(), FolderSortOrder::NameAsc);
+        assert_eq!(FolderSortOrder::NameAsc.next(), FolderSortOrder::NameDesc);
+        assert_eq!(FolderSortOrder::NameDesc.next(), FolderSortOrder::Manual);
+        for order in FolderSortOrder::ALL {
+            assert_eq!(FolderSortOrder::from_id(order.id()), order);
+        }
+    }
 
     #[test]
     fn ui_icon_pack_invariants_and_roundtrips() {

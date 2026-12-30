@@ -239,3 +239,45 @@ fn sidebar_toggle_cycles_expanded_compact_icon_rail_and_hidden() -> Result<(), S
     assert!(app.screen().shows("Reading List"));
     Ok(())
 }
+
+#[test]
+fn customizable_sidebar_less_more_folders_labels_and_aliases_work() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.wait_for("EcclesiaMail")?;
+
+    // Primary and More/Less items render cleanly by default.
+    assert!(app.screen().shows("Scheduled"));
+    assert!(app.screen().shows("Snoozed"));
+    assert!(app.screen().shows("Starred"));
+    assert!(app.screen().shows("All mail"));
+    assert!(app.screen().shows("No folders yet"));
+    assert!(app.screen().shows("No labels yet"));
+    assert!(app.screen().shows("No aliases yet"));
+
+    // Toggle Less -> More collapses secondary items, and toggling back restores them.
+    app.press("id:rail-less-toggle-btn")?;
+    assert!(!app.screen().shows("All mail"));
+    app.press("id:rail-less-toggle-btn")?;
+    assert!(app.screen().shows("All mail"));
+
+    // Create a custom folder and cycle folder sorting.
+    app.press("id:rail-new-folder-btn")?;
+    app.type_text("id:rail-new-folder-input", "Finance")?;
+    app.press("id:rail-new-folder-confirm-btn")?;
+    app.wait_for("Finance")?;
+    app.press("id:rail-folders-sort-btn")?;
+    app.wait_for("Sort folders: A to Z")?;
+
+    // Create a custom colored label.
+    app.press("id:rail-new-label-btn")?;
+    app.type_text("id:rail-new-label-input", "Urgent")?;
+    app.press("id:rail-new-label-confirm-btn")?;
+    app.wait_for("Urgent")?;
+
+    // Create a custom email alias.
+    app.press("id:rail-new-alias-btn")?;
+    app.type_text("id:rail-new-alias-input", "receipts@ecclesiamail.local")?;
+    app.press("id:rail-new-alias-confirm-btn")?;
+    app.wait_for("receipts@ecclesiamail.local")?;
+    Ok(())
+}

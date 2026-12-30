@@ -18,8 +18,9 @@ use nsh_core::prelude::*;
 use crate::state::{AppStore, ListDensity, ThreadRow};
 use crate::theme::vip;
 use crate::ui::{
-    ButtonVariant, ControlSize, UiIcon, icon, ui_avatar_tinted, ui_button, ui_context_menu,
-    ui_empty_state, ui_icon_button_sized, ui_menu_item, ui_menu_separator, with_row_motion,
+    ButtonVariant, ControlSize, UiIcon, icon, sidebar_color_adaptive, ui_avatar_tinted, ui_button,
+    ui_context_menu, ui_empty_state, ui_icon_button_sized, ui_menu_item, ui_menu_separator,
+    ui_submenu, with_row_motion,
 };
 
 /// Renders the virtualized thread list panel (`120Hz` recycling, `tabular_nums()` timestamps,
@@ -194,7 +195,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                 )
                                 .child(when(
                                     move || !is_compact.get(),
-                                    move || thread_row_line3(row, show_quick_actions),
+                                    move || thread_row_line3(store, row, show_quick_actions),
                                 )),
                         ),
                 ))
@@ -315,6 +316,49 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                     move || {
                         select_this_row();
                         store.open_move_to();
+                    },
+                ))
+                .child(when(
+                    move || !store.sidebar_labels.with(Vec::is_empty),
+                    move || {
+                        ui_submenu(move || SharedString::from(t!("nav.labels"))).child(each(
+                            store.sidebar_labels,
+                            |l| l.name.clone(),
+                            move |lbl_sig, _| {
+                                let lbl_name_check = lbl_sig.get_untracked().name;
+                                let lbl_name_toggle = lbl_name_check.clone();
+                                let has_label = computed(move || {
+                                    row.with(|r| {
+                                        r.as_ref().is_some_and(|item| {
+                                            store.thread_has_label(&item.thread_id, &lbl_name_check)
+                                        })
+                                    })
+                                });
+                                ui_menu_item(
+                                    move || {
+                                        let name = lbl_sig.get().name;
+                                        if has_label.get() {
+                                            SharedString::from(t!(
+                                                "nav.label_applied",
+                                                name = name.as_str()
+                                            ))
+                                        } else {
+                                            SharedString::from(name)
+                                        }
+                                    },
+                                    Some(UiIcon::Tag),
+                                    None,
+                                    move || {
+                                        if let Some(item) = row.get_untracked() {
+                                            store.toggle_thread_label(
+                                                &item.thread_id,
+                                                &lbl_name_toggle,
+                                            );
+                                        }
+                                    },
+                                )
+                            },
+                        ))
                     },
                 ))
                 .child(ui_menu_separator())
@@ -512,9 +556,17 @@ fn thread_row_line1(
 }
 
 fn thread_row_line3(
+    store: AppStore,
     row: Memo<Option<ThreadRow>>,
     show_quick_actions: Memo<bool>,
 ) -> impl IntoElement {
+    let row_labels = computed(move || {
+        row.with(|r| {
+            r.as_ref()
+                .map(|item| item.labels.clone())
+                .unwrap_or_default()
+        })
+    });
     view()
         .w_full()
         .min_w(px(0.0))
@@ -542,18 +594,66 @@ fn thread_row_line3(
             move || {
                 view()
                     .flex_shrink(0.0)
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(move || theme().border.opacity(0.75))
-                    .bg(move || theme().muted.opacity(0.35))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(each(
+                        row_labels,
+                        |lbl| lbl.to_string(),
+                        move |lbl_sig, _| {
+                            let lbl_color = move || {
+                                let name = lbl_sig.get();
+                                let col = store.sidebar_labels.with(|list| {
+                                    list.iter()
+                                        .find(|l| l.name.eq_ignore_ascii_case(name.as_ref()))
+                                        .map_or(ecclesiamail_core::SidebarColor::Blue, |l| l.color)
+                                });
+                                sidebar_color_adaptive(col)
+                            };
+                            view()
+                                .flex_shrink(0.0)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || lbl_color().opacity(0.40))
+                                .bg(move || lbl_color().opacity(0.12))
+                                .child(
+                                    view()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(lbl_color)
+                                        .accessibility_elements_hidden(true),
+                                )
+                                .child(
+                                    text(move || lbl_sig.get())
+                                        .text_xs()
+                                        .text_color(move || theme().foreground),
+                                )
+                        },
+                    ))
                     .child(
-                        text(move || {
-                            row.with(|r| r.as_ref().map(folder_pill_label).unwrap_or_default())
-                        })
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
+                        view()
+                            .flex_shrink(0.0)
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(move || theme().border.opacity(0.75))
+                            .bg(move || theme().muted.opacity(0.35))
+                            .child(
+                                text(move || {
+                                    row.with(|r| {
+                                        r.as_ref().map(folder_pill_label).unwrap_or_default()
+                                    })
+                                })
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                            ),
                     )
             },
         ))

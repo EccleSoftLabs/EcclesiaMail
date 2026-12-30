@@ -12,7 +12,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
 
-use crate::state::{AppStore, OutboxStatus, ReadingPaneLayout};
+use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout};
 use crate::triage::keymap::{CommandAction, execute_command};
 use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
@@ -21,32 +21,65 @@ use crate::ui::{
     ui_separator, ui_tab, ui_tabs, ui_tooltip,
 };
 
-/// Renders the persistent Outbox list when `MailboxRole::Outbox` is selected, exposing live
-/// delivery status (`Sending in Xs`, `Scheduled`, `Waiting to send`, `Failed`) and explicit
-/// Send Now / Edit Draft / Cancel Send actions so queued mail is always visible and recoverable.
-fn outbox_list_view(store: AppStore) -> impl IntoElement {
+/// Renders the persistent Outbox list when `MailboxRole::Outbox` or `MailFilterScope::Scheduled`
+/// is selected, exposing live delivery status (`Sending in Xs`, `Scheduled`, `Waiting to send`,
+/// `Failed`) and explicit Send Now / Edit Draft / Cancel Send actions so queued mail is always
+/// visible and recoverable.
+fn outbox_list_view(store: AppStore, scheduled_only: bool) -> impl IntoElement {
+    let visible_items = computed(move || {
+        store.pending_outbox.with(|list| {
+            if scheduled_only {
+                list.iter()
+                    .filter(|it| matches!(it.status, OutboxStatus::Scheduled))
+                    .cloned()
+                    .collect()
+            } else {
+                list.clone()
+            }
+        })
+    });
     view()
-        .test_id("outbox-list")
+        .test_id(if scheduled_only {
+            "scheduled-list"
+        } else {
+            "outbox-list"
+        })
         .flex_1()
         .min_h(px(0.0))
         .child(when(
-            move || store.pending_outbox.with(Vec::is_empty),
+            move || visible_items.with(Vec::is_empty),
             move || {
                 ui_empty_state(
-                    UiIcon::Send,
-                    move || SharedString::from(t!("outbox.empty_title")),
-                    move || SharedString::from(t!("outbox.empty_desc")),
+                    if scheduled_only {
+                        UiIcon::Clock
+                    } else {
+                        UiIcon::Send
+                    },
+                    move || {
+                        SharedString::from(if scheduled_only {
+                            t!("outbox.scheduled_empty_title")
+                        } else {
+                            t!("outbox.empty_title")
+                        })
+                    },
+                    move || {
+                        SharedString::from(if scheduled_only {
+                            t!("outbox.scheduled_empty_desc")
+                        } else {
+                            t!("outbox.empty_desc")
+                        })
+                    },
                 )
             },
         ))
         .child(when(
-            move || !store.pending_outbox.with(Vec::is_empty),
+            move || !visible_items.with(Vec::is_empty),
             move || {
                 scroll()
                     .flex_1()
                     .min_h(px(0.0))
                     .child(view().p_3().gap_2p5().child(each(
-                        store.pending_outbox,
+                        visible_items,
                         |item| item.mutation_id.as_str().to_owned(),
                         move |item, _| {
                             let mid_send = item.get_untracked().mutation_id;
@@ -174,6 +207,8 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
         let _ = store.search_filter_unread.get();
         let _ = store.search_filter_has_attachment.get();
         let _ = store.active_custom_folder.get();
+        let _ = store.active_mail_scope.get();
+        let _ = store.thread_labels.get();
         if initial_mount.with(|first| {
             let was = *first;
             *first = false;
@@ -247,8 +282,13 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
         )
         .child(ui_separator())
         .child(dynamic(move || {
-            if store.active_mailbox.get() == MailboxRole::Outbox {
-                outbox_list_view(store).into_element()
+            let scope = store.active_mail_scope.get();
+            if scope == MailFilterScope::Scheduled {
+                outbox_list_view(store, true).into_element()
+            } else if scope == MailFilterScope::Mailbox
+                && store.active_mailbox.get() == MailboxRole::Outbox
+            {
+                outbox_list_view(store, false).into_element()
             } else {
                 thread_list_view(store).into_element()
             }

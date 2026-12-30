@@ -29,7 +29,7 @@ use nsh_ui::{TooltipElement, tooltip as nsh_ui_tooltip};
 
 use crate::ui::controls::{ButtonVariant, ControlSize, ui_button, ui_kbd};
 use crate::ui::glass::floating_popup_style;
-use crate::ui::icons::{UiIcon, icon, ui_inline_arrow};
+use crate::ui::icons::{UiIcon, icon, sidebar_color_adaptive, ui_inline_arrow};
 use crate::ui::list_dialog::DIALOG_CORNER_RADIUS;
 use crate::ui::motion::{FAST_MS, with_row_motion};
 
@@ -95,6 +95,50 @@ pub fn ui_menu_item(
             )
             .child(text(label).flex_1().text_sm())
             .children(shortcut.map(ui_kbd)),
+    )
+}
+
+/// Styled menu item with a semantic color swatch dot and optional active checkmark (used in
+/// right-click folder/label color submenus).
+pub fn ui_color_menu_item(
+    color: ecclesiamail_core::SidebarColor,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn() + 'static,
+) -> MenuItemElement {
+    let t = nsh_ui_theme();
+    with_row_motion(
+        menu_item()
+            .on_select(on_select)
+            .px(move || t.length(MENU_ITEM_PADDING_X))
+            .py_1p5()
+            .flex_row()
+            .items_center()
+            .gap(move || t.length(MENU_ITEM_GAP))
+            .rounded(move || t.length(MENU_ITEM_RADIUS).max(px(0.0)))
+            .text_color(move || t.color(POPOVER_FOREGROUND))
+            .hover(|s| {
+                s.bg(move || t.color(MENU_ITEM_FOCUS))
+                    .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
+            })
+            .active(|s| {
+                s.bg(move || t.color(MENU_ITEM_FOCUS))
+                    .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
+            })
+            .child(
+                view().w(px(16.0)).items_center().justify_center().child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(move || sidebar_color_adaptive(color))
+                        .accessibility_elements_hidden(true),
+                ),
+            )
+            .child(text(label).flex_1().text_sm())
+            .child(when(selected, move || {
+                icon(UiIcon::Check, 13.0, move || t.color(POPOVER_FOREGROUND))
+            })),
     )
 }
 

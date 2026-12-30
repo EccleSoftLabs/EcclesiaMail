@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use ecclesiamail_core::UiIconPack;
+use ecclesiamail_core::{SidebarColor, UiIconPack};
 use kubai_icons_nsh::{
     LayeredVariant, LineVariant, duotone, duotone_icon, layered, layered_icon, line, line_icon,
 };
@@ -14,6 +14,26 @@ use nsh_core::element::{ImageSrc, svg};
 use nsh_core::prelude::*;
 
 use crate::state::AppStore;
+
+/// Calibrated Light/Dark semantic color for user-selectable [`SidebarColor`] swatches (used by
+/// custom folders, labels, and colored sidebar section `+` / sort buttons).
+#[must_use]
+pub fn sidebar_color_adaptive(c: SidebarColor) -> AdaptiveColor {
+    let pair = |h_deg: f32, s: f32, l_light: f32, l_dark: f32| {
+        let h = h_deg / 360.0;
+        AdaptiveColor::new(hsla(h, s, l_light, 1.0), hsla(h, s, l_dark, 1.0))
+    };
+    match c {
+        SidebarColor::Blue => pair(212.0, 0.90, 0.46, 0.64),
+        SidebarColor::Emerald => pair(152.0, 0.72, 0.37, 0.56),
+        SidebarColor::Amber => pair(36.0, 0.92, 0.44, 0.62),
+        SidebarColor::Crimson => pair(354.0, 0.82, 0.49, 0.66),
+        SidebarColor::Violet => pair(262.0, 0.80, 0.52, 0.70),
+        SidebarColor::Cyan => pair(186.0, 0.76, 0.38, 0.58),
+        SidebarColor::Rose => pair(330.0, 0.78, 0.48, 0.66),
+        SidebarColor::Slate => pair(220.0, 0.24, 0.46, 0.66),
+    }
+}
 
 /// Vibrant semantic category color for each [`UiIcon`] when **Colored icons** is enabled,
 /// calibrated per Light & Dark surface polarity for crisp contrast on neutral surfaces.
@@ -27,11 +47,13 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         // Primary mail & layout: crisp Azure Blue
         UiIcon::Inbox
         | UiIcon::Mail
+        | UiIcon::Layers
         | UiIcon::Columns
         | UiIcon::PanelBottom
         | UiIcon::LayoutGrid => pair(212.0, 0.90, 0.46, 0.64),
         // Outbound, verified, security & protection: vivid Emerald Green
         UiIcon::Send
+        | UiIcon::AtSign
         | UiIcon::Check
         | UiIcon::CheckSquare
         | UiIcon::ShieldCheck
@@ -92,13 +114,16 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::Code
         | UiIcon::Sidebar
         | UiIcon::Menu
+        | UiIcon::Eye
         | UiIcon::EyeOff
+        | UiIcon::Sort
         | UiIcon::GitBranch
         | UiIcon::Minimize
         | UiIcon::Maximize
         | UiIcon::Plus
         | UiIcon::Minus
         | UiIcon::Close
+        | UiIcon::ChevronUp
         | UiIcon::ChevronDown
         | UiIcon::ChevronRight
         | UiIcon::MoreHorizontal
@@ -260,11 +285,21 @@ pub enum UiIcon {
     GitBranch,
     /// Software package / installer release indicator.
     Package,
+    /// Upward disclosure chevron (`Less` collapse indicator).
+    ChevronUp,
+    /// Sort order indicator (manual / A-Z / Z-A).
+    Sort,
+    /// Email alias `@` glyph.
+    AtSign,
+    /// Stacked layers (`All mail` aggregate view).
+    Layers,
+    /// Visible eye (restore hidden sidebar items or sections).
+    Eye,
 }
 
 impl UiIcon {
     /// Total number of registered icons.
-    const COUNT: usize = 75;
+    const COUNT: usize = 80;
 
     const fn index(self) -> usize {
         match self {
@@ -343,6 +378,11 @@ impl UiIcon {
             Self::GitBranch => 72,
             Self::Package => 73,
             Self::ArrowRight => 74,
+            Self::ChevronUp => 75,
+            Self::Sort => 76,
+            Self::AtSign => 77,
+            Self::Layers => 78,
+            Self::Eye => 79,
         }
     }
 
@@ -559,6 +599,19 @@ impl UiIcon {
             Self::Package => {
                 r#"<path d="M16.5 9.4 7.55 4.24"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/>"#
             }
+            Self::ChevronUp => r#"<polyline points="18 15 12 9 6 15"/>"#,
+            Self::Sort => {
+                r#"<path d="M3 6h14"/><path d="M3 12h10"/><path d="M3 18h6"/><path d="m17 16 3 3 3-3"/><path d="M20 8v11"/>"#
+            }
+            Self::AtSign => {
+                r#"<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>"#
+            }
+            Self::Layers => {
+                r#"<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>"#
+            }
+            Self::Eye => {
+                r#"<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#
+            }
         }
     }
 
@@ -640,6 +693,11 @@ impl UiIcon {
             Self::Info => line::info(),
             Self::GitBranch => line::git_branch(),
             Self::Package => line::package(),
+            Self::ChevronUp => line::chevron_up(),
+            Self::Sort => line::sort(),
+            Self::AtSign => line::at_sign(),
+            Self::Layers => line::layers(),
+            Self::Eye => line::eye(),
         }
     }
 
@@ -718,6 +776,11 @@ impl UiIcon {
             Self::Info => duotone::info(),
             Self::GitBranch => duotone::git_branch(),
             Self::Package => duotone::package(),
+            Self::ChevronUp => duotone::circle_arrow_up(),
+            Self::Sort => duotone::sort(),
+            Self::AtSign => duotone::at_sign(),
+            Self::Layers => duotone::layers(),
+            Self::Eye => duotone::eye(),
         }
     }
 
@@ -798,6 +861,11 @@ impl UiIcon {
             Self::Info => layered::info(),
             Self::GitBranch => layered::git_branch(),
             Self::Package => layered::package(),
+            Self::ChevronUp => layered::chevron_up(),
+            Self::Sort => layered::sort(),
+            Self::AtSign => layered::at_sign(),
+            Self::Layers => layered::layers(),
+            Self::Eye => layered::eye(),
         }
     }
 
@@ -828,11 +896,31 @@ pub fn icon_in_pack_styled(
     colored: bool,
     tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> AnyElement {
+    icon_in_pack_custom(
+        pack,
+        kind,
+        size_pt,
+        colored,
+        move || semantic_icon_color(kind),
+        tint,
+    )
+}
+
+/// Renders a single [`UiIcon`] using an explicit `custom_color` when `colored` is enabled, or
+/// `fallback_tint` in monochrome mode.
+pub fn icon_in_pack_custom(
+    pack: UiIconPack,
+    kind: UiIcon,
+    size_pt: f32,
+    colored: bool,
+    custom_color: impl Fn() -> AdaptiveColor + Copy + 'static,
+    fallback_tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> AnyElement {
     let resolved = move || {
         if colored {
-            semantic_icon_color(kind)
+            custom_color()
         } else {
-            tint()
+            fallback_tint()
         }
     };
     match pack {
@@ -937,6 +1025,45 @@ pub fn sized_icon(
         let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
         let colored = store.is_none_or(|s| s.colored_icons.get());
         icon_in_pack_styled(active, kind, size_pt(), colored, tint)
+    })
+}
+
+/// Renders a crisp vector [`UiIcon`] using a custom vivid color when `colored_icons` is enabled,
+/// gracefully falling back to `fallback_tint` when monochrome icons are active.
+pub fn icon_tinted(
+    kind: UiIcon,
+    size_pt: f32,
+    custom_color: impl Fn() -> AdaptiveColor + Copy + 'static,
+    fallback_tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_context::<AppStore>();
+    dynamic(move || {
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
+        icon_in_pack_custom(active, kind, size_pt, colored, custom_color, fallback_tint)
+    })
+}
+
+/// Renders a reactive-size [`UiIcon`] using a custom vivid color when `colored_icons` is enabled,
+/// gracefully falling back to `fallback_tint` when monochrome icons are active.
+pub fn sized_icon_tinted(
+    kind: UiIcon,
+    size_pt: impl Fn() -> f32 + Copy + 'static,
+    custom_color: impl Fn() -> AdaptiveColor + Copy + 'static,
+    fallback_tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_context::<AppStore>();
+    dynamic(move || {
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
+        icon_in_pack_custom(
+            active,
+            kind,
+            size_pt(),
+            colored,
+            custom_color,
+            fallback_tint,
+        )
     })
 }
 

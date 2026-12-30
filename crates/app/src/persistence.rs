@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AdvancedThemeOverrides, AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
-    UiMenuStyle, UiRadius, UiStyle,
+    AdvancedThemeOverrides, AppIconStyle, FolderSortOrder, SidebarAlias, SidebarColor,
+    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -111,6 +112,38 @@ pub struct AppSettings {
     pub welcome_dismissed: bool,
     /// User-created custom folder names.
     pub custom_folders: Vec<String>,
+    /// Ordered sidebar navigation item IDs pinned above the `Less`/`More` toggle.
+    pub sidebar_primary_items: Vec<String>,
+    /// Ordered sidebar navigation item IDs grouped inside the collapsible `Less`/`More` area.
+    pub sidebar_more_items: Vec<String>,
+    /// Whether the collapsible `Less`/`More` navigation group is expanded (`true` by default).
+    pub sidebar_more_expanded: bool,
+    /// Whether the `Folders` sidebar section is expanded.
+    pub sidebar_folders_expanded: bool,
+    /// Whether the entire `Folders` sidebar section is hidden by the user.
+    pub sidebar_folders_hidden: bool,
+    /// Sort order applied to custom folders in the sidebar.
+    pub sidebar_folder_sort: FolderSortOrder,
+    /// Optional color swatch per custom folder name.
+    pub custom_folder_colors: BTreeMap<String, SidebarColor>,
+    /// Custom folder names hidden from the sidebar via right-click.
+    pub hidden_custom_folders: Vec<String>,
+    /// User-created colored sidebar labels.
+    pub sidebar_labels: Vec<SidebarLabel>,
+    /// Whether the `Labels` sidebar section is expanded.
+    pub sidebar_labels_expanded: bool,
+    /// Whether the entire `Labels` sidebar section is hidden by the user.
+    pub sidebar_labels_hidden: bool,
+    /// Assigned sidebar label names per conversation (`thread_id -> label names`).
+    pub thread_labels: BTreeMap<String, Vec<String>>,
+    /// User-created email aliases displayed in the sidebar and composer From picker.
+    pub sidebar_aliases: Vec<SidebarAlias>,
+    /// Whether the `Aliases` sidebar section is expanded.
+    pub sidebar_aliases_expanded: bool,
+    /// Whether the entire `Aliases` sidebar section is hidden by the user.
+    pub sidebar_aliases_hidden: bool,
+    /// Whether the `Workspace` sidebar section is expanded (`true` by default).
+    pub sidebar_workspace_expanded: bool,
     /// Snoozed conversation entries (`thread_id -> snooze preset/until label`).
     pub snoozed_threads: BTreeMap<String, String>,
     /// Custom default outbound signature text.
@@ -185,6 +218,36 @@ impl Default for AppSettings {
             focus_mode: false,
             welcome_dismissed: false,
             custom_folders: Vec::new(),
+            sidebar_primary_items: vec![
+                "inbox".to_owned(),
+                "sent".to_owned(),
+                "scheduled".to_owned(),
+                "snoozed".to_owned(),
+                "drafts".to_owned(),
+                "contacts".to_owned(),
+            ],
+            sidebar_more_items: vec![
+                "starred".to_owned(),
+                "all_mail".to_owned(),
+                "archive".to_owned(),
+                "spam".to_owned(),
+                "trash".to_owned(),
+                "subscriptions".to_owned(),
+            ],
+            sidebar_more_expanded: true,
+            sidebar_folders_expanded: true,
+            sidebar_folders_hidden: false,
+            sidebar_folder_sort: FolderSortOrder::Manual,
+            custom_folder_colors: BTreeMap::new(),
+            hidden_custom_folders: Vec::new(),
+            sidebar_labels: Vec::new(),
+            sidebar_labels_expanded: true,
+            sidebar_labels_hidden: false,
+            thread_labels: BTreeMap::new(),
+            sidebar_aliases: Vec::new(),
+            sidebar_aliases_expanded: true,
+            sidebar_aliases_hidden: false,
+            sidebar_workspace_expanded: true,
             snoozed_threads: BTreeMap::new(),
             signature_text: String::new(),
             vacation_responder_enabled: false,

@@ -311,10 +311,28 @@ fn composer_surface(
                 "me@ecclesiamail.local",
             ));
         }
-        items.push(SelectItem::new(
-            "alias+work@ecclesiamail.local",
-            "alias+work@ecclesiamail.local",
-        ));
+        store.sidebar_aliases.with_untracked(|aliases| {
+            for alias in aliases {
+                if !items
+                    .iter()
+                    .any(|it| it.value.eq_ignore_ascii_case(&alias.address))
+                {
+                    items.push(SelectItem::new(
+                        alias.address.clone(),
+                        alias.address.clone(),
+                    ));
+                }
+            }
+        });
+        if !items.iter().any(|it| {
+            it.value
+                .eq_ignore_ascii_case("alias+work@ecclesiamail.local")
+        }) {
+            items.push(SelectItem::new(
+                "alias+work@ecclesiamail.local",
+                "alias+work@ecclesiamail.local",
+            ));
+        }
         items
     });
 

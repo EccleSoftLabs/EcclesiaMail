@@ -164,6 +164,9 @@ pub fn command_palette_modal(store: AppStore) -> impl IntoElement {
                         };
                         batch(|| {
                             store.active_custom_folder.set(None);
+                            store
+                                .active_mail_scope
+                                .set(crate::state::MailFilterScope::Mailbox);
                             store.active_section.set(WorkspaceSection::Mail);
                             store.active_mailbox.set(role);
                             if store.window_width.get_untracked() < 900.0 {
@@ -171,11 +174,13 @@ pub fn command_palette_modal(store: AppStore) -> impl IntoElement {
                             }
                         });
                     } else if let Some(folder_name) = raw.strip_prefix("folder:") {
+                        let shared = SharedString::from(folder_name.to_owned());
                         batch(|| {
                             store.active_section.set(WorkspaceSection::Mail);
+                            store.active_custom_folder.set(Some(shared.clone()));
                             store
-                                .active_custom_folder
-                                .set(Some(SharedString::from(folder_name.to_owned())));
+                                .active_mail_scope
+                                .set(crate::state::MailFilterScope::CustomFolder(shared));
                             if store.window_width.get_untracked() < 900.0 {
                                 store.mobile_reader_open.set(false);
                             }

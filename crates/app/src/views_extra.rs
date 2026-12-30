@@ -40,6 +40,9 @@ fn sender_initials(name: &str, email: &str) -> SharedString {
 fn open_thread_in_mail(store: AppStore, thread_id: ThreadId, editorial: bool) {
     batch(|| {
         store.active_custom_folder.set(None);
+        store
+            .active_mail_scope
+            .set(crate::state::MailFilterScope::Mailbox);
         store.active_stream.set(StreamCategory::All);
         if editorial {
             store.reader_mode.set(ReaderMode::EditorialReader);

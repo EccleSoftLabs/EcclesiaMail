@@ -46,7 +46,9 @@ use crate::theme::{
     Contrast, ThemeFamily, destructive_foreground, encrypted, encrypted_foreground, theme_of, vip,
     vip_foreground,
 };
-use crate::ui::icons::{UiIcon, icon, monochrome_icon, sized_icon, sized_icon_in_pack};
+use crate::ui::icons::{
+    UiIcon, icon, icon_tinted, monochrome_icon, sized_icon, sized_icon_in_pack,
+};
 use crate::ui::motion::{with_press_motion, with_row_motion};
 use crate::ui::overlays::ui_tooltip;
 
@@ -200,6 +202,43 @@ pub fn ui_button(
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     ui_button_icon_sized(label, variant, size, leading_icon, size.icon_pt(), on_press)
+}
+
+/// Square icon-only button with an explicit glyph size (`icon_pt`) and a custom vivid color
+/// when `colored_icons` is enabled (falling back to neutral foreground in monochrome mode).
+pub fn ui_tinted_icon_button(
+    kind: UiIcon,
+    icon_pt: f32,
+    custom_color: impl Fn() -> AdaptiveColor + Copy + 'static,
+    a11y_label: impl Fn() -> Option<SharedString> + 'static,
+    size: ControlSize,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let label_fn = Rc::new(a11y_label);
+    let label_a11y = Rc::clone(&label_fn);
+    let label_tip = Rc::clone(&label_fn);
+    let has_tip = label_fn().is_some();
+
+    let btn = nsh_ui_button()
+        .variant(NshButtonVariant::Ghost)
+        .size(size.to_nsh_ui())
+        .icon_only(true)
+        .selected(selected)
+        .accessibility_label(move || label_a11y())
+        .on_press(move |_: &nsh_ui::PressEvent| on_press())
+        .child(icon_tinted(kind, icon_pt, custom_color, move || {
+            if selected() {
+                theme().accent_foreground
+            } else {
+                theme().foreground
+            }
+        }));
+    if has_tip {
+        btn.tooltip(ui_tooltip(move || label_tip().unwrap_or_default()))
+    } else {
+        btn
+    }
 }
 
 /// Square icon-only button with an explicit glyph size (`icon_pt`) backed by
@@ -972,11 +1011,11 @@ pub fn ui_section_header(title: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-/// Consistent navigation rail row with user-configurable icon size (`26px` default), label,
-/// optional count badge, and active tint aligned to `nsh-ui` radius and sidebar tokens (shared by
-/// the main left rail and Settings sidebar).
-pub fn ui_nav_row(
-    kind: UiIcon,
+/// Consistent navigation rail row accepting any custom leading visual (standard icon,
+/// user-colored folder icon, colored label dot, or disclosure chevron) while enforcing uniform
+/// geometry, spacing, active highlight, and focus ring across the sidebar.
+pub fn ui_nav_row_custom_icon(
+    leading: impl IntoElement,
     label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
     badge_count: impl Fn() -> Option<usize> + Copy + 'static,
@@ -1032,7 +1071,7 @@ pub fn ui_nav_row(
                     .flex_shrink(0.0)
                     .items_center()
                     .justify_center()
-                    .child(sized_icon(kind, icon_size, fg)),
+                    .child(leading),
             )
             .child(
                 text(label)
@@ -1058,6 +1097,34 @@ pub fn ui_nav_row(
                         )
                 },
             )),
+    )
+}
+
+/// Consistent navigation rail row with user-configurable icon size (`26px` default), label,
+/// optional count badge, and active tint aligned to `nsh-ui` radius and sidebar tokens (shared by
+/// the main left rail and Settings sidebar).
+pub fn ui_nav_row(
+    kind: UiIcon,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    badge_count: impl Fn() -> Option<usize> + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> BaseButtonElement {
+    let icon_size_sig = use_context::<AppStore>().map(|s| s.ui_icon_size);
+    let icon_size = move || icon_size_sig.map_or(26.0, |sig| sig.get());
+    let fg = move || {
+        if selected() {
+            theme().sidebar_accent_foreground
+        } else {
+            theme().sidebar_foreground
+        }
+    };
+    ui_nav_row_custom_icon(
+        sized_icon(kind, icon_size, fg),
+        label,
+        selected,
+        badge_count,
+        on_press,
     )
 }
 

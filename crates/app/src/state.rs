@@ -26,9 +26,10 @@ use ecclesiamail_cli::pst_import::parse_pst_messages;
 use ecclesiamail_core::{
     AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
     AutomationEngine, BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress,
-    LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId,
-    MessageRecord, MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
-    RuleMatchMode, SenderDecision, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322,
+    FolderSortOrder, LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags,
+    MessageId, MessageRecord, MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
+    RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
+    ThreadId, UiIconPack, build_and_lint_rfc5322,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -74,6 +75,7 @@ use crate::persistence::{
 use crate::theme::{
     Contrast, ReadingFont, ThemeChoice, apply_app_font_scale, apply_choice, apply_scrollbar_width,
 };
+use crate::ui::UiIcon;
 use crate::ui::feedback::{CueKind, StudioCues};
 use crate::ui::overlays::ToastController;
 use crate::updater::{
@@ -281,6 +283,285 @@ impl SidebarMode {
     }
 }
 
+/// Which sidebar navigation partition an item currently resides in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarNavGroup {
+    /// Always-visible primary area above the `Less` / `More` toggle.
+    Primary,
+    /// Collapsible secondary area under the `Less` / `More` toggle.
+    More,
+}
+
+/// Draggable sidebar navigation destinations spanning primary mailboxes, filtered views,
+/// Contacts, and Subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarNavItem {
+    /// Primary inbox.
+    Inbox,
+    /// Sent mail.
+    Sent,
+    /// Scheduled outbound mail queue.
+    Scheduled,
+    /// Snoozed conversations awaiting resurfacing.
+    Snoozed,
+    /// Saved drafts.
+    Drafts,
+    /// Contact directory and dossier.
+    Contacts,
+    /// Starred / flagged conversations across mail.
+    Starred,
+    /// All conversations across mail (excluding Trash and Spam).
+    AllMail,
+    /// Archived conversations.
+    Archive,
+    /// Spam / junk folder.
+    Spam,
+    /// Deleted conversations in Trash.
+    Trash,
+    /// Newsletter Subscriptions & one-click unsubscribe manager.
+    Subscriptions,
+}
+
+impl SidebarNavItem {
+    /// Default items pinned above the `Less` / `More` boundary.
+    pub const DEFAULT_PRIMARY: [Self; 6] = [
+        Self::Inbox,
+        Self::Sent,
+        Self::Scheduled,
+        Self::Snoozed,
+        Self::Drafts,
+        Self::Contacts,
+    ];
+
+    /// Default items grouped under the collapsible `Less` / `More` boundary.
+    pub const DEFAULT_MORE: [Self; 6] = [
+        Self::Starred,
+        Self::AllMail,
+        Self::Archive,
+        Self::Spam,
+        Self::Trash,
+        Self::Subscriptions,
+    ];
+
+    /// Every supported draggable navigation destination.
+    pub const ALL: [Self; 12] = [
+        Self::Inbox,
+        Self::Sent,
+        Self::Scheduled,
+        Self::Snoozed,
+        Self::Drafts,
+        Self::Contacts,
+        Self::Starred,
+        Self::AllMail,
+        Self::Archive,
+        Self::Spam,
+        Self::Trash,
+        Self::Subscriptions,
+    ];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+            Self::Scheduled => "scheduled",
+            Self::Snoozed => "snoozed",
+            Self::Drafts => "drafts",
+            Self::Contacts => "contacts",
+            Self::Starred => "starred",
+            Self::AllMail => "all_mail",
+            Self::Archive => "archive",
+            Self::Spam => "spam",
+            Self::Trash => "trash",
+            Self::Subscriptions => "subscriptions",
+        }
+    }
+
+    /// Parses a persisted item identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Some(Self::Inbox),
+            "sent" => Some(Self::Sent),
+            "scheduled" => Some(Self::Scheduled),
+            "snoozed" => Some(Self::Snoozed),
+            "drafts" => Some(Self::Drafts),
+            "contacts" => Some(Self::Contacts),
+            "starred" => Some(Self::Starred),
+            "all_mail" | "allmail" => Some(Self::AllMail),
+            "archive" => Some(Self::Archive),
+            "spam" => Some(Self::Spam),
+            "trash" => Some(Self::Trash),
+            "subscriptions" | "unsubscribe" => Some(Self::Subscriptions),
+            _ => None,
+        }
+    }
+
+    /// Default group for this item when restoring or filling missing persisted entries.
+    #[must_use]
+    pub const fn default_group(self) -> SidebarNavGroup {
+        match self {
+            Self::Inbox
+            | Self::Sent
+            | Self::Scheduled
+            | Self::Snoozed
+            | Self::Drafts
+            | Self::Contacts => SidebarNavGroup::Primary,
+            Self::Starred
+            | Self::AllMail
+            | Self::Archive
+            | Self::Spam
+            | Self::Trash
+            | Self::Subscriptions => SidebarNavGroup::More,
+        }
+    }
+
+    /// Localization key for this item's display label.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Inbox => "nav.inbox",
+            Self::Sent => "nav.sent",
+            Self::Scheduled => "nav.scheduled",
+            Self::Snoozed => "nav.snoozed",
+            Self::Drafts => "nav.drafts",
+            Self::Contacts => "nav.contacts",
+            Self::Starred => "nav.starred",
+            Self::AllMail => "nav.all_mail",
+            Self::Archive => "nav.archive",
+            Self::Spam => "nav.spam",
+            Self::Trash => "nav.trash",
+            Self::Subscriptions => "nav.unsubscribe",
+        }
+    }
+
+    /// Icon rendered for this navigation destination.
+    #[must_use]
+    pub const fn icon(self) -> UiIcon {
+        match self {
+            Self::Inbox => UiIcon::Inbox,
+            Self::Sent => UiIcon::Send,
+            Self::Scheduled => UiIcon::Clock,
+            Self::Snoozed => UiIcon::Bell,
+            Self::Drafts => UiIcon::Draft,
+            Self::Contacts => UiIcon::Users,
+            Self::Starred => UiIcon::Star,
+            Self::AllMail => UiIcon::Layers,
+            Self::Archive => UiIcon::Archive,
+            Self::Spam => UiIcon::AlertOctagon,
+            Self::Trash => UiIcon::Trash,
+            Self::Subscriptions => UiIcon::MailOpen,
+        }
+    }
+
+    /// Stable expanded-rail `test_id` (preserving existing automation selectors).
+    #[must_use]
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::Inbox => "rail-inbox-btn",
+            Self::Sent => "rail-sent-btn",
+            Self::Scheduled => "rail-scheduled-btn",
+            Self::Snoozed => "rail-snoozed-btn",
+            Self::Drafts => "rail-drafts-btn",
+            Self::Contacts => "rail-contacts-btn",
+            Self::Starred => "rail-starred-btn",
+            Self::AllMail => "rail-all-mail-btn",
+            Self::Archive => "rail-archive-btn",
+            Self::Spam => "rail-spam-btn",
+            Self::Trash => "rail-trash-btn",
+            Self::Subscriptions => "rail-unsubscribe-btn",
+        }
+    }
+
+    /// Stable compact-rail `test_id`.
+    #[must_use]
+    pub const fn compact_test_id(self) -> &'static str {
+        match self {
+            Self::Inbox => "compact-rail-inbox-btn",
+            Self::Sent => "compact-rail-sent-btn",
+            Self::Scheduled => "compact-rail-scheduled-btn",
+            Self::Snoozed => "compact-rail-snoozed-btn",
+            Self::Drafts => "compact-rail-drafts-btn",
+            Self::Contacts => "compact-rail-contacts-btn",
+            Self::Starred => "compact-rail-starred-btn",
+            Self::AllMail => "compact-rail-all-mail-btn",
+            Self::Archive => "compact-rail-archive-btn",
+            Self::Spam => "compact-rail-spam-btn",
+            Self::Trash => "compact-rail-trash-btn",
+            Self::Subscriptions => "compact-rail-unsubscribe-btn",
+        }
+    }
+}
+
+/// Normalizes persisted Primary and More sidebar navigation lists so every [`SidebarNavItem`]
+/// appears in exactly one group without duplicates or missing entries.
+#[must_use]
+pub fn normalize_sidebar_groups(
+    primary_raw: &[String],
+    more_raw: &[String],
+) -> (Vec<SidebarNavItem>, Vec<SidebarNavItem>) {
+    let mut seen = BTreeSet::new();
+    let mut primary = Vec::new();
+    let mut more = Vec::new();
+    for raw in primary_raw {
+        if let Some(item) = SidebarNavItem::from_id(raw)
+            && seen.insert(item.id())
+        {
+            primary.push(item);
+        }
+    }
+    for raw in more_raw {
+        if let Some(item) = SidebarNavItem::from_id(raw)
+            && seen.insert(item.id())
+        {
+            more.push(item);
+        }
+    }
+    for item in SidebarNavItem::ALL {
+        if seen.insert(item.id()) {
+            match item.default_group() {
+                SidebarNavGroup::Primary => primary.push(item),
+                SidebarNavGroup::More => more.push(item),
+            }
+        }
+    }
+    (primary, more)
+}
+
+/// Collapsible custom sidebar sections that can be hidden and restored via context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarCustomSection {
+    /// User-created custom folders.
+    Folders,
+    /// User-created color-coded labels.
+    Labels,
+    /// User-created sender/recipient aliases.
+    Aliases,
+}
+
+/// Active conversation list filter scope when viewing [`WorkspaceSection::Mail`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MailFilterScope {
+    /// Standard mailbox role (`active_mailbox`: Inbox, Sent, Drafts, Archive, Spam, Trash, Outbox).
+    #[default]
+    Mailbox,
+    /// Scheduled messages queued for future send.
+    Scheduled,
+    /// Conversations currently snoozed.
+    Snoozed,
+    /// Flagged / starred conversations across all mail.
+    Starred,
+    /// All conversations across mail excluding Trash and Spam.
+    AllMail,
+    /// User-created custom folder by name.
+    CustomFolder(SharedString),
+    /// User-created sidebar label by name.
+    Label(SharedString),
+    /// Conversations involving a specific user alias email address.
+    Alias(SharedString),
+}
+
 /// Single message projected inside a stacked multi-message conversation view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMessage {
@@ -471,6 +752,8 @@ pub struct ThreadRow {
     pub snooze_label: Option<SharedString>,
     /// Optional custom folder name assigned to this thread.
     pub folder_label: Option<SharedString>,
+    /// Custom sidebar label names assigned to this thread.
+    pub labels: Vec<SharedString>,
     /// Deterministic hash seed derived from sender identity for harmonious avatar tinting.
     pub avatar_seed: u64,
 }
@@ -1890,6 +2173,40 @@ pub struct AppStore {
     pub custom_folders: Signal<Vec<String>>,
     /// Active custom folder filter (`None` when browsing standard mailboxes).
     pub active_custom_folder: Signal<Option<SharedString>>,
+    /// Active conversation list filter scope (standard mailbox, virtual view, folder, label, or alias).
+    pub active_mail_scope: Signal<MailFilterScope>,
+    /// Ordered sidebar navigation items pinned above the `Less` / `More` boundary.
+    pub sidebar_primary_items: Signal<Vec<SidebarNavItem>>,
+    /// Ordered sidebar navigation items grouped under the collapsible `Less` / `More` boundary.
+    pub sidebar_more_items: Signal<Vec<SidebarNavItem>>,
+    /// Whether the `Less` / `More` navigation partition is currently expanded.
+    pub sidebar_more_expanded: Signal<bool>,
+    /// Whether the `Folders` section is expanded.
+    pub sidebar_folders_expanded: Signal<bool>,
+    /// Whether the entire `Folders` section is hidden.
+    pub sidebar_folders_hidden: Signal<bool>,
+    /// Active sort order for custom folders.
+    pub sidebar_folder_sort: Signal<FolderSortOrder>,
+    /// Optional semantic swatch color per custom folder name.
+    pub custom_folder_colors: Signal<BTreeMap<String, SidebarColor>>,
+    /// Custom folder names hidden via right-click.
+    pub hidden_custom_folders: Signal<Vec<String>>,
+    /// User-created colored sidebar labels.
+    pub sidebar_labels: Signal<Vec<SidebarLabel>>,
+    /// Whether the `Labels` section is expanded.
+    pub sidebar_labels_expanded: Signal<bool>,
+    /// Whether the entire `Labels` section is hidden.
+    pub sidebar_labels_hidden: Signal<bool>,
+    /// Assigned sidebar labels per conversation (`thread_id -> label names`).
+    pub thread_labels: Signal<BTreeMap<ThreadId, Vec<SharedString>>>,
+    /// User-created email aliases displayed in the sidebar and composer.
+    pub sidebar_aliases: Signal<Vec<SidebarAlias>>,
+    /// Whether the `Aliases` section is expanded.
+    pub sidebar_aliases_expanded: Signal<bool>,
+    /// Whether the entire `Aliases` section is hidden.
+    pub sidebar_aliases_hidden: Signal<bool>,
+    /// Whether the `Workspace` section is expanded.
+    pub sidebar_workspace_expanded: Signal<bool>,
     /// Per-thread custom folder assignments persisted in `VaultPool`.
     pub thread_folders: Signal<BTreeMap<ThreadId, SharedString>>,
     /// Snoozed conversation entries (`thread_id -> reminder preset label`).
@@ -2080,6 +2397,33 @@ impl AppStore {
         let initial_welcome_dismissed = loaded_settings.welcome_dismissed;
         let initial_tip_dismissed = loaded_settings.tip_dismissed;
         let initial_custom_folders = loaded_settings.custom_folders.clone();
+        let (initial_sidebar_primary, initial_sidebar_more) = normalize_sidebar_groups(
+            &loaded_settings.sidebar_primary_items,
+            &loaded_settings.sidebar_more_items,
+        );
+        let initial_sidebar_more_expanded = loaded_settings.sidebar_more_expanded;
+        let initial_sidebar_folders_expanded = loaded_settings.sidebar_folders_expanded;
+        let initial_sidebar_folders_hidden = loaded_settings.sidebar_folders_hidden;
+        let initial_sidebar_folder_sort = loaded_settings.sidebar_folder_sort;
+        let initial_custom_folder_colors = loaded_settings.custom_folder_colors.clone();
+        let initial_hidden_custom_folders = loaded_settings.hidden_custom_folders.clone();
+        let initial_sidebar_labels = loaded_settings.sidebar_labels.clone();
+        let initial_sidebar_labels_expanded = loaded_settings.sidebar_labels_expanded;
+        let initial_sidebar_labels_hidden = loaded_settings.sidebar_labels_hidden;
+        let initial_thread_labels: BTreeMap<ThreadId, Vec<SharedString>> = loaded_settings
+            .thread_labels
+            .iter()
+            .map(|(k, vals)| {
+                (
+                    ThreadId::new(k.clone()),
+                    vals.iter().cloned().map(SharedString::from).collect(),
+                )
+            })
+            .collect();
+        let initial_sidebar_aliases = loaded_settings.sidebar_aliases.clone();
+        let initial_sidebar_aliases_expanded = loaded_settings.sidebar_aliases_expanded;
+        let initial_sidebar_aliases_hidden = loaded_settings.sidebar_aliases_hidden;
+        let initial_sidebar_workspace_expanded = loaded_settings.sidebar_workspace_expanded;
         let initial_snoozed: BTreeMap<ThreadId, SharedString> = loaded_settings
             .snoozed_threads
             .iter()
@@ -2216,6 +2560,23 @@ impl AppStore {
             tip_dismissed: signal(initial_tip_dismissed),
             custom_folders: signal(initial_custom_folders),
             active_custom_folder: signal(None),
+            active_mail_scope: signal(MailFilterScope::Mailbox),
+            sidebar_primary_items: signal(initial_sidebar_primary),
+            sidebar_more_items: signal(initial_sidebar_more),
+            sidebar_more_expanded: signal(initial_sidebar_more_expanded),
+            sidebar_folders_expanded: signal(initial_sidebar_folders_expanded),
+            sidebar_folders_hidden: signal(initial_sidebar_folders_hidden),
+            sidebar_folder_sort: signal(initial_sidebar_folder_sort),
+            custom_folder_colors: signal(initial_custom_folder_colors),
+            hidden_custom_folders: signal(initial_hidden_custom_folders),
+            sidebar_labels: signal(initial_sidebar_labels),
+            sidebar_labels_expanded: signal(initial_sidebar_labels_expanded),
+            sidebar_labels_hidden: signal(initial_sidebar_labels_hidden),
+            thread_labels: signal(initial_thread_labels),
+            sidebar_aliases: signal(initial_sidebar_aliases),
+            sidebar_aliases_expanded: signal(initial_sidebar_aliases_expanded),
+            sidebar_aliases_hidden: signal(initial_sidebar_aliases_hidden),
+            sidebar_workspace_expanded: signal(initial_sidebar_workspace_expanded),
             thread_folders: signal(persisted_thread_folders),
             snoozed_threads: signal(initial_snoozed),
             inline_reply_text: signal(String::new()),
@@ -3222,8 +3583,9 @@ impl AppStore {
 
     /// Reloads visible threads from [`VaultPool`] and [`DualTierSearch`] while strictly preserving
     /// [`Self::selected_thread_id`] whenever the selected thread remains visible, honoring active
-    /// custom folder, snoozed threads, unread/attachment filter chips, and recomputing the true
-    /// Inbox unread count independently of the active folder.
+    /// custom folder, sidebar scope (`AllMail`, `Starred`, `Snoozed`, `Label`, `Alias`), snoozed
+    /// threads, unread/attachment filter chips, and recomputing the true Inbox unread count
+    /// independently of the active view.
     pub fn reload_threads(&self) {
         let mailbox = self.active_mailbox.get_untracked();
         let stream = self.active_stream.get_untracked();
@@ -3233,8 +3595,14 @@ impl AppStore {
         let filter_unread = self.search_filter_unread.get_untracked();
         let filter_att = self.search_filter_has_attachment.get_untracked();
         let active_folder = self.active_custom_folder.get_untracked();
+        let scope = if let Some(ref folder) = active_folder {
+            MailFilterScope::CustomFolder(folder.clone())
+        } else {
+            self.active_mail_scope.get_untracked()
+        };
         let snoozed_map = self.snoozed_threads.get_untracked();
         let folder_map = self.thread_folders.get_untracked();
+        let labels_map = self.thread_labels.get_untracked();
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
         let now_local = Local::now();
 
@@ -3243,12 +3611,13 @@ impl AppStore {
                 return (Vec::new(), None, 0usize);
             };
 
-            let mb_id = if active_folder.is_some() {
-                None
-            } else {
+            let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox);
+            let mb_id = if is_standard_mailbox {
                 b.mailbox_ids.get(&mailbox).cloned()
+            } else {
+                None
             };
-            let stream_filter = if stream == StreamCategory::All || active_folder.is_some() {
+            let stream_filter = if stream == StreamCategory::All || !is_standard_mailbox {
                 None
             } else {
                 Some(stream)
@@ -3266,9 +3635,55 @@ impl AppStore {
                 })
                 .unwrap_or_default();
 
+            let mut excluded_trash_spam = BTreeSet::new();
+            if matches!(scope, MailFilterScope::AllMail) {
+                for excluded_role in [MailboxRole::Trash, MailboxRole::Spam] {
+                    if let Some(ex_mb) = b.mailbox_ids.get(&excluded_role).cloned() {
+                        for t in b
+                            .pool
+                            .list_threads_virtualized(&ThreadListQuery {
+                                account_id: query_account.clone(),
+                                mailbox_id: Some(ex_mb),
+                                stream_category: None,
+                                limit: 500,
+                                offset: 0,
+                            })
+                            .unwrap_or_default()
+                        {
+                            excluded_trash_spam.insert(t.thread_id);
+                        }
+                    }
+                }
+            }
+
+            let mut alias_matching_ids = BTreeSet::new();
+            if let MailFilterScope::Alias(ref alias_addr) = scope {
+                let needle = alias_addr.to_ascii_lowercase();
+                for s in &summaries {
+                    let participant_hit = s
+                        .participants
+                        .iter()
+                        .any(|p| p.address.eq_ignore_ascii_case(&needle));
+                    if participant_hit {
+                        alias_matching_ids.insert(s.thread_id.clone());
+                        continue;
+                    }
+                    if let Ok(msgs) = b.pool.get_thread_messages(&s.thread_id) {
+                        let msg_hit = msgs.iter().any(|m| {
+                            m.from.address.eq_ignore_ascii_case(&needle)
+                                || m.to.iter().any(|a| a.address.eq_ignore_ascii_case(&needle))
+                                || m.cc.iter().any(|a| a.address.eq_ignore_ascii_case(&needle))
+                        });
+                        if msg_hit {
+                            alias_matching_ids.insert(s.thread_id.clone());
+                        }
+                    }
+                }
+            }
+
             // Compute accurate Inbox unread count regardless of active mailbox/filter, excluding
             // snoozed threads hidden from Inbox.
-            let inbox_unread = if active_folder.is_none()
+            let inbox_unread = if is_standard_mailbox
                 && mailbox == MailboxRole::Inbox
                 && stream_filter.is_none()
             {
@@ -3325,6 +3740,7 @@ impl AppStore {
                 let snooze_label = snoozed_map.get(&s.thread_id).cloned();
                 let is_snoozed = snooze_label.is_some();
                 let folder_label = folder_map.get(&s.thread_id).cloned();
+                let labels = labels_map.get(&s.thread_id).cloned().unwrap_or_default();
                 let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
                 ThreadRow {
                     thread_id: s.thread_id,
@@ -3346,20 +3762,56 @@ impl AppStore {
                     is_snoozed,
                     snooze_label,
                     folder_label,
+                    labels,
                     avatar_seed,
                 }
             };
 
             let row_matches_filters = |r: &ThreadRow| -> bool {
-                if let Some(ref folder) = active_folder {
-                    if r.folder_label
-                        .as_deref()
-                        .is_none_or(|f| !f.eq_ignore_ascii_case(folder.as_ref()))
-                    {
-                        return false;
+                match scope {
+                    MailFilterScope::CustomFolder(ref folder) => {
+                        if r.folder_label
+                            .as_deref()
+                            .is_none_or(|f| !f.eq_ignore_ascii_case(folder.as_ref()))
+                        {
+                            return false;
+                        }
                     }
-                } else if mailbox == MailboxRole::Inbox && trimmed_q.is_empty() && r.is_snoozed {
-                    return false;
+                    MailFilterScope::Snoozed => {
+                        if !r.is_snoozed {
+                            return false;
+                        }
+                    }
+                    MailFilterScope::Starred => {
+                        if !r.flagged {
+                            return false;
+                        }
+                    }
+                    MailFilterScope::AllMail => {
+                        if excluded_trash_spam.contains(&r.thread_id) {
+                            return false;
+                        }
+                    }
+                    MailFilterScope::Label(ref label) => {
+                        if !r
+                            .labels
+                            .iter()
+                            .any(|l| l.as_ref().eq_ignore_ascii_case(label.as_ref()))
+                        {
+                            return false;
+                        }
+                    }
+                    MailFilterScope::Alias(_) => {
+                        if !alias_matching_ids.contains(&r.thread_id) {
+                            return false;
+                        }
+                    }
+                    MailFilterScope::Scheduled => return false,
+                    MailFilterScope::Mailbox => {
+                        if mailbox == MailboxRole::Inbox && trimmed_q.is_empty() && r.is_snoozed {
+                            return false;
+                        }
+                    }
                 }
                 if filter_unread && !r.unread {
                     return false;
@@ -6633,8 +7085,14 @@ impl AppStore {
         self.reload_threads();
     }
 
-    /// Creates a new custom folder if non-empty and not already present, persisting to settings.
+    /// Creates a new custom folder with the default color swatch, persisting to settings.
     pub fn create_custom_folder(&self, name: &str) {
+        self.create_custom_folder_with_color(name, SidebarColor::Blue);
+    }
+
+    /// Creates a new custom folder with an explicit [`SidebarColor`] swatch, persisting to
+    /// `settings.toml`.
+    pub fn create_custom_folder_with_color(&self, name: &str, color: SidebarColor) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
@@ -6648,9 +7106,726 @@ impl AppStore {
         self.custom_folders.update(|list| {
             list.push(trimmed.to_owned());
         });
+        self.custom_folder_colors.update(|map| {
+            map.insert(trimmed.to_owned(), color);
+        });
         let snapshot = self.custom_folders.get_untracked();
-        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        let colors_snap = self.custom_folder_colors.get_untracked();
+        self.update_and_persist_settings(|s| {
+            s.custom_folders = snapshot;
+            s.custom_folder_colors = colors_snap;
+        });
         self.cues.play(CueKind::Commit);
+    }
+
+    /// Updates the [`SidebarColor`] swatch of an existing custom folder and persists to settings.
+    pub fn set_custom_folder_color(&self, name: &str, color: SidebarColor) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.custom_folder_colors.update(|map| {
+            let key = map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(trimmed))
+                .cloned()
+                .unwrap_or_else(|| trimmed.to_owned());
+            map.insert(key, color);
+        });
+        let colors_snap = self.custom_folder_colors.get_untracked();
+        self.update_and_persist_settings(|s| s.custom_folder_colors = colors_snap);
+    }
+
+    /// Returns the assigned [`SidebarColor`] for custom folder `name` (defaulting to
+    /// [`SidebarColor::Blue`]).
+    #[must_use]
+    pub fn folder_color(&self, name: &str) -> SidebarColor {
+        self.custom_folder_colors.with(|map| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map_or(SidebarColor::Blue, |(_, &c)| c)
+        })
+    }
+
+    /// Hides or unhides a single custom folder from the sidebar list (persisted in `settings.toml`).
+    pub fn set_custom_folder_hidden(&self, name: &str, hidden: bool) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.hidden_custom_folders.update(|list| {
+            list.retain(|f| !f.eq_ignore_ascii_case(trimmed));
+            if hidden {
+                list.push(trimmed.to_owned());
+            }
+        });
+        let hidden_snap = self.hidden_custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| s.hidden_custom_folders = hidden_snap);
+        if hidden
+            && self.active_custom_folder.with_untracked(|opt| {
+                opt.as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(trimmed))
+            })
+        {
+            self.select_sidebar_nav_item(SidebarNavItem::Inbox);
+        }
+    }
+
+    /// Restores every hidden custom folder back to the visible sidebar list.
+    pub fn unhide_all_custom_folders(&self) {
+        self.hidden_custom_folders.set(Vec::new());
+        self.update_and_persist_settings(|s| s.hidden_custom_folders.clear());
+    }
+
+    /// Returns visible custom folders ordered according to [`Self::sidebar_folder_sort`].
+    #[must_use]
+    pub fn visible_sorted_custom_folders(&self) -> Vec<String> {
+        let hidden = self.hidden_custom_folders.get();
+        let sort = self.sidebar_folder_sort.get();
+        let mut out: Vec<String> = self.custom_folders.with(|list| {
+            list.iter()
+                .filter(|f| !hidden.iter().any(|h| h.eq_ignore_ascii_case(f)))
+                .cloned()
+                .collect()
+        });
+        match sort {
+            FolderSortOrder::Manual => {}
+            FolderSortOrder::NameAsc => {
+                out.sort_by_key(|a| a.to_ascii_lowercase());
+            }
+            FolderSortOrder::NameDesc => {
+                out.sort_by(|a, b| b.to_ascii_lowercase().cmp(&a.to_ascii_lowercase()));
+            }
+        }
+        out
+    }
+
+    /// Counts how many existing custom folders are currently hidden.
+    #[must_use]
+    pub fn hidden_custom_folder_count(&self) -> usize {
+        let hidden = self.hidden_custom_folders.get();
+        self.custom_folders.with(|list| {
+            list.iter()
+                .filter(|f| hidden.iter().any(|h| h.eq_ignore_ascii_case(f)))
+                .count()
+        })
+    }
+
+    /// Cycles the custom folder sort order (`Manual -> NameAsc -> NameDesc -> Manual`).
+    pub fn cycle_folder_sort(&self) {
+        let next = self.sidebar_folder_sort.get_untracked().next();
+        self.sidebar_folder_sort.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_folder_sort = next);
+    }
+
+    /// Activates a custom folder filter in the Mail workspace.
+    pub fn select_custom_folder(&self, name: &str) {
+        let shared = SharedString::from(name.to_owned());
+        batch(|| {
+            self.active_custom_folder.set(Some(shared.clone()));
+            self.active_mail_scope
+                .set(MailFilterScope::CustomFolder(shared));
+            self.active_section.set(WorkspaceSection::Mail);
+            self.mobile_reader_open.set(false);
+        });
+        self.reload_threads();
+    }
+
+    /// Navigates to a sidebar destination (`Inbox`, `Sent`, `Scheduled`, `Snoozed`, `Drafts`,
+    /// `Contacts`, `Starred`, `AllMail`, `Archive`, `Spam`, `Trash`, or `Subscriptions`).
+    pub fn select_sidebar_nav_item(&self, item: SidebarNavItem) {
+        match item {
+            SidebarNavItem::Contacts => {
+                self.active_section.set(WorkspaceSection::Contacts);
+                return;
+            }
+            SidebarNavItem::Subscriptions => {
+                self.active_section.set(WorkspaceSection::Unsubscribe);
+                return;
+            }
+            SidebarNavItem::Inbox => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Inbox);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Sent => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Sent);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Drafts => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Drafts);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Archive => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Archive);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Spam => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Spam);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Trash => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Mailbox);
+                    self.active_mailbox.set(MailboxRole::Trash);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Scheduled => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Scheduled);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Snoozed => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Snoozed);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::Starred => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::Starred);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+            SidebarNavItem::AllMail => {
+                batch(|| {
+                    self.active_custom_folder.set(None);
+                    self.active_mail_scope.set(MailFilterScope::AllMail);
+                    self.active_section.set(WorkspaceSection::Mail);
+                    self.mobile_reader_open.set(false);
+                });
+            }
+        }
+        self.reload_threads();
+    }
+
+    /// Returns whether `item` is the currently active sidebar destination.
+    #[must_use]
+    pub fn is_sidebar_nav_item_selected(&self, item: SidebarNavItem) -> bool {
+        let section = self.active_section.get();
+        match item {
+            SidebarNavItem::Contacts => section == WorkspaceSection::Contacts,
+            SidebarNavItem::Subscriptions => section == WorkspaceSection::Unsubscribe,
+            SidebarNavItem::Scheduled => {
+                section == WorkspaceSection::Mail
+                    && self.active_mail_scope.get() == MailFilterScope::Scheduled
+            }
+            SidebarNavItem::Snoozed => {
+                section == WorkspaceSection::Mail
+                    && self.active_mail_scope.get() == MailFilterScope::Snoozed
+            }
+            SidebarNavItem::Starred => {
+                section == WorkspaceSection::Mail
+                    && self.active_mail_scope.get() == MailFilterScope::Starred
+            }
+            SidebarNavItem::AllMail => {
+                section == WorkspaceSection::Mail
+                    && self.active_mail_scope.get() == MailFilterScope::AllMail
+            }
+            SidebarNavItem::Inbox
+            | SidebarNavItem::Sent
+            | SidebarNavItem::Drafts
+            | SidebarNavItem::Archive
+            | SidebarNavItem::Spam
+            | SidebarNavItem::Trash => {
+                let role = match item {
+                    SidebarNavItem::Sent => MailboxRole::Sent,
+                    SidebarNavItem::Drafts => MailboxRole::Drafts,
+                    SidebarNavItem::Archive => MailboxRole::Archive,
+                    SidebarNavItem::Spam => MailboxRole::Spam,
+                    SidebarNavItem::Trash => MailboxRole::Trash,
+                    _ => MailboxRole::Inbox,
+                };
+                section == WorkspaceSection::Mail
+                    && self.active_custom_folder.with(Option::is_none)
+                    && self.active_mail_scope.get() == MailFilterScope::Mailbox
+                    && self.active_mailbox.get() == role
+            }
+        }
+    }
+
+    /// Returns the optional numeric badge count for a sidebar navigation destination.
+    #[must_use]
+    pub fn sidebar_nav_badge_count(&self, item: SidebarNavItem) -> Option<usize> {
+        match item {
+            SidebarNavItem::Inbox => Some(self.inbox_unread_count.get()),
+            SidebarNavItem::Scheduled => {
+                let n = self.pending_outbox.with(|list| {
+                    list.iter()
+                        .filter(|it| matches!(it.status, OutboxStatus::Scheduled))
+                        .count()
+                });
+                (n > 0).then_some(n)
+            }
+            SidebarNavItem::Snoozed => {
+                let n = self.snoozed_threads.with(BTreeMap::len);
+                (n > 0).then_some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Moves `item` to `target_group` at optional `insert_index` (append when `None`) via drag
+    /// and drop or context menu, persisting the updated layout to `settings.toml`.
+    pub fn move_sidebar_nav_item(
+        &self,
+        item: SidebarNavItem,
+        target_group: SidebarNavGroup,
+        insert_index: Option<usize>,
+    ) {
+        let mut primary = self.sidebar_primary_items.get_untracked();
+        let mut more = self.sidebar_more_items.get_untracked();
+        let prev_in_primary = primary.iter().position(|&x| x == item);
+        let prev_in_more = more.iter().position(|&x| x == item);
+
+        primary.retain(|&x| x != item);
+        more.retain(|&x| x != item);
+
+        let dest = match target_group {
+            SidebarNavGroup::Primary => &mut primary,
+            SidebarNavGroup::More => &mut more,
+        };
+        let adjusted_index = match (target_group, insert_index) {
+            (SidebarNavGroup::Primary, Some(idx)) => {
+                let idx = if let Some(prev) = prev_in_primary
+                    && prev < idx
+                {
+                    idx.saturating_sub(1)
+                } else {
+                    idx
+                };
+                idx.min(dest.len())
+            }
+            (SidebarNavGroup::More, Some(idx)) => {
+                let idx = if let Some(prev) = prev_in_more
+                    && prev < idx
+                {
+                    idx.saturating_sub(1)
+                } else {
+                    idx
+                };
+                idx.min(dest.len())
+            }
+            (_, None) => dest.len(),
+        };
+        dest.insert(adjusted_index, item);
+
+        let primary_ids: Vec<String> = primary.iter().map(|i| i.id().to_owned()).collect();
+        let more_ids: Vec<String> = more.iter().map(|i| i.id().to_owned()).collect();
+        batch(|| {
+            self.sidebar_primary_items.set(primary);
+            self.sidebar_more_items.set(more);
+        });
+        self.update_and_persist_settings(|s| {
+            s.sidebar_primary_items = primary_ids;
+            s.sidebar_more_items = more_ids;
+        });
+    }
+
+    /// Moves `item` one position up (`-1`) or down (`+1`) within its current sidebar group.
+    pub fn move_sidebar_nav_item_step(&self, item: SidebarNavItem, delta: isize) {
+        let primary = self.sidebar_primary_items.get_untracked();
+        if let Some(pos) = primary.iter().position(|&x| x == item) {
+            let next = pos
+                .saturating_add_signed(delta)
+                .min(primary.len().saturating_sub(1));
+            if next != pos {
+                let target_idx = if delta > 0 { next + 1 } else { next };
+                self.move_sidebar_nav_item(item, SidebarNavGroup::Primary, Some(target_idx));
+            }
+            return;
+        }
+        let more = self.sidebar_more_items.get_untracked();
+        if let Some(pos) = more.iter().position(|&x| x == item) {
+            let next = pos
+                .saturating_add_signed(delta)
+                .min(more.len().saturating_sub(1));
+            if next != pos {
+                let target_idx = if delta > 0 { next + 1 } else { next };
+                self.move_sidebar_nav_item(item, SidebarNavGroup::More, Some(target_idx));
+            }
+        }
+    }
+
+    /// Restores the default Primary and More sidebar navigation layout and persists it.
+    pub fn reset_sidebar_nav_order(&self) {
+        let primary = SidebarNavItem::DEFAULT_PRIMARY.to_vec();
+        let more = SidebarNavItem::DEFAULT_MORE.to_vec();
+        let primary_ids: Vec<String> = primary.iter().map(|i| i.id().to_owned()).collect();
+        let more_ids: Vec<String> = more.iter().map(|i| i.id().to_owned()).collect();
+        batch(|| {
+            self.sidebar_primary_items.set(primary);
+            self.sidebar_more_items.set(more);
+        });
+        self.update_and_persist_settings(|s| {
+            s.sidebar_primary_items = primary_ids;
+            s.sidebar_more_items = more_ids;
+        });
+        self.toasts
+            .push(t!("nav.sidebar_order_reset_toast"), Duration::from_secs(3));
+    }
+
+    /// Toggles the `Less` / `More` collapsible navigation partition.
+    pub fn toggle_sidebar_more_expanded(&self) {
+        let next = !self.sidebar_more_expanded.get_untracked();
+        self.sidebar_more_expanded.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_more_expanded = next);
+    }
+
+    /// Toggles the `Folders` collapsible sidebar section.
+    pub fn toggle_sidebar_folders_expanded(&self) {
+        let next = !self.sidebar_folders_expanded.get_untracked();
+        self.sidebar_folders_expanded.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_folders_expanded = next);
+    }
+
+    /// Toggles the `Labels` collapsible sidebar section.
+    pub fn toggle_sidebar_labels_expanded(&self) {
+        let next = !self.sidebar_labels_expanded.get_untracked();
+        self.sidebar_labels_expanded.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_labels_expanded = next);
+    }
+
+    /// Toggles the `Aliases` collapsible sidebar section.
+    pub fn toggle_sidebar_aliases_expanded(&self) {
+        let next = !self.sidebar_aliases_expanded.get_untracked();
+        self.sidebar_aliases_expanded.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_aliases_expanded = next);
+    }
+
+    /// Toggles the `Workspace` collapsible sidebar section.
+    pub fn toggle_sidebar_workspace_expanded(&self) {
+        let next = !self.sidebar_workspace_expanded.get_untracked();
+        self.sidebar_workspace_expanded.set(next);
+        self.update_and_persist_settings(|s| s.sidebar_workspace_expanded = next);
+    }
+
+    /// Hides or restores an entire custom sidebar section (`Folders`, `Labels`, or `Aliases`).
+    pub fn set_sidebar_section_hidden(&self, section: SidebarCustomSection, hidden: bool) {
+        match section {
+            SidebarCustomSection::Folders => {
+                self.sidebar_folders_hidden.set(hidden);
+                self.update_and_persist_settings(|s| s.sidebar_folders_hidden = hidden);
+            }
+            SidebarCustomSection::Labels => {
+                self.sidebar_labels_hidden.set(hidden);
+                self.update_and_persist_settings(|s| s.sidebar_labels_hidden = hidden);
+            }
+            SidebarCustomSection::Aliases => {
+                self.sidebar_aliases_hidden.set(hidden);
+                self.update_and_persist_settings(|s| s.sidebar_aliases_hidden = hidden);
+            }
+        }
+    }
+
+    /// Returns `true` when any of `Folders`, `Labels`, or `Aliases` is currently hidden.
+    #[must_use]
+    pub fn any_sidebar_section_hidden(&self) -> bool {
+        self.sidebar_folders_hidden.get()
+            || self.sidebar_labels_hidden.get()
+            || self.sidebar_aliases_hidden.get()
+    }
+
+    /// Restores all hidden sidebar sections (`Folders`, `Labels`, and `Aliases`).
+    pub fn unhide_all_sidebar_sections(&self) {
+        batch(|| {
+            self.sidebar_folders_hidden.set(false);
+            self.sidebar_labels_hidden.set(false);
+            self.sidebar_aliases_hidden.set(false);
+        });
+        self.update_and_persist_settings(|s| {
+            s.sidebar_folders_hidden = false;
+            s.sidebar_labels_hidden = false;
+            s.sidebar_aliases_hidden = false;
+        });
+    }
+
+    /// Creates a new color-coded sidebar label if non-empty and unique.
+    pub fn create_label(&self, name: &str, color: SidebarColor) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let exists = self
+            .sidebar_labels
+            .with_untracked(|list| list.iter().any(|l| l.name.eq_ignore_ascii_case(trimmed)));
+        if exists {
+            return;
+        }
+        self.sidebar_labels.update(|list| {
+            list.push(SidebarLabel {
+                name: trimmed.to_owned(),
+                color,
+                hidden: false,
+            });
+        });
+        let snap = self.sidebar_labels.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_labels = snap);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Changes the swatch color of an existing sidebar label.
+    pub fn set_label_color(&self, name: &str, color: SidebarColor) {
+        self.sidebar_labels.update(|list| {
+            for l in list.iter_mut() {
+                if l.name.eq_ignore_ascii_case(name) {
+                    l.color = color;
+                }
+            }
+        });
+        let snap = self.sidebar_labels.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_labels = snap);
+    }
+
+    /// Hides or unhides a single sidebar label.
+    pub fn set_label_hidden(&self, name: &str, hidden: bool) {
+        self.sidebar_labels.update(|list| {
+            for l in list.iter_mut() {
+                if l.name.eq_ignore_ascii_case(name) {
+                    l.hidden = hidden;
+                }
+            }
+        });
+        let snap = self.sidebar_labels.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_labels = snap);
+        if hidden
+            && matches!(
+                self.active_mail_scope.get_untracked(),
+                MailFilterScope::Label(ref cur) if cur.as_ref().eq_ignore_ascii_case(name)
+            )
+        {
+            self.select_sidebar_nav_item(SidebarNavItem::Inbox);
+        }
+    }
+
+    /// Restores every hidden sidebar label.
+    pub fn unhide_all_labels(&self) {
+        self.sidebar_labels.update(|list| {
+            for l in list.iter_mut() {
+                l.hidden = false;
+            }
+        });
+        let snap = self.sidebar_labels.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_labels = snap);
+    }
+
+    /// Deletes a sidebar label and removes it from every tagged conversation.
+    pub fn delete_label(&self, name: &str) {
+        self.sidebar_labels
+            .update(|list| list.retain(|l| !l.name.eq_ignore_ascii_case(name)));
+        self.thread_labels.update(|map| {
+            for tags in map.values_mut() {
+                tags.retain(|t| !t.as_ref().eq_ignore_ascii_case(name));
+            }
+            map.retain(|_, tags| !tags.is_empty());
+        });
+        let labels_snap = self.sidebar_labels.get_untracked();
+        let thread_snap: BTreeMap<String, Vec<String>> = self
+            .thread_labels
+            .get_untracked()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    v.into_iter().map(|s| s.to_string()).collect(),
+                )
+            })
+            .collect();
+        self.update_and_persist_settings(|s| {
+            s.sidebar_labels = labels_snap;
+            s.thread_labels = thread_snap;
+        });
+        if matches!(
+            self.active_mail_scope.get_untracked(),
+            MailFilterScope::Label(ref cur) if cur.as_ref().eq_ignore_ascii_case(name)
+        ) {
+            self.select_sidebar_nav_item(SidebarNavItem::Inbox);
+        } else {
+            self.reload_threads();
+        }
+    }
+
+    /// Filters the Mail workspace to conversations carrying `label`.
+    pub fn select_label(&self, label: &str) {
+        batch(|| {
+            self.active_custom_folder.set(None);
+            self.active_mail_scope
+                .set(MailFilterScope::Label(SharedString::from(label.to_owned())));
+            self.active_section.set(WorkspaceSection::Mail);
+            self.mobile_reader_open.set(false);
+        });
+        self.reload_threads();
+    }
+
+    /// Returns whether `thread_id` currently carries `label`.
+    #[must_use]
+    pub fn thread_has_label(&self, thread_id: &ThreadId, label: &str) -> bool {
+        self.thread_labels.with(|map| {
+            map.get(thread_id)
+                .is_some_and(|tags| tags.iter().any(|t| t.as_ref().eq_ignore_ascii_case(label)))
+        })
+    }
+
+    /// Toggles sidebar `label` on `thread_id` and persists the assignment.
+    pub fn toggle_thread_label(&self, thread_id: &ThreadId, label: &str) {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.thread_labels.update(|map| {
+            let entry = map.entry(thread_id.clone()).or_default();
+            if let Some(pos) = entry
+                .iter()
+                .position(|t| t.as_ref().eq_ignore_ascii_case(trimmed))
+            {
+                entry.remove(pos);
+            } else {
+                entry.push(SharedString::from(trimmed.to_owned()));
+            }
+            if entry.is_empty() {
+                map.remove(thread_id);
+            }
+        });
+        let thread_snap: BTreeMap<String, Vec<String>> = self
+            .thread_labels
+            .get_untracked()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    v.into_iter().map(|s| s.to_string()).collect(),
+                )
+            })
+            .collect();
+        self.update_and_persist_settings(|s| s.thread_labels = thread_snap);
+        self.reload_threads();
+    }
+
+    /// Creates a new email alias if valid/non-empty and unique.
+    pub fn create_alias(&self, address: &str) {
+        let trimmed = address.trim();
+        if trimmed.is_empty() || !trimmed.contains('@') {
+            return;
+        }
+        let exists = self
+            .sidebar_aliases
+            .with_untracked(|list| list.iter().any(|a| a.address.eq_ignore_ascii_case(trimmed)));
+        if exists {
+            return;
+        }
+        self.sidebar_aliases.update(|list| {
+            list.push(SidebarAlias {
+                address: trimmed.to_owned(),
+                hidden: false,
+            });
+        });
+        let snap = self.sidebar_aliases.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_aliases = snap);
+        self.cues.play(CueKind::Commit);
+    }
+
+    /// Hides or unhides a single email alias from the sidebar list.
+    pub fn set_alias_hidden(&self, address: &str, hidden: bool) {
+        self.sidebar_aliases.update(|list| {
+            for a in list.iter_mut() {
+                if a.address.eq_ignore_ascii_case(address) {
+                    a.hidden = hidden;
+                }
+            }
+        });
+        let snap = self.sidebar_aliases.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_aliases = snap);
+        if hidden
+            && matches!(
+                self.active_mail_scope.get_untracked(),
+                MailFilterScope::Alias(ref cur) if cur.as_ref().eq_ignore_ascii_case(address)
+            )
+        {
+            self.select_sidebar_nav_item(SidebarNavItem::Inbox);
+        }
+    }
+
+    /// Restores every hidden email alias in the sidebar.
+    pub fn unhide_all_aliases(&self) {
+        self.sidebar_aliases.update(|list| {
+            for a in list.iter_mut() {
+                a.hidden = false;
+            }
+        });
+        let snap = self.sidebar_aliases.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_aliases = snap);
+    }
+
+    /// Deletes an email alias from the sidebar and persists to settings.
+    pub fn delete_alias(&self, address: &str) {
+        self.sidebar_aliases
+            .update(|list| list.retain(|a| !a.address.eq_ignore_ascii_case(address)));
+        let snap = self.sidebar_aliases.get_untracked();
+        self.update_and_persist_settings(|s| s.sidebar_aliases = snap);
+        if matches!(
+            self.active_mail_scope.get_untracked(),
+            MailFilterScope::Alias(ref cur) if cur.as_ref().eq_ignore_ascii_case(address)
+        ) {
+            self.select_sidebar_nav_item(SidebarNavItem::Inbox);
+        }
+    }
+
+    /// Filters the Mail workspace to conversations matching `address`.
+    pub fn select_alias(&self, address: &str) {
+        batch(|| {
+            self.active_custom_folder.set(None);
+            self.active_mail_scope
+                .set(MailFilterScope::Alias(SharedString::from(
+                    address.to_owned(),
+                )));
+            self.active_section.set(WorkspaceSection::Mail);
+            self.mobile_reader_open.set(false);
+        });
+        self.reload_threads();
+    }
+
+    /// Opens the composer pre-addressed from user alias `address`.
+    pub fn compose_from_alias(&self, address: &str) {
+        let trimmed = address.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.open_composer(ComposerOpenMode::New);
+        self.draft_from.set(trimmed.to_owned());
     }
 
     /// Dismisses the compact keyboard shortcuts coach tip and persists to `settings.toml`.
@@ -6682,14 +7857,39 @@ impl AppStore {
                 }
             }
         });
+        self.custom_folder_colors.update(|map| {
+            if let Some(old_key) = map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(old_trimmed))
+                .cloned()
+                && let Some(c) = map.remove(&old_key)
+            {
+                map.insert(new_trimmed.to_owned(), c);
+            }
+        });
+        self.hidden_custom_folders.update(|list| {
+            for f in list.iter_mut() {
+                if f.eq_ignore_ascii_case(old_trimmed) {
+                    *f = new_trimmed.to_owned();
+                }
+            }
+        });
         let snapshot = self.custom_folders.get_untracked();
-        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        let colors_snap = self.custom_folder_colors.get_untracked();
+        let hidden_snap = self.hidden_custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| {
+            s.custom_folders = snapshot;
+            s.custom_folder_colors = colors_snap;
+            s.hidden_custom_folders = hidden_snap;
+        });
         if self.active_custom_folder.with_untracked(|opt| {
             opt.as_deref()
                 .is_some_and(|f| f.eq_ignore_ascii_case(old_trimmed))
         }) {
-            self.active_custom_folder
-                .set(Some(SharedString::from(new_trimmed.to_owned())));
+            let shared = SharedString::from(new_trimmed.to_owned());
+            self.active_custom_folder.set(Some(shared.clone()));
+            self.active_mail_scope
+                .set(MailFilterScope::CustomFolder(shared));
         }
         let next_shared = SharedString::from(new_trimmed.to_owned());
         self.thread_folders.update(|map| {
@@ -6712,13 +7912,24 @@ impl AppStore {
         }
         self.custom_folders
             .update(|list| list.retain(|f| !f.eq_ignore_ascii_case(trimmed)));
+        self.custom_folder_colors
+            .update(|map| map.retain(|k, _| !k.eq_ignore_ascii_case(trimmed)));
+        self.hidden_custom_folders
+            .update(|list| list.retain(|f| !f.eq_ignore_ascii_case(trimmed)));
         let snapshot = self.custom_folders.get_untracked();
-        self.update_and_persist_settings(|s| s.custom_folders = snapshot);
+        let colors_snap = self.custom_folder_colors.get_untracked();
+        let hidden_snap = self.hidden_custom_folders.get_untracked();
+        self.update_and_persist_settings(|s| {
+            s.custom_folders = snapshot;
+            s.custom_folder_colors = colors_snap;
+            s.hidden_custom_folders = hidden_snap;
+        });
         if self.active_custom_folder.with_untracked(|opt| {
             opt.as_deref()
                 .is_some_and(|f| f.eq_ignore_ascii_case(trimmed))
         }) {
             self.active_custom_folder.set(None);
+            self.active_mail_scope.set(MailFilterScope::Mailbox);
         }
         self.thread_folders
             .update(|map| map.retain(|_, v| !v.as_ref().eq_ignore_ascii_case(trimmed)));
@@ -6946,6 +8157,9 @@ impl AppStore {
                     let snooze_label = snoozed_map.get(&s.thread_id).cloned();
                     let is_snoozed = snooze_label.is_some();
                     let folder_label = folder_map.get(&s.thread_id).cloned();
+                    let labels = self
+                        .thread_labels
+                        .with_untracked(|map| map.get(&s.thread_id).cloned().unwrap_or_default());
                     let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
                     ThreadRow {
                         thread_id: s.thread_id,
@@ -6967,6 +8181,7 @@ impl AppStore {
                         is_snoozed,
                         snooze_label,
                         folder_label,
+                        labels,
                         avatar_seed,
                     }
                 })
@@ -8119,6 +9334,19 @@ mod tests {
             avatar_seed_for("alice@example.org", "Alice"),
             avatar_seed_for("bob@example.org", "Bob")
         );
+    }
+
+    #[test]
+    fn normalize_sidebar_groups_deduplicates_and_fills_missing_items() {
+        let (primary, more) = normalize_sidebar_groups(
+            &["starred".to_owned(), "inbox".to_owned(), "inbox".to_owned()],
+            &["starred".to_owned(), "contacts".to_owned()],
+        );
+        assert_eq!(primary[0], SidebarNavItem::Starred);
+        assert_eq!(primary[1], SidebarNavItem::Inbox);
+        assert!(more.contains(&SidebarNavItem::Contacts));
+        assert!(!more.contains(&SidebarNavItem::Starred));
+        assert_eq!(primary.len() + more.len(), SidebarNavItem::ALL.len());
     }
 
     #[test]
