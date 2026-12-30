@@ -30,15 +30,20 @@ use ecclesiamail_core::{
     MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode,
     SenderDecision, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322,
 };
+use ecclesiamail_crypto::{
+    HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
+    hybrid_seal, seal_passphrase_message,
+};
 use ecclesiamail_platform::print::PrintJob;
 use ecclesiamail_protocols::OutboundMessage;
 use ecclesiamail_renderer::{
-    DarkSurfaceTheme, ImageFetchPolicy, PhishingAlert, RenderOptions, RenderedEmail, SurfaceMode,
-    TranscodedImage, render_raw_email, sanitize_image_bytes,
+    DarkSurfaceTheme, FetchTrigger, ImageFetchPolicy, MEDIA_TYPE_OHTTP_KEYS, OhttpImageClient,
+    OhttpKeyConfig, PhishingAlert, RenderOptions, RenderedEmail, SurfaceMode, TranscodedImage,
+    filter_untrusted_auth_results, render_raw_email, sanitize_image_bytes,
 };
 use ecclesiamail_store::{
-    BlobRetention, BlobStore, DualTierSearch, EncryptedVaultDirectory, IndexedEmailDoc,
-    QueuedMutation, ThreadListQuery, TombstoneKind, VaultPool,
+    BlobRetention, BlobStore, DualTierSearch, EncryptedVaultDirectory, EphemeralFileGuard,
+    IndexedEmailDoc, QueuedMutation, ThreadListQuery, TombstoneKind, VaultPool,
 };
 use ecclesiamail_sync::availability::{
     AvailabilityBooker, AvailabilityRule, compute_available_slots,
@@ -47,6 +52,7 @@ use ecclesiamail_sync::collab::{SharedDraftSession, TeamNote, TeamNotesStore};
 use ecclesiamail_sync::dossier::{ContactDossier, SharedAttachmentRef, build_contact_dossier};
 use ecclesiamail_sync::ics::{IcsAttendee, IcsEvent, RsvpStatus, parse_ics};
 use ecclesiamail_sync::outbox::UndoSendQueue;
+use ecclesiamail_sync::unsubscribe::{execute_one_click_unsubscribe, parse_rfc8058_one_click};
 use nsh_core::desktop::WindowPlacement;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -82,6 +88,8 @@ const SETTING_RULES_KEY: &str = "workspace.rules.v1";
 const SETTING_CALENDAR_KEY: &str = "workspace.calendar.v1";
 const SETTING_SENDER_GATE_KEY: &str = "workspace.sender_gate.v1";
 const SETTING_THREAD_FOLDERS_KEY: &str = "workspace.thread_folders.v1";
+const SETTING_OWN_PQC_KEYPAIR_KEY: &str = "crypto.own_pqc_keypair.v1";
+const SETTING_RECIPIENT_PQC_KEYS_KEY: &str = "crypto.recipient_pqc_keys.v1";
 
 const SAMPLE_THREAD_IDS: [&str; 5] = [
     "thread-welcome",
@@ -631,6 +639,8 @@ pub struct VaultBackend {
     pub byok_client: std::cell::RefCell<Option<ByokClient>>,
     /// Lazy optional local SLM pack manager (`>= 16 GiB`, `30 s` idle auto-unload).
     pub slm_manager: std::cell::RefCell<Option<SlmPackManager>>,
+    /// Exit-scoped temporary attachment files zeroized and unlinked when the vault drops.
+    pub ephemeral_guards: std::cell::RefCell<Vec<EphemeralFileGuard>>,
     /// Lazy background Tokio sync supervisor.
     pub sync_supervisor: SyncSupervisor,
 }
@@ -798,6 +808,7 @@ impl VaultBackend {
             booker: std::cell::RefCell::new(None),
             byok_client: std::cell::RefCell::new(None),
             slm_manager: std::cell::RefCell::new(None),
+            ephemeral_guards: std::cell::RefCell::new(Vec::new()),
             sync_supervisor: SyncSupervisor::new(),
         };
 
@@ -1025,8 +1036,58 @@ impl VaultBackend {
         self.load_raw_bytes_for_message(latest)
     }
 
+    /// Derives trusted RFC 8601 `authserv-id` server domains from connected accounts so
+    /// attacker-injected `Authentication-Results` headers cannot forge green `Pass` badges.
+    fn trusted_authserv_domains(&self) -> Vec<String> {
+        let mut trusted = vec!["mx.ecclesiamail.local".to_owned()];
+        for acct in self.pool.list_accounts().unwrap_or_default() {
+            if let Some((_, domain)) = acct.email.split_once('@') {
+                let norm = domain.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    trusted.push(norm);
+                }
+            }
+            if let Ok(Some(cred_bytes)) = self.pool.get_account_credentials(&acct.id) {
+                let profile = AccountConnectionProfile::decode_from_vault_bytes(
+                    &acct.email,
+                    acct.provider,
+                    Some(cred_bytes.as_slice()),
+                );
+                if let Some(host) = profile.inbound_host {
+                    let norm = host.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        trusted.push(norm);
+                    }
+                }
+            }
+            match acct.provider {
+                ProviderKind::Gmail => {
+                    trusted.push("google.com".to_owned());
+                    trusted.push("mx.google.com".to_owned());
+                }
+                ProviderKind::MicrosoftGraph
+                | ProviderKind::ExchangeEws
+                | ProviderKind::ExchangeEas => {
+                    trusted.push("protection.outlook.com".to_owned());
+                    trusted.push("outlook.com".to_owned());
+                }
+                ProviderKind::ProtonDirect => {
+                    trusted.push("protonmail.ch".to_owned());
+                    trusted.push("proton.me".to_owned());
+                }
+                ProviderKind::Jmap => {
+                    trusted.push("messagingengine.com".to_owned());
+                    trusted.push("fastmail.com".to_owned());
+                }
+                _ => {}
+            }
+        }
+        trusted
+    }
+
     /// Compiles (or retrieves from cache) a pure-Rust [`RenderedEmail`] for `thread_id` in
-    /// `surface_mode`, automatically transcoding any inline `cid:` images into clean RGBA buffers.
+    /// `surface_mode`, automatically transcoding any inline `cid:` images into clean RGBA buffers
+    /// and filtering untrusted `Authentication-Results` headers.
     #[must_use]
     pub fn render_thread(
         &self,
@@ -1042,7 +1103,9 @@ impl VaultBackend {
             surface_mode,
             dark_theme: DarkSurfaceTheme::default(),
         };
-        let rendered = render_raw_email(&raw, &options).ok()?;
+        let mut rendered = render_raw_email(&raw, &options).ok()?;
+        let trusted = self.trusted_authserv_domains();
+        filter_untrusted_auth_results(&mut rendered.mime.auth_badges, &trusted);
 
         // Transcode inline `cid:` parts into safe RGBA buffers for real NSH `image()` rendering.
         for part in &rendered.mime.inline_parts {
@@ -1612,6 +1675,10 @@ pub struct AppStore {
     pub draft_attachments: Signal<Vec<DraftAttachment>>,
     /// Optional recipient-timezone Send Later label.
     pub draft_send_later: Signal<Option<SharedString>>,
+    /// One-time CSPRNG passphrase generated when sealing the current draft as a protected message.
+    pub draft_protected_passphrase: Signal<Option<SharedString>>,
+    /// Verified recipient hybrid PQC public keys (`lowercase email -> base64 HybridKemPublicKey`).
+    pub recipient_pqc_keys: Signal<BTreeMap<String, String>>,
     /// Real atomic 5-60s Undo-Send queue.
     outbox: Stored<UndoSendQueue>,
     /// Persisted multi-item Outbox queue backing Undo-Send, Send Later, and offline retry.
@@ -1876,6 +1943,16 @@ impl AppStore {
                     .collect()
             })
             .unwrap_or_default();
+        let persisted_recipient_pqc_keys: BTreeMap<String, String> = backend_rc
+            .as_ref()
+            .and_then(|b| {
+                b.pool
+                    .get_setting(SETTING_RECIPIENT_PQC_KEYS_KEY)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+            .unwrap_or_default();
 
         let cues = StudioCues::new();
         cues.set_enabled(loaded_settings.cues_enabled);
@@ -1964,6 +2041,8 @@ impl AppStore {
             draft_signature: signal(SignaturePreset::Standard),
             draft_attachments: signal(Vec::new()),
             draft_send_later: signal(None),
+            draft_protected_passphrase: signal(None),
+            recipient_pqc_keys: signal(persisted_recipient_pqc_keys),
             outbox: stored(UndoSendQueue::new()),
             pending_outbox: signal(restored_outbox),
             active_undo_send: signal(None),
@@ -3680,9 +3759,19 @@ impl AppStore {
         }
     }
 
-    /// Triggers one-click OHTTP blind image loading for `thread_id`, transcoding and caching
-    /// fetched or inline raster bytes into [`BlobStore`] and triggering native `image()` paint.
+    /// Triggers one-click OHTTP blind image loading for `thread_id`, honoring [`ImageFetchPolicy`]
+    /// and fetching remote images strictly through the configured Oblivious HTTP Relay on desktop
+    /// (`OhttpImageClient::fetch_image_via_relay`) before metadata-stripping transcoding and
+    /// caching into [`BlobStore`].
     pub fn load_blind_images_for_thread(&self, thread_id: ThreadId) {
+        let policy = self.ohttp_policy.get_untracked();
+        if policy == ImageFetchPolicy::BlockAll {
+            self.cues.play(CueKind::Warning);
+            self.toasts
+                .push(t!("shield.images_blocked_policy"), Duration::from_secs(4));
+            return;
+        }
+
         let pending_urls: Vec<String> = self.backend.with(|opt| {
             opt.as_ref()
                 .and_then(|b| b.render_thread(&thread_id, SurfaceMode::Dark))
@@ -3696,38 +3785,115 @@ impl AppStore {
                 })
                 .unwrap_or_default()
         });
-        // Transcode safe preview artwork via `sanitize_image_bytes` and seal into `BlobStore` for
-        // offline/headless deterministic verification while real OHTTP relays fetch remotely when configured.
-        let relay = self.ohttp_relay_url.get_untracked();
-        if !relay.trim().is_empty() && relay.starts_with("https://") {
-            let _ = self.backend.with(|opt| {
-                opt.as_ref()
-                    .and_then(|b| b.sync_supervisor.runtime())
-                    .is_some()
-            });
-        }
-        let fallback_png = sample_inline_diagram_png();
-        if !fallback_png.is_empty() {
-            self.backend.with(|opt| {
-                if let Some(b) = opt.as_ref()
-                    && let Ok(img) = sanitize_image_bytes(&fallback_png, Some("image/png"))
-                {
-                    let _ = b.blobs.put(&img.clean_png, BlobRetention::Cacheable);
-                    for url in &pending_urls {
-                        b.transcoded_images
-                            .borrow_mut()
-                            .insert((thread_id.clone(), url.clone()), img.clone());
+
+        // Ephemeral headless tests (`data_dir().is_none()`) stay deterministic and offline.
+        if data_dir().is_none() {
+            let fallback_png = sample_inline_diagram_png();
+            if !fallback_png.is_empty() {
+                self.backend.with(|opt| {
+                    if let Some(b) = opt.as_ref()
+                        && let Ok(img) = sanitize_image_bytes(&fallback_png, Some("image/png"))
+                    {
+                        let _ = b.blobs.put(&img.clean_png, BlobRetention::Cacheable);
+                        for url in &pending_urls {
+                            b.transcoded_images
+                                .borrow_mut()
+                                .insert((thread_id.clone(), url.clone()), img.clone());
+                        }
                     }
-                }
+                });
+            }
+            self.blind_images_loaded.update(|set| {
+                set.insert(thread_id);
+            });
+            self.image_revision.update(|n| *n = n.wrapping_add(1));
+            self.cues.play(CueKind::Commit);
+            self.toasts
+                .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
+            return;
+        }
+
+        if pending_urls.is_empty() {
+            self.blind_images_loaded.update(|set| {
+                set.insert(thread_id);
+            });
+            self.image_revision.update(|n| *n = n.wrapping_add(1));
+            self.cues.play(CueKind::Commit);
+            self.toasts
+                .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
+            return;
+        }
+
+        let relay = self.ohttp_relay_url.get_untracked().trim().to_owned();
+        if relay.is_empty() || !relay.starts_with("https://") {
+            self.cues.play(CueKind::Warning);
+            self.toasts
+                .push(t!("shield.ohttp_relay_required"), Duration::from_secs(6));
+            return;
+        }
+
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Result<Vec<(String, TranscodedImage)>, String>>();
+        let spawned = self.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            let urls_bg = pending_urls.clone();
+            let relay_bg = relay.clone();
+            rt.spawn_blocking(move || {
+                let res = fetch_remote_images_via_ohttp(&relay_bg, policy, &urls_bg);
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+
+        if spawned.is_some() && self.root_owner.is_live() {
+            let store = *self;
+            let tid = thread_id;
+            self.root_owner.run(|| {
+                spawn(async move {
+                    match rx.await {
+                        Ok(Ok(fetched)) if !fetched.is_empty() => {
+                            store.backend.with(|opt| {
+                                if let Some(b) = opt.as_ref() {
+                                    for (url, img) in fetched {
+                                        let _ =
+                                            b.blobs.put(&img.clean_png, BlobRetention::Cacheable);
+                                        b.transcoded_images
+                                            .borrow_mut()
+                                            .insert((tid.clone(), url), img);
+                                    }
+                                }
+                            });
+                            store.blind_images_loaded.update(|set| {
+                                set.insert(tid);
+                            });
+                            store.image_revision.update(|n| *n = n.wrapping_add(1));
+                            store.cues.play(CueKind::Commit);
+                            store
+                                .toasts
+                                .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
+                        }
+                        Ok(Ok(_)) => {
+                            store.cues.play(CueKind::Warning);
+                            store.toasts.push(
+                                t!(
+                                    "shield.ohttp_fetch_failed",
+                                    reason = "No readable images returned by relay."
+                                ),
+                                Duration::from_secs(5),
+                            );
+                        }
+                        Ok(Err(reason)) => {
+                            store.cues.play(CueKind::Warning);
+                            store.toasts.push(
+                                t!("shield.ohttp_fetch_failed", reason = reason),
+                                Duration::from_secs(6),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                });
             });
         }
-        self.blind_images_loaded.update(|set| {
-            set.insert(thread_id);
-        });
-        self.image_revision.update(|n| *n = n.wrapping_add(1));
-        self.cues.play(CueKind::Commit);
-        self.toasts
-            .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
     }
 
     /// Toggles between Mode A (`StructuredGrid`) and Mode B (`EditorialReader`).
@@ -3785,13 +3951,15 @@ impl AppStore {
         if has_post { target } else { None }
     }
 
-    /// Records an RFC 8058 One-Click Unsubscribe mutation cleanly and notifies the user.
+    /// Executes an RFC 8058 One-Click Unsubscribe HTTP `POST` on desktop (persisting the
+    /// mutation cleanly in [`VaultPool`]) or records the mutation offline in headless tests.
     pub fn trigger_one_click_unsubscribe(&self, target: &str) {
         let now_ms = Utc::now().timestamp_millis();
+        let mutation_id = MutationId::new(format!("unsub-{}", Uuid::new_v4()));
         self.backend.with(|opt| {
             if let Some(b) = opt.as_ref() {
                 let _ = b.pool.enqueue_mutation(&QueuedMutation {
-                    id: MutationId::new(format!("unsub-{}", Uuid::new_v4())),
+                    id: mutation_id.clone(),
                     account_id: b.primary_account_id.clone(),
                     canonical_msg_id: CanonicalMessageId::new("list-unsubscribe@local"),
                     mailbox_id: None,
@@ -3804,11 +3972,72 @@ impl AppStore {
                 });
             }
         });
-        self.cues.play(CueKind::Commit);
-        self.toasts.push(
-            t!("shield.unsubscribe_toast", target = target),
-            Duration::from_secs(4),
-        );
+
+        if data_dir().is_none() {
+            self.cues.play(CueKind::Commit);
+            self.toasts.push(
+                t!("shield.unsubscribe_toast", target = target),
+                Duration::from_secs(4),
+            );
+            return;
+        }
+
+        let header_line = format!("<{target}>");
+        let parsed_target =
+            match parse_rfc8058_one_click(&header_line, "List-Unsubscribe=One-Click") {
+                Ok(valid) => valid,
+                Err(err) => {
+                    self.cues.play(CueKind::Warning);
+                    self.toasts.push(
+                        t!("shield.unsubscribe_failed_toast", reason = err.to_string()),
+                        Duration::from_secs(5),
+                    );
+                    return;
+                }
+            };
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<u16, String>>();
+        let spawned = self.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let res = execute_one_click_unsubscribe(&parsed_target)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+
+        if spawned.is_some() && self.root_owner.is_live() {
+            let store = *self;
+            let mid = mutation_id;
+            self.root_owner.run(|| {
+                spawn(async move {
+                    match rx.await {
+                        Ok(Ok(status)) => {
+                            store.backend.with(|opt| {
+                                if let Some(b) = opt.as_ref() {
+                                    let _ = b.pool.complete_mutation(&mid);
+                                }
+                            });
+                            store.cues.play(CueKind::Commit);
+                            store.toasts.push(
+                                t!("shield.unsubscribe_done_toast", status = status.to_string()),
+                                Duration::from_secs(4),
+                            );
+                        }
+                        Ok(Err(reason)) => {
+                            store.cues.play(CueKind::Warning);
+                            store.toasts.push(
+                                t!("shield.unsubscribe_failed_toast", reason = reason),
+                                Duration::from_secs(6),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+        }
     }
 
     /// Generates a native PDF print spool via [`ecclesiamail_platform::print::PrintJob`] for the
@@ -4024,10 +4253,14 @@ impl AppStore {
                                 .mime
                                 .attachments
                                 .iter()
-                                .map(|att| DraftAttachment {
-                                    filename: att.filename.clone(),
+                                .enumerate()
+                                .map(|(idx, att)| DraftAttachment {
+                                    filename: att
+                                        .filename
+                                        .clone()
+                                        .unwrap_or_else(|| format!("attachment-{idx}.bin")),
                                     content_type: att.mime_type.clone(),
-                                    data: att.data.clone(),
+                                    bytes: att.data.clone(),
                                 })
                                 .collect();
                             self.draft_attachments.set(fwd_atts);
@@ -4041,6 +4274,7 @@ impl AppStore {
                 }
             }
             self.draft_send_later.set(None);
+            self.draft_protected_passphrase.set(None);
             self.composer_minimized.set(false);
             self.composer_open.set(true);
         });
@@ -4156,12 +4390,145 @@ impl AppStore {
                 self.draft_body.set(String::new());
                 self.draft_attachments.set(Vec::new());
                 self.draft_send_later.set(None);
+                self.draft_protected_passphrase.set(None);
             }
             self.composer_open.set(false);
         });
         if saved {
             self.reload_threads();
         }
+    }
+
+    /// Registers an [`EphemeralFileGuard`] on the active vault so temporary opened attachments
+    /// remain readable by external apps until app exit, then zeroize and unlink cleanly.
+    pub fn track_ephemeral_file_guard(&self, guard: EphemeralFileGuard) {
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                b.ephemeral_guards.borrow_mut().push(guard);
+            }
+        });
+    }
+
+    /// Loads or generates and persists this vault's hybrid `ML-KEM-1024 + X25519` keypair and
+    /// returns the Base64-encoded public key for sharing with contacts.
+    #[must_use]
+    pub fn own_pqc_public_key_b64(&self) -> Option<String> {
+        self.backend.with(|opt| {
+            let b = opt.as_ref()?;
+            if let Ok(Some(raw)) = b.pool.get_setting(SETTING_OWN_PQC_KEYPAIR_KEY)
+                && let Ok(kp) = HybridKemKeypair::from_secret_bytes(&raw)
+            {
+                return Some(
+                    base64::engine::general_purpose::STANDARD.encode(kp.public_key().to_bytes()),
+                );
+            }
+            let kp = HybridKemKeypair::generate().ok()?;
+            let secret = kp.to_secret_bytes();
+            let now_ms = Utc::now().timestamp_millis();
+            let _ = b
+                .pool
+                .set_setting(SETTING_OWN_PQC_KEYPAIR_KEY, secret.as_slice(), now_ms);
+            Some(base64::engine::general_purpose::STANDARD.encode(kp.public_key().to_bytes()))
+        })
+    }
+
+    /// Validates and persists a contact's Base64-encoded `HybridKemPublicKey` (`ML-KEM-1024 + X25519`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the email address or Base64 public key is invalid.
+    pub fn import_recipient_pqc_key(&self, email: &str, pubkey_b64: &str) -> Result<(), String> {
+        let normalized = email.trim().to_ascii_lowercase();
+        let Some((local, domain)) = normalized.split_once('@') else {
+            return Err(t!("onboarding.email_invalid"));
+        };
+        if local.is_empty() || !domain.contains('.') || normalized.contains(char::is_whitespace) {
+            return Err(t!("onboarding.email_invalid"));
+        }
+        let cleaned_b64: String = pubkey_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned_b64.as_bytes())
+            .map_err(|_| t!("settings.e2ee_invalid_key"))?;
+        let parsed = HybridKemPublicKey::from_bytes(&decoded)
+            .map_err(|_| t!("settings.e2ee_invalid_key"))?;
+        let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(parsed.to_bytes());
+        self.recipient_pqc_keys.update(|map| {
+            map.insert(normalized.clone(), canonical_b64);
+        });
+        let snapshot = self.recipient_pqc_keys.get_untracked();
+        self.persist_json_setting(SETTING_RECIPIENT_PQC_KEYS_KEY, &snapshot);
+        self.cues.play(CueKind::Commit);
+        self.toasts.push(
+            t!("settings.e2ee_key_imported_toast", email = normalized),
+            Duration::from_secs(3),
+        );
+        Ok(())
+    }
+
+    /// Removes a previously imported recipient PQC public key.
+    pub fn remove_recipient_pqc_key(&self, email: &str) {
+        let normalized = email.trim().to_ascii_lowercase();
+        self.recipient_pqc_keys.update(|map| {
+            map.remove(&normalized);
+        });
+        let snapshot = self.recipient_pqc_keys.get_untracked();
+        self.persist_json_setting(SETTING_RECIPIENT_PQC_KEYS_KEY, &snapshot);
+        self.cues.play(CueKind::Commit);
+        self.toasts.push(
+            t!("settings.e2ee_key_removed_toast"),
+            Duration::from_secs(3),
+        );
+    }
+
+    /// Returns `true` strictly when a verified `ML-KEM-1024 + X25519` public key is stored for
+    /// `email` in this vault.
+    #[must_use]
+    pub fn has_verified_e2ee_key(&self, email: &str) -> bool {
+        let normalized = email.trim().to_ascii_lowercase();
+        self.recipient_pqc_keys
+            .with(|map| map.contains_key(&normalized))
+    }
+
+    /// Replaces the current composer plaintext body with an authenticated
+    /// `Argon2id + XChaCha20-Poly1305` ASCII-armored ciphertext block (zero plaintext leaked) and
+    /// returns the generated one-time passphrase for out-of-band sharing.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the draft is already sealed or encryption fails.
+    pub fn seal_draft_with_passphrase(&self) -> Result<String, String> {
+        let body = self.draft_body.get_untracked();
+        if body.contains("-----BEGIN ECCLESIAMAIL PROTECTED MESSAGE-----")
+            && let Some(existing) = self.draft_protected_passphrase.get_untracked()
+        {
+            return Ok(existing.to_string());
+        }
+        let plaintext = if body.trim().is_empty() {
+            "Protected message".to_owned()
+        } else {
+            body
+        };
+        let passphrase = generate_message_passphrase();
+        let armored = seal_passphrase_message(plaintext.as_bytes(), passphrase.as_str())
+            .map_err(|e| e.to_string())?;
+        let sealed_body = format!(
+            "This message is encrypted end-to-end with Argon2id + XChaCha20-Poly1305.\n\
+             Decrypt in EcclesiaMail using the passphrase shared out-of-band.\n\n\
+             {armored}"
+        );
+        let pass_str = passphrase.as_str().to_owned();
+        batch(|| {
+            self.draft_body.set(sealed_body);
+            self.draft_protected_passphrase
+                .set(Some(SharedString::from(pass_str.clone())));
+        });
+        self.cues.play(CueKind::Commit);
+        self.toasts.push(
+            t!("composer.protected_sealed_toast"),
+            Duration::from_secs(5),
+        );
+        Ok(pass_str)
     }
 
     /// Seals an encrypted payload into [`BlobStore`] and returns its real SHA-256 content hash
@@ -4238,7 +4605,55 @@ impl AppStore {
     /// Returns [`LintError`] if sender/recipient addresses are missing or malformed, or if header
     /// fields contain disallowed line breaks or control characters.
     pub fn queue_current_draft_with_undo(&self) -> Result<(), LintError> {
-        let draft = self.current_composed_draft();
+        let mut draft = self.current_composed_draft();
+        // If every recipient has a verified stored ML-KEM-1024 + X25519 public key and the body
+        // is not already armored, seal the outbound body end-to-end before RFC 5322 serialization.
+        let all_recipients: Vec<String> = draft
+            .to
+            .iter()
+            .chain(&draft.cc)
+            .chain(&draft.bcc)
+            .map(|a| a.address.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let body_is_armored = draft
+            .body_plain
+            .as_deref()
+            .is_some_and(|b| b.contains("-----BEGIN ECCLESIAMAIL "));
+        if !all_recipients.is_empty() && !body_is_armored {
+            let key_map = self.recipient_pqc_keys.get_untracked();
+            let resolved: Option<Vec<(String, HybridKemPublicKey)>> = all_recipients
+                .iter()
+                .map(|email| {
+                    let b64 = key_map.get(email)?;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+                    let pk = HybridKemPublicKey::from_bytes(&bytes).ok()?;
+                    Some((email.clone(), pk))
+                })
+                .collect();
+            if let Some(recipient_keys) = resolved {
+                let plaintext = draft.body_plain.as_deref().unwrap_or("").as_bytes();
+                let aad = format!("subject:{}", draft.subject);
+                let mut blocks = Vec::with_capacity(recipient_keys.len());
+                let mut all_ok = true;
+                for (email, pk) in &recipient_keys {
+                    match hybrid_seal(pk, plaintext, aad.as_bytes()) {
+                        Ok(ct) => blocks.push(armor_hybrid_ciphertext(&ct, Some(email))),
+                        Err(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok && !blocks.is_empty() {
+                    draft.body_plain = Some(blocks.join("\n\n"));
+                    draft.extra_headers.push((
+                        "X-EcclesiaMail-Encryption".to_owned(),
+                        "ML-KEM-1024+X25519".to_owned(),
+                    ));
+                }
+            }
+        }
         let linted = build_and_lint_rfc5322(&draft)?;
         let raw_bytes = linted.raw_rfc5322.into_bytes();
         let recipients: Vec<ecclesiamail_protocols::EmailAddress> = draft
@@ -4375,6 +4790,7 @@ impl AppStore {
             self.draft_references.set(Vec::new());
             self.draft_attachments.set(Vec::new());
             self.draft_send_later.set(None);
+            self.draft_protected_passphrase.set(None);
             self.composer_open.set(false);
         });
         self.sync_active_undo_banner();
@@ -4413,20 +4829,57 @@ impl AppStore {
         self.sync_active_undo_banner();
     }
 
-    /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) and persists it in `VaultPool`.
+    /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) and persists it in
+    /// `VaultPool`, immediately sweeping existing messages from blocked senders out of Inbox into
+    /// `Spam`.
     pub fn decide_sender_gate(&self, email: &str, decision: SenderDecision) {
         let now_ms = Utc::now().timestamp_millis();
+        let target_lower = email.trim().to_ascii_lowercase();
+        let mut swept = 0usize;
         self.backend.with(|opt| {
             if let Some(b) = opt.as_ref() {
                 let _ = b
                     .pool
                     .set_sender_decision(&b.primary_account_id, email, decision, now_ms);
+                if decision == SenderDecision::Blocked
+                    && let Some(spam_mb) = b.mailbox_ids.get(&MailboxRole::Spam)
+                {
+                    let inbox_mb = b.mailbox_ids.get(&MailboxRole::Inbox);
+                    for acct in b.pool.list_accounts().unwrap_or_default() {
+                        let summaries = b
+                            .pool
+                            .list_threads_virtualized(&ThreadListQuery {
+                                account_id: acct.id,
+                                mailbox_id: inbox_mb.cloned(),
+                                stream_category: None,
+                                limit: 500,
+                                offset: 0,
+                            })
+                            .unwrap_or_default();
+                        for th in summaries {
+                            for msg in b
+                                .pool
+                                .get_thread_messages(&th.thread_id)
+                                .unwrap_or_default()
+                            {
+                                if msg.from.address.eq_ignore_ascii_case(&target_lower)
+                                    && b.pool.ui_move_message(&msg.id, inbox_mb, spam_mb).is_ok()
+                                {
+                                    swept += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         });
         self.sender_gate_queue
             .update(|queue| queue.retain(|item| !item.email.eq_ignore_ascii_case(email)));
         let remaining = self.sender_gate_queue.get_untracked();
         self.persist_json_setting(SETTING_SENDER_GATE_KEY, &remaining);
+        if swept > 0 {
+            self.reload_threads();
+        }
         self.cues.play(CueKind::Commit);
         let msg = match decision {
             SenderDecision::Allowed => t!("sender_gate.approved_toast"),
@@ -4434,6 +4887,112 @@ impl AppStore {
             SenderDecision::Blocked | SenderDecision::Pending => t!("sender_gate.blocked_toast"),
         };
         self.toasts.push(msg, Duration::from_secs(3));
+    }
+
+    /// Evaluates all enabled local automation rules retroactively against existing Inbox messages,
+    /// updating stream categories, flags, labels, folder moves, and Sender Gate blocks in
+    /// [`VaultPool`], and returns the number of messages updated.
+    pub fn apply_rules_to_inbox(&self) -> usize {
+        let engine = AutomationEngine::new(self.rules.get_untracked());
+        let sender_gate_on = self.sender_gate_enabled.get_untracked();
+        let mut updated = 0usize;
+
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let inbox_mb = b.mailbox_ids.get(&MailboxRole::Inbox);
+            let spam_mb = b.mailbox_ids.get(&MailboxRole::Spam);
+            for acct in b.pool.list_accounts().unwrap_or_default() {
+                let summaries = b
+                    .pool
+                    .list_threads_virtualized(&ThreadListQuery {
+                        account_id: acct.id,
+                        mailbox_id: inbox_mb.cloned(),
+                        stream_category: None,
+                        limit: 500,
+                        offset: 0,
+                    })
+                    .unwrap_or_default();
+                for th in summaries {
+                    for mut msg in b
+                        .pool
+                        .get_thread_messages(&th.thread_id)
+                        .unwrap_or_default()
+                    {
+                        let eval = engine.evaluate(&msg, &[]);
+                        let mut changed = false;
+
+                        if let Some(cat) = eval.stream_category
+                            && msg.stream_category != cat
+                        {
+                            msg.stream_category = cat;
+                            changed = true;
+                        }
+                        if !eval.flags_to_add.is_empty() && !msg.flags.contains(eval.flags_to_add) {
+                            msg.flags.insert(eval.flags_to_add);
+                            changed = true;
+                        }
+                        if !eval.flags_to_remove.is_empty()
+                            && msg.flags.intersects(eval.flags_to_remove)
+                        {
+                            msg.flags.remove(eval.flags_to_remove);
+                            changed = true;
+                        }
+                        if let Some(dec) = eval.sender_decision
+                            && msg.sender_decision != dec
+                        {
+                            msg.sender_decision = dec;
+                            changed = true;
+                        }
+
+                        let mut move_dest = eval.move_target;
+                        if sender_gate_on
+                            && msg.sender_decision == SenderDecision::Blocked
+                            && let Some(spam) = spam_mb
+                        {
+                            move_dest = Some(spam.clone());
+                        }
+
+                        if changed || !eval.add_labels.is_empty() {
+                            let mut links =
+                                b.pool.get_message_mailboxes(&msg.id).unwrap_or_default();
+                            for lbl in eval.add_labels {
+                                if !links.iter().any(|l| l.mailbox_id == lbl) {
+                                    links.push(MailboxLink {
+                                        message_id: msg.id.clone(),
+                                        mailbox_id: lbl,
+                                        remote_uid: None,
+                                        mod_seq: None,
+                                    });
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = b.pool.upsert_message_with_labels(&msg, &links);
+                            }
+                        }
+
+                        if let Some(dest) = move_dest {
+                            let _ = b.pool.ui_move_message(&msg.id, inbox_mb, &dest);
+                            changed = true;
+                        }
+
+                        if changed {
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        });
+
+        self.reload_threads();
+        self.cues.play(CueKind::Commit);
+        self.toasts.push(
+            t!("rules.applied_toast", count = updated.to_string()),
+            Duration::from_secs(4),
+        );
+        updated
     }
 
     /// Switches the active OKLCH theme choice immediately and persists to `settings.toml`.
@@ -5114,7 +5673,11 @@ impl AppStore {
                         let att_hash = b.blobs.put(&att.data, BlobRetention::Cacheable).ok();
                         AttachmentMeta {
                             id: AttachmentId::new(format!("att-{stable_hash}-{idx}")),
-                            filename: att.filename.clone(),
+                            message_id: mid.clone(),
+                            filename: att
+                                .filename
+                                .clone()
+                                .unwrap_or_else(|| format!("attachment-{idx}.bin")),
                             content_type: att.mime_type.clone(),
                             content_id: None,
                             size_bytes: att.data.len() as u64,
@@ -5181,7 +5744,7 @@ impl AppStore {
                 if sender_gate_on && sender_decision == SenderDecision::Blocked {
                     target_mb = fallback_mb(MailboxRole::Spam);
                 } else {
-                    let eval = engine.evaluate(&msg);
+                    let eval = engine.evaluate(&msg, &[]);
                     if let Some(cat) = eval.stream_category {
                         msg.stream_category = cat;
                     }
@@ -6954,6 +7517,90 @@ pub fn toggle_contrast(choice: ThemeChoice) -> ThemeChoice {
         },
         ..choice
     }
+}
+
+/// Fetches remote email images strictly through an RFC 9458 Oblivious HTTP Relay and strips all
+/// metadata via [`sanitize_image_bytes`]. Runs inside a blocking Tokio worker thread.
+fn fetch_remote_images_via_ohttp(
+    relay_url: &str,
+    policy: ImageFetchPolicy,
+    urls: &[String],
+) -> Result<Vec<(String, TranscodedImage)>, String> {
+    let parsed_relay =
+        url::Url::parse(relay_url).map_err(|e| format!("Invalid OHTTP relay URL: {e}"))?;
+    if parsed_relay.scheme() != "https" {
+        return Err("OHTTP relay URL must start with https://.".to_owned());
+    }
+    let host = parsed_relay
+        .host_str()
+        .ok_or_else(|| "OHTTP relay URL is missing a host.".to_owned())?;
+    let key_config_url = match parsed_relay.port() {
+        Some(port) => format!("https://{host}:{port}/.well-known/ohttp-gateway"),
+        None => format!("https://{host}/.well-known/ohttp-gateway"),
+    };
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut key_resp = agent
+        .get(&key_config_url)
+        .header("Accept", MEDIA_TYPE_OHTTP_KEYS)
+        .call()
+        .map_err(|e| format!("Could not reach OHTTP gateway key config: {e}"))?;
+    let key_status = key_resp.status().as_u16();
+    if !(200..=299).contains(&key_status) {
+        return Err(format!(
+            "OHTTP gateway key config returned HTTP {key_status}."
+        ));
+    }
+    let key_bytes = key_resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("Could not read OHTTP gateway key config: {e}"))?;
+    let key_cfg = OhttpKeyConfig::decode_from_key_list(&key_bytes)
+        .or_else(|_| OhttpKeyConfig::decode(&key_bytes))
+        .map_err(|e| format!("Invalid OHTTP gateway key config: {e}"))?;
+
+    let client = OhttpImageClient::new(relay_url, key_cfg, policy).map_err(|e| e.to_string())?;
+    let mut loaded = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    for url in urls {
+        match client.fetch_image_via_relay(url, FetchTrigger::UserRequested) {
+            Ok(resp) if (200..=299).contains(&resp.status) => {
+                let content_type = resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_str());
+                match sanitize_image_bytes(&resp.body, content_type) {
+                    Ok(transcoded) => loaded.push((url.clone(), transcoded)),
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+            Ok(resp) => {
+                last_err = Some(format!("Remote image returned HTTP {}", resp.status));
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+
+    if loaded.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]

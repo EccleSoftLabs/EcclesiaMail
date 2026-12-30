@@ -802,6 +802,69 @@ fn parse_auth_verdict(token: &str) -> AuthVerdict {
     }
 }
 
+/// Extracts the RFC 8601 `authserv-id` hostname from an `Authentication-Results` header value.
+#[must_use]
+pub fn extract_authserv_id(header_val: &str) -> Option<String> {
+    let first_segment = header_val.split(';').next()?.trim();
+    if first_segment.is_empty() {
+        return None;
+    }
+    // Strip optional RFC 5322 comments `( ... )` and take the first whitespace-delimited token.
+    let mut cleaned = String::with_capacity(first_segment.len());
+    let mut depth: usize = 0;
+    for ch in first_segment.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    let token = cleaned
+        .split_whitespace()
+        .next()?
+        .trim_matches(['"', '\'', '<', '>', '.'])
+        .to_ascii_lowercase();
+    if token.is_empty() || token.contains('=') {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Downgrades `Pass` verdicts in `badges` to [`AuthVerdict::None`] whenever the topmost
+/// `Authentication-Results` header's `authserv-id` does not belong to any trusted receiving
+/// server domain in `trusted_domains`.
+///
+/// Explicit failure verdicts (`Fail`, `SoftFail`, `PermError`, `TempError`, `Neutral`) are
+/// preserved so spoofing warnings are never silenced.
+pub fn filter_untrusted_auth_results(
+    badges: &mut AuthenticationBadges,
+    trusted_domains: &[String],
+) {
+    let Some(top_raw) = badges.raw_headers.first() else {
+        return;
+    };
+    let trusted = extract_authserv_id(top_raw).is_some_and(|authserv| {
+        trusted_domains.iter().any(|allowed| {
+            let norm = allowed.trim().trim_matches('.').to_ascii_lowercase();
+            !norm.is_empty() && (authserv == norm || authserv.ends_with(&format!(".{norm}")))
+        })
+    });
+    if !trusted {
+        for slot in [
+            &mut badges.spf,
+            &mut badges.dkim,
+            &mut badges.dmarc,
+            &mut badges.bimi,
+        ] {
+            if *slot == AuthVerdict::Pass {
+                *slot = AuthVerdict::None;
+            }
+        }
+    }
+}
+
 fn extract_bimi_location(header_val: &str) -> Option<String> {
     for part in header_val.split(';') {
         let trimmed = part.trim();

@@ -1,7 +1,9 @@
 //! In-memory attachment viewer rendering real transcoded RGBA images via NSH `image()` and
-//! UTF-8 text/Markdown previews, native `"Save As…"` export via `pick_save_path`, and safe
+//! UTF-8 text/Markdown previews, native `"Save As…"` export via `pick_save_path` with Windows
+//! Mark-of-the-Web (`Zone.Identifier`), executable/script attachment warnings, and exit-scoped
 //! `.noindex` external launch backed by [`ecclesiamail_store::EphemeralFileGuard`].
 
+use std::path::Path;
 use std::time::Duration;
 
 use ecclesiamail_renderer::{AttachmentPart, sanitize_image_bytes};
@@ -12,9 +14,40 @@ use nsh_core::prelude::*;
 
 use crate::state::{AppStore, AttachmentPreviewItem};
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button, ui_card,
-    ui_icon_button, ui_sheet,
+    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, nsh_ui, ui_alert, ui_badge, ui_button,
+    ui_card, ui_icon_button, ui_sheet,
 };
+
+const DANGEROUS_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "pif", "scr", "ps1", "psm1", "vbs", "vbe", "js",
+    "jse", "wsf", "wsh", "hta", "lnk", "jar", "reg", "dll", "cpl", "msc", "inf", "sh", "command",
+    "app", "dmg", "pkg", "deb", "rpm", "iso", "img", "vhd", "vhdx", "chm", "xlsm", "docm", "pptm",
+];
+
+/// Returns `true` if `filename` has an executable, script, macro, or disk-image extension that
+/// should display an explicit safety warning before external launch.
+#[must_use]
+pub fn is_dangerous_attachment_name(filename: &str) -> bool {
+    let trimmed = filename.trim().trim_end_matches(['.', ' ']);
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(ext) = Path::new(&lower).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    DANGEROUS_EXTENSIONS.contains(&ext)
+}
+
+/// Tags a downloaded or externally launched attachment with the Windows Mark-of-the-Web
+/// Alternate Data Stream (`ZoneId=3` Internet Zone) so Explorer and Office apply SmartScreen and
+/// Protected View.
+#[cfg(windows)]
+fn write_windows_motw(path: &Path) {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let _ = std::fs::write(ads, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(not(windows))]
+fn write_windows_motw(_path: &Path) {}
 
 /// Renders the compact attachment strip beneath the reading pane when a message has attachments.
 pub fn attachment_strip(store: AppStore, attachments: &[AttachmentPart]) -> View {
@@ -123,17 +156,58 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
         move || {
             let close = move || store.preview_attachment.set(None);
             let open_sig = signal(true);
+            let danger_confirmed = signal(false);
+            effect(move || {
+                let _ = store.preview_attachment.get();
+                danger_confirmed.set(false);
+            });
             effect(move || {
                 if !open_sig.get() {
                     close();
                 }
             });
+
+            let is_dangerous = move || {
+                store.preview_attachment.with(|opt| {
+                    opt.as_ref()
+                        .is_some_and(|a| is_dangerous_attachment_name(a.filename.as_ref()))
+                })
+            };
+
+            let launch_external = move || {
+                let Some(att) = store.preview_attachment.get_untracked() else {
+                    return;
+                };
+                if is_dangerous_attachment_name(att.filename.as_ref())
+                    && !danger_confirmed.get_untracked()
+                {
+                    danger_confirmed.set(true);
+                    return;
+                }
+                let blobs_dir = store
+                    .backend
+                    .with(|opt| opt.as_ref().map(|b| b.blobs.root_dir().to_path_buf()));
+                let Some(base_dir) = blobs_dir else {
+                    return;
+                };
+                if let Ok(guard) =
+                    EphemeralFileGuard::create_in(&base_dir, att.filename.as_ref(), &att.raw_bytes)
+                {
+                    let path = guard.path().to_path_buf();
+                    write_windows_motw(&path);
+                    store.track_ephemeral_file_guard(guard);
+                    spawn(async move {
+                        let _ = open_path(path).await;
+                    });
+                }
+            };
+
             ui_sheet(
                 open_sig,
                 view()
                     .test_id("attachment-preview-sheet")
                     .gap_4()
-                    .max_h(px(460.0))
+                    .max_h(px(520.0))
                     .child(
                         view()
                             .flex_row()
@@ -183,6 +257,7 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                                     .await
                                                     && std::fs::write(&path, &data).is_ok()
                                                 {
+                                                    write_windows_motw(&path);
                                                     store.toasts.push(
                                                         t!(
                                                             "viewport.saved_attachment_toast",
@@ -195,37 +270,19 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                         },
                                     ))
                                     .child(ui_button(
-                                        move || SharedString::from(t!("viewport.open_safe_guard")),
+                                        move || {
+                                            SharedString::from(
+                                                if is_dangerous() && danger_confirmed.get() {
+                                                    t!("viewport.attachment_open_anyway")
+                                                } else {
+                                                    t!("viewport.open_safe_guard")
+                                                },
+                                            )
+                                        },
                                         ButtonVariant::Outline,
                                         ControlSize::Sm,
                                         Some(UiIcon::ExternalLink),
-                                        move || {
-                                            let Some(att) =
-                                                store.preview_attachment.get_untracked()
-                                            else {
-                                                return;
-                                            };
-                                            let blobs_dir = store.backend.with(|opt| {
-                                                opt.as_ref()
-                                                    .map(|b| b.blobs.root_dir().to_path_buf())
-                                            });
-                                            let Some(base_dir) = blobs_dir else {
-                                                return;
-                                            };
-                                            if let Ok(guard) = EphemeralFileGuard::create_in(
-                                                &base_dir,
-                                                att.filename.as_ref(),
-                                                &att.raw_bytes,
-                                            ) {
-                                                let path = guard.path().to_path_buf();
-                                                spawn(async move {
-                                                    let _ = open_path(path).await;
-                                                    // Keep ephemeral file readable briefly for OS handoff, then zeroize on drop.
-                                                    timer(Duration::from_secs(15)).await;
-                                                    drop(guard);
-                                                });
-                                            }
-                                        },
+                                        launch_external,
                                     ))
                                     .child(ui_icon_button(
                                         UiIcon::Close,
@@ -236,6 +293,19 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                     )),
                             ),
                     )
+                    .child(when(is_dangerous, move || {
+                        ui_alert(
+                            nsh_ui::AlertVariant::Destructive,
+                            move || SharedString::from(t!("viewport.attachment_danger_title")),
+                            move || {
+                                SharedString::from(if danger_confirmed.get() {
+                                    t!("viewport.attachment_danger_confirm_hint")
+                                } else {
+                                    t!("viewport.attachment_danger_desc")
+                                })
+                            },
+                        )
+                    }))
                     .child(
                         view()
                             .flex_row()
@@ -286,4 +356,20 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_dangerous_executable_and_script_attachment_extensions() {
+        assert!(is_dangerous_attachment_name("invoice.pdf.exe"));
+        assert!(is_dangerous_attachment_name("Install.MSI"));
+        assert!(is_dangerous_attachment_name("script.ps1 "));
+        assert!(is_dangerous_attachment_name("macro.xlsm"));
+        assert!(!is_dangerous_attachment_name("security-summary.md"));
+        assert!(!is_dangerous_attachment_name("statement.pdf"));
+        assert!(!is_dangerous_attachment_name("photo.png"));
+    }
 }

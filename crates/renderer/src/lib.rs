@@ -51,7 +51,7 @@ pub use layout_ast::{
 pub use mime::{
     AttachmentPart, AuthVerdict, AuthenticationBadges, EmailAddress, InlinePart, ListUnsubscribe,
     MimeError, ParsedMimeEmail, TnefExtract, decode_bytes_with_charset, decode_rfc2047_str,
-    parse_rfc5322, parse_tnef,
+    extract_authserv_id, filter_untrusted_auth_results, parse_rfc5322, parse_tnef,
 };
 pub use ohttp_client::{
     AEAD_CHACHA20_POLY1305, BinaryHttpRequest, BinaryHttpResponse, DEFAULT_OHTTP_CONNECT_TIMEOUT,

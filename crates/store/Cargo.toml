@@ -12,7 +12,7 @@ description = "Encrypted dual-writer WAL SQLite/SQLCipher store, XChaCha20-Poly1
 workspace = true
 
 [features]
-default = []
+default = ["sqlcipher"]
 sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]

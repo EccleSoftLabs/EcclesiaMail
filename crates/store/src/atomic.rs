@@ -49,7 +49,7 @@ pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -83,7 +83,7 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)?;
     if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = fs::File::open(parent)

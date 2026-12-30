@@ -309,6 +309,9 @@ impl VaultPool {
             std::fs::create_dir_all(parent)?;
         }
 
+        #[cfg(feature = "sqlcipher")]
+        migrate_plaintext_sqlite_to_sqlcipher(&db_path, vault_key)?;
+
         let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -2938,6 +2941,83 @@ fn decode_draft_row(
         attachment_refs,
         updated_at_ms,
     })
+}
+
+#[cfg(feature = "sqlcipher")]
+fn migrate_plaintext_sqlite_to_sqlcipher(
+    db_path: &Path,
+    vault_key: &SecretKeyBytes,
+) -> Result<(), StoreError> {
+    use std::io::Read as _;
+
+    const SQLITE_PLAINTEXT_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let mut header = [0u8; 16];
+    let mut f = std::fs::File::open(db_path)?;
+    let n = f.read(&mut header)?;
+    drop(f);
+    if n < 16 || &header != SQLITE_PLAINTEXT_MAGIC {
+        // Empty file or already SQLCipher-encrypted.
+        return Ok(());
+    }
+
+    let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let plain_conn = Connection::open_with_flags(db_path, rw_flags)?;
+    // Verify the vault key against the existing plaintext DB BEFORE migrating so an incorrect
+    // key fails with `StoreError::InvalidVaultKey` and never mutates the file on disk.
+    verify_existing_vault_key(&plain_conn, vault_key)?;
+    let _ = plain_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault.db");
+    let tmp_enc = parent.join(format!(".{fname}.{}.sqlcipher.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_enc);
+
+    let escaped_path = tmp_enc.to_string_lossy().replace('\'', "''");
+    let key_hex = vault_key.to_hex_zeroizing();
+    let attach_sql = Zeroizing::new(format!(
+        "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{key_hex}'\";"
+    ));
+
+    let export_res: Result<(), StoreError> = (|| {
+        plain_conn.execute_batch(attach_sql.as_str())?;
+        plain_conn.execute_batch("PRAGMA encrypted.cipher_compatibility = 4;")?;
+        plain_conn.query_row("SELECT sqlcipher_export('encrypted');", [], |_| Ok(()))?;
+        plain_conn.execute_batch("DETACH DATABASE encrypted;")?;
+        Ok(())
+    })();
+
+    drop(plain_conn);
+
+    if let Err(err) = export_res {
+        let _ = std::fs::remove_file(&tmp_enc);
+        return Err(err);
+    }
+
+    // Remove stale WAL/SHM sidecars for both plaintext source and temp export before swap.
+    for base in [db_path, tmp_enc.as_path()] {
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = base.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+
+    if let Err(err) = crate::atomic::replace_file_atomically(&tmp_enc, db_path) {
+        let _ = std::fs::remove_file(&tmp_enc);
+        return Err(StoreError::Io(err));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

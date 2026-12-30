@@ -6,6 +6,8 @@
 
 pub mod slash;
 
+use std::time::Duration;
+
 use ecclesiamail_core::{DraftAttachment, LintCode, LintError, build_and_lint_rfc5322};
 use nsh_base::rich_editor::view::rich_editor;
 use nsh_base::{SelectItem, theme};
@@ -19,16 +21,6 @@ use crate::ui::{
     dismissible_dialog, icon, ui_badge, ui_button, ui_icon_button, ui_input, ui_input_spellcheck,
     ui_menu, ui_menu_item, ui_menu_separator, ui_select, ui_separator, ui_textarea,
 };
-
-const E2EE_CAPABLE_DOMAINS: &[&str] = &[
-    "proton.me",
-    "protonmail.com",
-    "pm.me",
-    "tuta.com",
-    "tutanota.com",
-    "astermail.org",
-    "ecclesiamail.local",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveLintStatus {
@@ -160,30 +152,37 @@ fn format_lint_error(err: &LintError) -> String {
     }
 }
 
-fn classify_recipients_encryption(raw: &str) -> Option<bool> {
+fn classify_recipients_encryption_with_keys(
+    to: &str,
+    cc: &str,
+    bcc: &str,
+    has_key: impl Fn(&str) -> bool,
+) -> Option<bool> {
     let mut saw_recipient = false;
-    for entry in raw.split([',', ';']) {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let email = if let (Some(open), Some(close)) = (trimmed.find('<'), trimmed.rfind('>'))
-            && open + 1 < close
-        {
-            trimmed[open + 1..close].trim()
-        } else {
-            trimmed
-        };
-        let Some((_, domain)) = email.split_once('@') else {
-            continue;
-        };
-        let domain_lower = domain.trim().to_ascii_lowercase();
-        if domain_lower.is_empty() || !domain_lower.contains('.') {
-            continue;
-        }
-        saw_recipient = true;
-        if !E2EE_CAPABLE_DOMAINS.contains(&domain_lower.as_str()) {
-            return Some(false);
+    for raw in [to, cc, bcc] {
+        for entry in raw.split([',', ';']) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let email = if let (Some(open), Some(close)) = (trimmed.find('<'), trimmed.rfind('>'))
+                && open + 1 < close
+            {
+                trimmed[open + 1..close].trim()
+            } else {
+                trimmed
+            };
+            let Some((_, domain)) = email.split_once('@') else {
+                continue;
+            };
+            let domain_lower = domain.trim().to_ascii_lowercase();
+            if domain_lower.is_empty() || !domain_lower.contains('.') {
+                continue;
+            }
+            saw_recipient = true;
+            if !has_key(email) {
+                return Some(false);
+            }
         }
     }
     saw_recipient.then_some(true)
@@ -261,7 +260,6 @@ fn composer_surface(
 ) -> View {
     let slash_open = signal(false);
     let rich_mode = signal(false);
-    let protected_link_enabled = signal(false);
     let show_cc_bcc = signal(
         !store.draft_cc.with_untracked(String::is_empty)
             || !store.draft_bcc.with_untracked(String::is_empty),
@@ -498,8 +496,13 @@ fn composer_surface(
                     .min_w(px(0.0)),
                 )
                 .child(dynamic(move || {
-                    let raw = store.draft_to.get();
-                    match classify_recipients_encryption(&raw) {
+                    let to = store.draft_to.get();
+                    let cc = store.draft_cc.get();
+                    let bcc = store.draft_bcc.get();
+                    let is_sealed = store.draft_protected_passphrase.with(Option::is_some);
+                    match classify_recipients_encryption_with_keys(&to, &cc, &bcc, |addr| {
+                        store.has_verified_e2ee_key(addr)
+                    }) {
                         Some(true) => ui_badge(
                             move || SharedString::from(t!("composer.encryption_private")),
                             BadgeTone::Encrypted,
@@ -522,13 +525,18 @@ fn composer_surface(
                             .child(
                                 ui_button(
                                     move || {
-                                        SharedString::from(if protected_link_enabled.get() {
-                                            t!("composer.protected_link_active")
-                                        } else {
-                                            t!("composer.protected_link")
-                                        })
+                                        SharedString::from(
+                                            if store
+                                                .draft_protected_passphrase
+                                                .with(Option::is_some)
+                                            {
+                                                t!("composer.protected_link_active")
+                                            } else {
+                                                t!("composer.protected_link")
+                                            },
+                                        )
                                     },
-                                    if protected_link_enabled.get() {
+                                    if is_sealed {
                                         ButtonVariant::Secondary
                                     } else {
                                         ButtonVariant::Outline
@@ -536,28 +544,8 @@ fn composer_surface(
                                     ControlSize::Sm,
                                     Some(UiIcon::Lock),
                                     move || {
-                                        let next = !protected_link_enabled.get_untracked();
-                                        protected_link_enabled.set(next);
-                                        if next {
-                                            let body_snapshot = store.draft_body.get_untracked();
-                                            let payload = if body_snapshot.is_empty() {
-                                                b"protected-message".to_vec()
-                                            } else {
-                                                body_snapshot.into_bytes()
-                                            };
-                                            if let Some(hash) =
-                                                store.stage_encrypted_cloud_blob(&payload)
-                                            {
-                                                let link_line = format!(
-                                                    "\n\n[Protected message link: https://relay.ecclesiamail.local/p/{}]",
-                                                    &hash.as_str()[..12.min(hash.as_str().len())]
-                                                );
-                                                store.draft_body.update(|b| {
-                                                    if !b.contains("Protected message link:") {
-                                                        b.push_str(&link_line);
-                                                    }
-                                                });
-                                            }
+                                        if let Err(err) = store.seal_draft_with_passphrase() {
+                                            send_error.set(Some(SharedString::from(err)));
                                         }
                                     },
                                 )
@@ -659,6 +647,68 @@ fn composer_surface(
                     .min_w(px(0.0)),
                 ),
         )
+        // Display one-time passphrase when the draft has been encrypted with Argon2id + XChaCha20.
+        .child(when(
+            move || store.draft_protected_passphrase.with(Option::is_some),
+            move || {
+                view()
+                    .test_id("composer-protected-passphrase-bar")
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px_3()
+                    .py_2()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .rounded(px(8.0))
+                    .bg(move || theme().accent)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_0p5()
+                            .child(
+                                text(move || t!("composer.protected_passphrase_label"))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(move || {
+                                    store
+                                        .draft_protected_passphrase
+                                        .get()
+                                        .unwrap_or_default()
+                                })
+                                .selectable(true)
+                                .font_family("JetBrains Mono, Consolas, monospace")
+                                .text_xs()
+                                .text_color(move || theme().primary),
+                            ),
+                    )
+                    .child(ui_button(
+                        move || SharedString::from(t!("composer.protected_copy_passphrase")),
+                        ButtonVariant::Secondary,
+                        ControlSize::Sm,
+                        Some(UiIcon::Copy),
+                        move || {
+                            if let Some(pass) = store.draft_protected_passphrase.get_untracked() {
+                                let pass_str = pass.to_string();
+                                spawn(async move {
+                                    let _ = set_clipboard_text(pass_str).await;
+                                });
+                                store
+                                    .toasts
+                                    .push(t!("url_hover.copied"), Duration::from_secs(3));
+                            }
+                        },
+                    ))
+            },
+        ))
         // Inline missing-attachment warning placed directly above the message body where the user types.
         .child(when(
             move || lint_status.get().has_missing_attachment,
@@ -837,6 +887,7 @@ fn composer_surface(
                                     store.draft_subject.set(String::new());
                                     store.draft_attachments.set(Vec::new());
                                     store.draft_send_later.set(None);
+                                    store.draft_protected_passphrase.set(None);
                                     store.composer_minimized.set(false);
                                     store.composer_open.set(false);
                                 });
@@ -1261,18 +1312,40 @@ mod tests {
 
     #[test]
     fn classifies_e2ee_vs_standard_tls_recipients() {
-        assert_eq!(classify_recipients_encryption(""), None);
-        assert_eq!(classify_recipients_encryption("alice"), None);
+        let verified = |addr: &str| {
+            matches!(
+                addr.to_ascii_lowercase().as_str(),
+                "alice@example.org" | "bob@ecclesiamail.local"
+            )
+        };
         assert_eq!(
-            classify_recipients_encryption("alice@proton.me, bob@ecclesiamail.local"),
+            classify_recipients_encryption_with_keys("", "", "", verified),
+            None
+        );
+        assert_eq!(
+            classify_recipients_encryption_with_keys("alice", "", "", verified),
+            None
+        );
+        assert_eq!(
+            classify_recipients_encryption_with_keys(
+                "alice@example.org, bob@ecclesiamail.local",
+                "",
+                "",
+                verified
+            ),
             Some(true)
         );
         assert_eq!(
-            classify_recipients_encryption("Ada <ada@tuta.com>"),
-            Some(true)
+            classify_recipients_encryption_with_keys("Ada <ada@proton.me>", "", "", verified),
+            Some(false)
         );
         assert_eq!(
-            classify_recipients_encryption("alice@proton.me, external@example.org"),
+            classify_recipients_encryption_with_keys(
+                "alice@example.org",
+                "external@example.org",
+                "",
+                verified
+            ),
             Some(false)
         );
     }

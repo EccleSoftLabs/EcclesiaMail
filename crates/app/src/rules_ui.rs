@@ -75,16 +75,37 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )
-                .child(ui_badge(
-                    move || {
-                        let active = store
-                            .rules
-                            .with(|list| list.iter().filter(|r| r.enabled).count());
-                        SharedString::from(t!("rules.active_count", count = active.to_string()))
-                    },
-                    BadgeTone::Neutral,
-                    Some(UiIcon::Sliders),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("rules.run_now")),
+                                ButtonVariant::Secondary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Refresh),
+                                move || {
+                                    let _ = store.apply_rules_to_inbox();
+                                },
+                            )
+                            .test_id("rules-run-now-btn"),
+                        )
+                        .child(ui_badge(
+                            move || {
+                                let active = store
+                                    .rules
+                                    .with(|list| list.iter().filter(|r| r.enabled).count());
+                                SharedString::from(t!(
+                                    "rules.active_count",
+                                    count = active.to_string()
+                                ))
+                            },
+                            BadgeTone::Neutral,
+                            Some(UiIcon::Sliders),
+                        )),
+                ),
         )
         .child(ui_separator())
         .child(

@@ -1676,14 +1676,36 @@ pub fn analyze_url_phishing(raw_url: &str, visible_text: Option<&str>) -> Option
     let parsed = Url::parse(&normalized).ok()?;
     let raw_host = parsed.host_str()?.to_ascii_lowercase();
 
+    // 0. Detect backslash authority tricks (`https://trusted.com\@evil.example`) before URL
+    //    normalization rewrites backslashes into path separators.
+    if let Some((_, after_scheme)) = normalized.split_once("://") {
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let raw_authority = &after_scheme[..authority_end];
+        if raw_authority.contains('\\') {
+            let skeleton = confusable_skeleton(&raw_host);
+            return Some(PhishingAlert {
+                url: parsed.to_string(),
+                raw_host: raw_host.clone(),
+                unicode_host: raw_host,
+                reason: PhishingReason::AuthoritySpoof,
+                skeleton,
+                severity: AlertSeverity::High,
+            });
+        }
+    }
+
     // 1. Check UTS #39 Punycode / mixed-script homograph on the host itself.
     if let Some(mut alert) = analyze_domain_homograph(&raw_host) {
         alert.url = parsed.to_string();
         return Some(alert);
     }
 
-    // 2. Detect deceptive `https://trusted.com@evil.test` authority spoofing.
-    if !parsed.username().is_empty() {
+    // 2. Detect deceptive `https://trusted.com@evil.test` authority spoofing or raw IP literal hosts.
+    if !parsed.username().is_empty()
+        || matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+    {
         let skeleton = confusable_skeleton(&raw_host);
         return Some(PhishingAlert {
             url: parsed.to_string(),
@@ -1918,14 +1940,67 @@ fn extract_claimed_host_from_text(text: &str) -> Option<String> {
         let parsed = Url::parse(&lower).ok()?;
         return parsed.host_str().map(ToString::to_string);
     }
-    // Single-token domain-like link text such as `secure.bank.example`.
-    if !lower.contains(' ') && lower.contains('.') && lower.len() <= 128 {
-        let candidate = format!("https://{lower}");
-        let parsed = Url::parse(&candidate).ok()?;
-        let host = parsed.host_str()?;
-        let tld = host.rsplit('.').next().unwrap_or("");
-        if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Some(host.to_string());
+    // Check single-token or embedded domain-like tokens (e.g. `paypal.com` or `Sign in at paypal.com`).
+    for token in lower.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '!' | '?' | ':'
+            )
+        });
+        let cleaned = cleaned.trim_end_matches('.');
+        if cleaned.is_empty() || cleaned.contains('@') || cleaned.len() > 128 {
+            continue;
+        }
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            if let Ok(parsed) = Url::parse(cleaned)
+                && let Some(host) = parsed.host_str()
+            {
+                return Some(host.to_string());
+            }
+            continue;
+        }
+        if cleaned.contains('.') {
+            let candidate = format!("https://{cleaned}");
+            if let Ok(parsed) = Url::parse(&candidate)
+                && let Some(host) = parsed.host_str()
+            {
+                let tld = host.rsplit('.').next().unwrap_or("");
+                if tld.len() >= 2
+                    && tld.len() <= 12
+                    && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    && !matches!(
+                        tld,
+                        "pdf"
+                            | "png"
+                            | "jpg"
+                            | "jpeg"
+                            | "gif"
+                            | "svg"
+                            | "doc"
+                            | "docx"
+                            | "xls"
+                            | "xlsx"
+                            | "ppt"
+                            | "pptx"
+                            | "zip"
+                            | "tar"
+                            | "gz"
+                            | "txt"
+                            | "csv"
+                            | "md"
+                            | "html"
+                            | "htm"
+                            | "eml"
+                            | "ics"
+                            | "vcf"
+                            | "exe"
+                            | "msi"
+                    )
+                {
+                    return Some(host.to_string());
+                }
+            }
         }
     }
     None

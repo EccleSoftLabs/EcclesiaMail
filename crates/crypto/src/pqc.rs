@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use fips203::ml_kem_1024::{
@@ -20,12 +21,22 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
+use crate::kdf::{Argon2Params, derive_db_key_argon2id};
+
 /// Wire-format version byte for [`HybridCiphertext`].
 pub const HYBRID_CIPHERTEXT_VERSION: u8 = 1;
 
 const X25519_KEY_LEN: usize = 32;
 const XCHACHA_NONCE_LEN: usize = 24;
+const PROTECTED_MSG_VERSION: u8 = 1;
+const PROTECTED_MSG_SALT_LEN: usize = 16;
+const PROTECTED_MSG_AAD: &[u8] = b"ecclesiamail:protected-message:v1";
 const COMBINER_INFO: &[u8] = b"ecclesiamail:hybrid-kem:mlkem1024-x25519:v1";
+
+const PQC_ARMOR_BEGIN: &str = "-----BEGIN ECCLESIAMAIL PQC MESSAGE-----";
+const PQC_ARMOR_END: &str = "-----END ECCLESIAMAIL PQC MESSAGE-----";
+const PROTECTED_ARMOR_BEGIN: &str = "-----BEGIN ECCLESIAMAIL PROTECTED MESSAGE-----";
+const PROTECTED_ARMOR_END: &str = "-----END ECCLESIAMAIL PROTECTED MESSAGE-----";
 
 /// Errors returned during hybrid post-quantum key generation, encapsulation, or opening.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -167,6 +178,70 @@ impl HybridKemKeypair {
     #[must_use]
     pub fn secret_key(&self) -> &HybridKemSecretKey {
         &self.secret
+    }
+
+    /// Serializes the full keypair (`version(1) || x25519_sk(32) || ml_kem_dk(3168) || ml_kem_ek(1568)`)
+    /// inside a zeroizing buffer for encrypted vault persistence.
+    #[must_use]
+    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(
+            1 + X25519_KEY_LEN + self.secret.ml_kem_dk.len() + self.public.ml_kem_ek.len(),
+        ));
+        out.push(HYBRID_CIPHERTEXT_VERSION);
+        out.extend_from_slice(self.secret.x25519_sk.as_ref());
+        out.extend_from_slice(self.secret.ml_kem_dk.as_slice());
+        out.extend_from_slice(self.public.ml_kem_ek.as_slice());
+        out
+    }
+
+    /// Restores a [`HybridKemKeypair`] from bytes produced by [`Self::to_secret_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PqcError::InvalidFormat`] or [`PqcError::MlKem`] if the bytes are malformed.
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, PqcError> {
+        let expected_len = 1 + X25519_KEY_LEN + MLKEM_DK_LEN + MLKEM_EK_LEN;
+        if bytes.len() != expected_len || bytes[0] != HYBRID_CIPHERTEXT_VERSION {
+            return Err(PqcError::InvalidFormat(format!(
+                "expected {expected_len} secret keypair bytes with version {HYBRID_CIPHERTEXT_VERSION}"
+            )));
+        }
+        let mut x25519_sk = Zeroizing::new([0u8; X25519_KEY_LEN]);
+        x25519_sk.copy_from_slice(&bytes[1..1 + X25519_KEY_LEN]);
+        let dk_start = 1 + X25519_KEY_LEN;
+        let ek_start = dk_start + MLKEM_DK_LEN;
+
+        let dk_arr: [u8; MLKEM_DK_LEN] = bytes[dk_start..ek_start]
+            .try_into()
+            .map_err(|_| PqcError::InvalidFormat("invalid ml-kem-1024 dk slice".to_owned()))?;
+        let ek_arr: [u8; MLKEM_EK_LEN] = bytes[ek_start..]
+            .try_into()
+            .map_err(|_| PqcError::InvalidFormat("invalid ml-kem-1024 ek slice".to_owned()))?;
+
+        // Validate both FIPS 203 keys immediately.
+        let _ = ml_kem_1024::DecapsKey::try_from_bytes(dk_arr)
+            .map_err(|e| PqcError::MlKem(format!("{e:?}")))?;
+        let _ = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr)
+            .map_err(|e| PqcError::MlKem(format!("{e:?}")))?;
+
+        let x_static = X25519StaticSecret::from(*x25519_sk);
+        let x25519_pk = X25519PublicKey::from(&x_static).to_bytes();
+
+        let ml_kem_ek = ek_arr.to_vec();
+        let ml_kem_dk = Zeroizing::new(dk_arr.to_vec());
+
+        Ok(Self {
+            public: HybridKemPublicKey {
+                ml_kem_ek: ml_kem_ek.clone(),
+                x25519_pk,
+            },
+            secret: HybridKemSecretKey {
+                ml_kem_dk,
+                ml_kem_ek,
+                x25519_sk,
+                x25519_pk,
+            },
+        })
     }
 }
 
@@ -392,4 +467,225 @@ fn combine_hybrid_secrets(
     hk.expand(COMBINER_INFO, cek.as_mut())
         .map_err(|_| PqcError::KeyDerivation)?;
     Ok(cek)
+}
+
+/// Formats a [`HybridCiphertext`] as a line-wrapped ASCII-armored PQC message block suitable for
+/// safe transport inside RFC 5322 email bodies.
+#[must_use]
+pub fn armor_hybrid_ciphertext(ct: &HybridCiphertext, recipient_hint: Option<&str>) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(ct.to_bytes());
+    let mut out = String::with_capacity(encoded.len() + 140);
+    out.push_str(PQC_ARMOR_BEGIN);
+    out.push('\n');
+    if let Some(hint) = recipient_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("Recipient: ");
+        out.push_str(hint);
+        out.push('\n');
+    }
+    out.push_str("Cipher: ML-KEM-1024+X25519+XChaCha20-Poly1305\n\n");
+    push_wrapped_b64(&mut out, &encoded);
+    out.push_str(PQC_ARMOR_END);
+    out
+}
+
+/// Parses an ASCII-armored block produced by [`armor_hybrid_ciphertext`].
+///
+/// # Errors
+///
+/// Returns [`PqcError::InvalidFormat`] if armor markers or Base64 payload are missing or invalid.
+pub fn unarmor_hybrid_ciphertext(armored: &str) -> Result<HybridCiphertext, PqcError> {
+    let bytes = decode_armored_block(armored, PQC_ARMOR_BEGIN, PQC_ARMOR_END)?;
+    HybridCiphertext::from_bytes(&bytes)
+}
+
+/// Generates a CSPRNG high-entropy message passphrase (`XXXX-XXXX-XXXX-XXXX`, 80 bits of entropy)
+/// using an unambiguous uppercase Crockford-style alphabet for out-of-band sharing.
+#[must_use]
+pub fn generate_message_passphrase() -> Zeroizing<String> {
+    const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    let mut out = Zeroizing::new(String::with_capacity(19));
+    for (idx, b) in raw.iter().enumerate() {
+        if idx > 0 && idx % 4 == 0 {
+            out.push('-');
+        }
+        out.push(ALPHABET[usize::from(b & 0x1F)] as char);
+    }
+    out
+}
+
+/// Encrypts `plaintext` with an authenticated `Argon2id + XChaCha20-Poly1305` envelope keyed by
+/// `passphrase`, returning an ASCII-armored protected message containing zero plaintext bytes.
+///
+/// # Errors
+///
+/// Returns [`PqcError::InvalidFormat`] if `passphrase` is empty, [`PqcError::KeyDerivation`] if
+/// Argon2id fails, or [`PqcError::AeadFailed`] on encryption failure.
+pub fn seal_passphrase_message(plaintext: &[u8], passphrase: &str) -> Result<String, PqcError> {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return Err(PqcError::InvalidFormat(
+            "passphrase must not be empty".to_owned(),
+        ));
+    }
+
+    let mut salt = [0u8; PROTECTED_MSG_SALT_LEN];
+    let mut nonce = [0u8; XCHACHA_NONCE_LEN];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce);
+
+    let key = derive_db_key_argon2id(trimmed.as_bytes(), &salt, Argon2Params::MOBILE)
+        .map_err(|_| PqcError::KeyDerivation)?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| PqcError::AeadFailed)?;
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: PROTECTED_MSG_AAD,
+            },
+        )
+        .map_err(|_| PqcError::AeadFailed)?;
+
+    let mut envelope =
+        Vec::with_capacity(1 + PROTECTED_MSG_SALT_LEN + XCHACHA_NONCE_LEN + ct.len());
+    envelope.push(PROTECTED_MSG_VERSION);
+    envelope.extend_from_slice(&salt);
+    envelope.extend_from_slice(&nonce);
+    envelope.extend_from_slice(&ct);
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&envelope);
+    let mut out = String::with_capacity(encoded.len() + 140);
+    out.push_str(PROTECTED_ARMOR_BEGIN);
+    out.push('\n');
+    out.push_str("Cipher: Argon2id+XChaCha20-Poly1305\n\n");
+    push_wrapped_b64(&mut out, &encoded);
+    out.push_str(PROTECTED_ARMOR_END);
+    Ok(out)
+}
+
+/// Decrypts and authenticates an ASCII-armored message produced by [`seal_passphrase_message`].
+///
+/// # Errors
+///
+/// Returns [`PqcError::InvalidFormat`] on malformed armor/header, [`PqcError::KeyDerivation`] if
+/// Argon2id fails, or [`PqcError::AeadFailed`] if the passphrase is wrong or ciphertext was altered.
+pub fn open_passphrase_message(
+    armored: &str,
+    passphrase: &str,
+) -> Result<Zeroizing<Vec<u8>>, PqcError> {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return Err(PqcError::AeadFailed);
+    }
+    let bytes = decode_armored_block(armored, PROTECTED_ARMOR_BEGIN, PROTECTED_ARMOR_END)?;
+    let header_len = 1 + PROTECTED_MSG_SALT_LEN + XCHACHA_NONCE_LEN;
+    if bytes.len() < header_len + 16 || bytes[0] != PROTECTED_MSG_VERSION {
+        return Err(PqcError::InvalidFormat(
+            "invalid or truncated protected message envelope".to_owned(),
+        ));
+    }
+    let salt = &bytes[1..1 + PROTECTED_MSG_SALT_LEN];
+    let nonce_start = 1 + PROTECTED_MSG_SALT_LEN;
+    let nonce = &bytes[nonce_start..nonce_start + XCHACHA_NONCE_LEN];
+    let ct = &bytes[header_len..];
+
+    let key = derive_db_key_argon2id(trimmed.as_bytes(), salt, Argon2Params::MOBILE)
+        .map_err(|_| PqcError::KeyDerivation)?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(key.as_bytes()).map_err(|_| PqcError::AeadFailed)?;
+    let pt = cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: PROTECTED_MSG_AAD,
+            },
+        )
+        .map_err(|_| PqcError::AeadFailed)?;
+    Ok(Zeroizing::new(pt))
+}
+
+fn push_wrapped_b64(out: &mut String, encoded: &str) {
+    for chunk in encoded.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+}
+
+fn decode_armored_block(
+    armored: &str,
+    begin_marker: &str,
+    end_marker: &str,
+) -> Result<Vec<u8>, PqcError> {
+    let start = armored
+        .find(begin_marker)
+        .ok_or_else(|| PqcError::InvalidFormat("missing armor begin marker".to_owned()))?;
+    let after_begin = &armored[start + begin_marker.len()..];
+    let end = after_begin
+        .find(end_marker)
+        .ok_or_else(|| PqcError::InvalidFormat("missing armor end marker".to_owned()))?;
+    let body = &after_begin[..end];
+
+    let mut b64 = String::with_capacity(body.len());
+    let mut in_headers = true;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if in_headers {
+            if line.is_empty() {
+                in_headers = false;
+                continue;
+            }
+            if line.contains(':') {
+                continue;
+            }
+            in_headers = false;
+        }
+        if !line.is_empty() {
+            b64.push_str(line);
+        }
+    }
+
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| PqcError::InvalidFormat("invalid armored base64 payload".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_keypair_secret_roundtrip_and_armor() {
+        let kp = HybridKemKeypair::generate().expect("keygen");
+        let serialized = kp.to_secret_bytes();
+        let restored = HybridKemKeypair::from_secret_bytes(&serialized).expect("restore");
+        assert_eq!(restored.public_key(), kp.public_key());
+
+        let ct = hybrid_seal(kp.public_key(), b"Quantum-safe body", b"aad:1").expect("seal");
+        let armored = armor_hybrid_ciphertext(&ct, Some("alice@example.org"));
+        assert!(armored.contains(PQC_ARMOR_BEGIN));
+        assert!(!armored.contains("Quantum-safe body"));
+        let decoded = unarmor_hybrid_ciphertext(&armored).expect("unarmor");
+        let pt = hybrid_open(restored.secret_key(), &decoded, b"aad:1").expect("open");
+        assert_eq!(pt.as_slice(), b"Quantum-safe body");
+    }
+
+    #[test]
+    fn passphrase_protected_message_seals_and_rejects_wrong_passphrase() {
+        let pass = generate_message_passphrase();
+        assert_eq!(pass.len(), 19);
+        let secret_msg = b"Confidential quarterly settlement figures";
+        let armored = seal_passphrase_message(secret_msg, &pass).expect("seal");
+        assert!(armored.contains(PROTECTED_ARMOR_BEGIN));
+        assert!(!armored.contains("Confidential"));
+
+        let opened = open_passphrase_message(&armored, &pass).expect("open");
+        assert_eq!(opened.as_slice(), secret_msg);
+        assert!(open_passphrase_message(&armored, "WRONG-PASS-1234-5678").is_err());
+    }
 }

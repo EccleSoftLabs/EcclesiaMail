@@ -45,6 +45,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-win-x64
+      - name: Configure Strawberry Perl for vendored OpenSSL/SQLCipher
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Strawberry\perl\bin\perl.exe") {
+            "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi

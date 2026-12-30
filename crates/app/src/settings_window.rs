@@ -89,7 +89,7 @@ impl SettingsTab {
                 "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
             }
             Self::Privacy => {
-                "ohttp relay image shield sender gate recovery key backup default apps mailto notifications quiet hours vip"
+                "ohttp relay image shield sender gate recovery key backup default apps mailto notifications quiet hours vip e2ee pqc quantum encrypt key"
             }
             Self::Shortcuts => "keyboard keymap shortcut binding record hotkeys",
             Self::Packs => "expack signed ed25519 transport verify plugin add-ons",
@@ -1370,6 +1370,9 @@ fn accounts_tab(store: AppStore) -> View {
 
 fn privacy_tab(store: AppStore) -> View {
     let reveal_recovery = signal(false);
+    let e2ee_email = signal(String::new());
+    let e2ee_pubkey = signal(String::new());
+    let e2ee_error = signal(None::<String>);
     let ensure_recovery_key = move || -> Option<String> { store.ensure_session_recovery_key() };
     let policy_items = vec![
         SelectItem::new("block_all", t!("settings.ohttp_block")),
@@ -1602,6 +1605,109 @@ fn privacy_tab(store: AppStore) -> View {
                         .font_family("JetBrains Mono, Consolas, monospace")
                         .text_xs()
                         .text_color(move || theme().primary)
+                })),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.e2ee_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || t!("settings.e2ee_desc"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(view().flex_row().flex_wrap().gap_2().child(ui_button(
+                    move || SharedString::from(t!("settings.e2ee_copy_own_key")),
+                    ButtonVariant::Secondary,
+                    ControlSize::Sm,
+                    Some(UiIcon::Copy),
+                    move || {
+                        if let Some(pk) = store.own_pqc_public_key_b64() {
+                            spawn(async move {
+                                let _ = set_clipboard_text(pk).await;
+                            });
+                            store
+                                .toasts
+                                .push(t!("url_hover.copied"), Duration::from_secs(3));
+                        }
+                    },
+                )))
+                .child(ui_separator())
+                .child(
+                    view()
+                        .gap_2()
+                        .child(ui_input(
+                            e2ee_email,
+                            move || SharedString::from(t!("settings.e2ee_contact_email")),
+                            ControlSize::Sm,
+                        ))
+                        .child(ui_textarea(
+                            e2ee_pubkey,
+                            move || SharedString::from(t!("settings.e2ee_contact_pubkey")),
+                            64.0,
+                        ))
+                        .child(when(
+                            move || e2ee_error.with(Option::is_some),
+                            move || {
+                                text(move || e2ee_error.get().unwrap_or_default())
+                                    .text_xs()
+                                    .text_color(move || theme().destructive)
+                            },
+                        ))
+                        .child(view().flex_row().justify_end().child(ui_button(
+                            move || SharedString::from(t!("settings.e2ee_import_btn")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::Key),
+                            move || {
+                                let em = e2ee_email.get_untracked();
+                                let pk = e2ee_pubkey.get_untracked();
+                                match store.import_recipient_pqc_key(&em, &pk) {
+                                    Ok(()) => {
+                                        e2ee_error.set(None);
+                                        e2ee_email.set(String::new());
+                                        e2ee_pubkey.set(String::new());
+                                    }
+                                    Err(err) => e2ee_error.set(Some(err)),
+                                }
+                            },
+                        ))),
+                )
+                .child(dynamic(move || {
+                    let entries: Vec<String> = store
+                        .recipient_pqc_keys
+                        .with(|m| m.keys().cloned().collect());
+                    if entries.is_empty() {
+                        return view().into_element();
+                    }
+                    let mut list = view().gap_1p5();
+                    for email_addr in entries {
+                        let rm_addr = email_addr.clone();
+                        list = list.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(email_addr)
+                                        .text_xs()
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(ui_button(
+                                    move || SharedString::from(t!("settings.account_remove")),
+                                    ButtonVariant::Ghost,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Trash),
+                                    move || store.remove_recipient_pqc_key(&rm_addr),
+                                )),
+                        );
+                    }
+                    list.into_element()
                 })),
         )
         .child(

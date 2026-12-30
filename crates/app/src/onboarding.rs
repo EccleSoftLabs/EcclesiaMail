@@ -239,14 +239,14 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
             return;
         }
         email_error.set(None);
-        let domain = extract_domain(&trimmed).unwrap_or("example.com");
+        let domain = extract_domain(&trimmed).unwrap_or("example.com").to_owned();
 
         let is_proton = matches!(
-            domain,
+            domain.as_str(),
             "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me"
         );
         let is_expack = matches!(
-            domain,
+            domain.as_str(),
             "astermail.org" | "tuta.com" | "tutanota.com" | "tuta.io"
         );
 
@@ -286,7 +286,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
             );
             return;
         }
-        if let Some(entry) = lookup_ispdb(domain) {
+        if let Some(entry) = lookup_ispdb(&domain) {
             let kind = match entry.kind {
                 IspdbKind::Jmap => ProviderKind::Jmap,
                 IspdbKind::GmailRest => ProviderKind::Gmail,

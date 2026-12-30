@@ -197,7 +197,9 @@ impl AccountConnectionProfile {
         overrides: &ManualServerOverrides,
     ) -> Self {
         let clean_email = email.trim().to_ascii_lowercase();
-        let domain = extract_domain(&clean_email).unwrap_or("example.com");
+        let domain = extract_domain(&clean_email)
+            .unwrap_or("example.com")
+            .to_owned();
 
         let mut profile = Self {
             email: clean_email.clone(),
@@ -227,7 +229,7 @@ impl AccountConnectionProfile {
 
         if let Some(cfg) = discovered {
             profile.apply_discovered_transport(&cfg.transport);
-        } else if let Some(entry) = lookup_ispdb(domain) {
+        } else if let Some(entry) = lookup_ispdb(&domain) {
             profile.apply_ispdb_entry(entry);
         }
 
@@ -665,6 +667,7 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
         return Err("Missing SMTP password or token for this account.".to_owned());
     }
     let ehlo_domain = extract_domain(&profile.email)
+        .ok()
         .filter(|d| !d.ends_with(".local") && *d != "localhost")
         .unwrap_or("ecclesiamail.org")
         .to_owned();

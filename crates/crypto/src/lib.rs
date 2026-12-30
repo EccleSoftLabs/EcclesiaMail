@@ -50,5 +50,7 @@ pub use pgp_smime::{
 };
 pub use pqc::{
     HYBRID_CIPHERTEXT_VERSION, HybridCiphertext, HybridKemKeypair, HybridKemPublicKey,
-    HybridKemSecretKey, PqcError, hybrid_open, hybrid_seal,
+    HybridKemSecretKey, PqcError, armor_hybrid_ciphertext, generate_message_passphrase,
+    hybrid_open, hybrid_seal, open_passphrase_message, seal_passphrase_message,
+    unarmor_hybrid_ciphertext,
 };
