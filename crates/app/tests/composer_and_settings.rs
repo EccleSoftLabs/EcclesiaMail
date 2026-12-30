@@ -63,6 +63,11 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
 
     app.press("id:titlebar-settings-btn")?;
     app.wait_for("Pick a look. You can change it any time.")?;
+    assert!(app.screen().shows("Look and style"));
+    assert!(app.screen().shows("Visual style"));
+    assert!(app.screen().shows("Corner radius"));
+    assert!(app.screen().shows("Control density"));
+    assert!(app.screen().shows("Menu surface"));
     assert!(app.screen().shows("Application icon"));
     assert!(app.screen().shows("Carrier Dove"));
     assert!(app.screen().shows("Barn Swallow"));

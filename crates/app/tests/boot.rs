@@ -62,8 +62,8 @@ fn every_visible_text_goes_through_localization() {
 }
 
 #[test]
-fn all_16_themes_and_contrast_tiers_build_cleanly() {
-    assert_eq!(FAMILIES.len(), 16);
+fn all_17_themes_and_contrast_tiers_build_cleanly() {
+    assert_eq!(FAMILIES.len(), 17);
     for family in &FAMILIES {
         for contrast in [Contrast::Standard, Contrast::High] {
             let _tokens = tokens_for(family.id, contrast);

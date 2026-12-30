@@ -11,7 +11,9 @@
 use std::time::Duration;
 
 use ecclesiamail_ai::AiPrivacyMode;
-use ecclesiamail_core::{AppIconStyle, UiIconPack};
+use ecclesiamail_core::{
+    AppIconStyle, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+};
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
 use nsh_base::{SelectItem, theme};
@@ -19,19 +21,19 @@ use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::desktop::{OpenChange, current_window};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::keymap::When;
+use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 
 use crate::app_icon::{preview_data_uri, refresh_open_window_icons};
 use crate::i18n::{AppLanguage, current_direction};
 use crate::state::{AppStore, ListDensity, ReadingPaneLayout, toggle_contrast};
-use crate::theme::{Contrast, FAMILIES, ReadingFont, ThemeChoice};
+use crate::theme::{Contrast, FAMILIES, LookConfig, ReadingFont, ThemeChoice, find_family};
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
     dismissible_dialog, icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button,
     ui_icon_pack_tile, ui_input, ui_nav_row, ui_progress, ui_section_header, ui_select,
-    ui_separator, ui_spinner, ui_switch, ui_tab, ui_tabs, ui_textarea, ui_theme_chip,
-    ui_theme_family_preview,
+    ui_separator, ui_spinner, ui_switch, ui_textarea, ui_theme_family_preview,
 };
 use crate::updater::{
     CURRENT_VERSION, UpdateChannel, UpdatePhase, build_platform_label, format_byte_size,
@@ -81,7 +83,7 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "icon icons kubai line duotone layered animated bird dove swallow bluebird oriole badge theme color contrast dark light language arabic font zoom scale layout density focus pane"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner menu accent icon icons kubai line duotone layered animated bird dove swallow bluebird oriole badge theme color contrast dark light system language arabic font zoom scale layout density focus pane"
             }
             Self::Accounts => {
                 "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
@@ -134,13 +136,13 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
             .modal(false)
             .parent(parent_id)
             .title(t!("settings.title"))
-            .default_size(size(px(760.0), px(540.0)))
+            .default_size(size(px(880.0), px(620.0)))
             .default_position(WindowPosition::ParentCenter)
             .attributes(move || {
                 let mut attrs = WindowAttributes::default();
                 attrs.resizable = Some(true);
                 attrs.movable = Some(true);
-                attrs.min_size = Some(Some(size(px(620.0), px(440.0))));
+                attrs.min_size = Some(Some(size(px(680.0), px(480.0))));
                 attrs.close_on_escape = Some(!store.shortcut_recording.get());
                 attrs
             })
@@ -172,8 +174,8 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
             close,
             dialog_card(
                 view()
-                    .w(px(760.0))
-                    .h(px(540.0))
+                    .w(px(860.0))
+                    .h(px(600.0))
                     .min_h(px(0.0))
                     .child(settings_content(store, close, true)),
             ),
@@ -267,7 +269,7 @@ fn settings_content(
         .bg(move || theme().background)
         .child(
             view()
-                .w(px(216.0))
+                .w(px(244.0))
                 .h_full()
                 .min_h(px(0.0))
                 .p_3()
@@ -355,6 +357,77 @@ fn settings_content(
 }
 
 fn appearance_tab(store: AppStore) -> View {
+    let style_items: Vec<SelectItem> = UiStyle::ALL
+        .iter()
+        .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
+        .collect();
+    let family_items: Vec<SelectItem> = FAMILIES
+        .iter()
+        .map(|f| SelectItem::new(f.id, t!(f.name_key)))
+        .collect();
+    let appearance_items = vec![
+        SelectItem::new("system", t!("look.appearance_system")),
+        SelectItem::new("light", t!("look.appearance_light")),
+        SelectItem::new("dark", t!("look.appearance_dark")),
+    ];
+    let radius_items: Vec<SelectItem> = UiRadius::ALL
+        .iter()
+        .map(|r| SelectItem::new(r.id(), t!(r.label_key())))
+        .collect();
+    let density_items: Vec<SelectItem> = UiDensity::ALL
+        .iter()
+        .map(|d| SelectItem::new(d.id(), t!(d.label_key())))
+        .collect();
+    let menu_style_items: Vec<SelectItem> = UiMenuStyle::ALL
+        .iter()
+        .map(|m| SelectItem::new(m.id(), t!(m.label_key())))
+        .collect();
+    let menu_accent_items: Vec<SelectItem> = UiMenuAccent::ALL
+        .iter()
+        .map(|a| SelectItem::new(a.id(), t!(a.label_key())))
+        .collect();
+    let app_icon_items: Vec<SelectItem> = AppIconStyle::ALL
+        .iter()
+        .map(|ic| SelectItem::new(ic.id(), t!(ic.short_label_key())))
+        .collect();
+    let icon_pack_items: Vec<SelectItem> = UiIconPack::ALL
+        .iter()
+        .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
+        .collect();
+    let pane_items = vec![
+        SelectItem::new(
+            ReadingPaneLayout::Right.id(),
+            t!("settings.reading_pane_right"),
+        ),
+        SelectItem::new(
+            ReadingPaneLayout::Bottom.id(),
+            t!("settings.reading_pane_bottom"),
+        ),
+        SelectItem::new(
+            ReadingPaneLayout::Hidden.id(),
+            t!("settings.reading_pane_hidden"),
+        ),
+    ];
+    let list_density_items = vec![
+        SelectItem::new(
+            ListDensity::Comfortable.id(),
+            t!("settings.density_comfortable"),
+        ),
+        SelectItem::new(ListDensity::Compact.id(), t!("settings.density_compact")),
+    ];
+    const ZOOM_PRESETS: [(&str, f32); 7] = [
+        ("85", 0.85),
+        ("90", 0.90),
+        ("100", 1.00),
+        ("110", 1.10),
+        ("125", 1.25),
+        ("140", 1.40),
+        ("150", 1.50),
+    ];
+    let zoom_items: Vec<SelectItem> = ZOOM_PRESETS
+        .iter()
+        .map(|&(id, _)| SelectItem::new(id, format!("{id}%")))
+        .collect();
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
         .map(|f| SelectItem::new(f.id(), f.display_name()))
@@ -384,41 +457,309 @@ fn appearance_tab(store: AppStore) -> View {
                                 .min_w(px(200.0))
                                 .gap_0p5()
                                 .child(
-                                    text(move || t!("settings.app_icon_title"))
+                                    text(move || t!("settings.look_title"))
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().card_foreground),
                                 )
                                 .child(
-                                    text(move || t!("settings.app_icon_hint"))
+                                    text(move || t!("settings.theme_hint"))
                                         .text_xs()
                                         .text_color(move || theme().muted_foreground),
                                 ),
                         )
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    text(move || t!("settings.app_icon_sync_shortcuts"))
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    ui_switch(
-                                        move || store.sync_shell_icon_shortcuts.get(),
-                                        move || {
-                                            Some(SharedString::from(t!(
-                                                "settings.app_icon_sync_shortcuts"
-                                            )))
-                                        },
-                                        move |on: &bool| store.set_sync_shell_icon_shortcuts(*on),
-                                    )
-                                    .test_id("app-icon-sync-shortcuts-switch"),
-                                ),
+                            ui_button(
+                                move || SharedString::from(t!("look.reset_defaults")),
+                                ButtonVariant::Ghost,
+                                ControlSize::Sm,
+                                Some(UiIcon::Undo),
+                                move || store.set_theme_choice(ThemeChoice::default()),
+                            )
+                            .test_id("settings-look-reset-btn"),
                         ),
                 )
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.style_label")),
+                    move || SharedString::from(t!(store.theme_choice.get().look.style.desc_key())),
+                    ui_select(
+                        style_items,
+                        move || Some(SharedString::from(store.theme_choice.get().look.style.id())),
+                        move || {
+                            SharedString::from(t!(store.theme_choice.get().look.style.label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.style_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(style) = UiStyle::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig { style, ..now.look },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-ui-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.theme")),
+                    move || SharedString::from(t!("look.color_theme_desc")),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(dynamic(move || {
+                            let choice = store.theme_choice.get();
+                            ui_theme_family_preview(choice.family, move || {
+                                store.theme_choice.get().contrast
+                            })
+                            .into_element()
+                        }))
+                        .child(
+                            ui_select(
+                                family_items,
+                                move || {
+                                    Some(SharedString::from(store.theme_choice.get().family.id))
+                                },
+                                move || {
+                                    SharedString::from(t!(store.theme_choice.get().family.name_key))
+                                },
+                                move || Some(SharedString::from(t!("settings.theme"))),
+                                move |next: &Option<SharedString>| {
+                                    if let Some(id) = next
+                                        && let Some(family) = find_family(id.as_ref())
+                                    {
+                                        let now = store.theme_choice.get_untracked();
+                                        store.set_theme_choice(ThemeChoice { family, ..now });
+                                    }
+                                },
+                            )
+                            .min_w(px(184.0))
+                            .test_id("settings-color-theme-select"),
+                        ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.appearance_label")),
+                    move || SharedString::from(t!("look.appearance_desc")),
+                    ui_select(
+                        appearance_items,
+                        move || {
+                            Some(SharedString::from(
+                                match store.theme_choice.get().appearance {
+                                    Appearance::Light => "light",
+                                    Appearance::Dark => "dark",
+                                    _ => "system",
+                                },
+                            ))
+                        },
+                        move || {
+                            SharedString::from(match store.theme_choice.get().appearance {
+                                Appearance::Light => t!("look.appearance_light"),
+                                Appearance::Dark => t!("look.appearance_dark"),
+                                _ => t!("look.appearance_system"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("look.appearance_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let appearance = match id.as_ref() {
+                                    "light" => Appearance::Light,
+                                    "dark" => Appearance::Dark,
+                                    _ => Appearance::System,
+                                };
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice { appearance, ..now });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-appearance-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.radius_label")),
+                    move || SharedString::from(t!("look.radius_desc")),
+                    ui_select(
+                        radius_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.theme_choice.get().look.radius.id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store.theme_choice.get().look.radius.label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.radius_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(radius) = UiRadius::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig { radius, ..now.look },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-radius-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.density_label")),
+                    move || SharedString::from(t!("look.density_desc")),
+                    ui_select(
+                        density_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.theme_choice.get().look.density.id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store
+                                .theme_choice
+                                .get()
+                                .look
+                                .density
+                                .label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.density_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(density) = UiDensity::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig {
+                                        density,
+                                        ..now.look
+                                    },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-density-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.menu_style_label")),
+                    move || SharedString::from(t!("look.menu_style_desc")),
+                    ui_select(
+                        menu_style_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.theme_choice.get().look.menu_style.id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store
+                                .theme_choice
+                                .get()
+                                .look
+                                .menu_style
+                                .label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.menu_style_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(menu_style) = UiMenuStyle::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig {
+                                        menu_style,
+                                        ..now.look
+                                    },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-menu-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("look.menu_accent_label")),
+                    move || SharedString::from(t!("look.menu_accent_desc")),
+                    ui_select(
+                        menu_accent_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.theme_choice.get().look.menu_accent.id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store
+                                .theme_choice
+                                .get()
+                                .look
+                                .menu_accent
+                                .label_key()))
+                        },
+                        move || Some(SharedString::from(t!("look.menu_accent_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(menu_accent) = UiMenuAccent::from_id(id.as_ref())
+                            {
+                                let now = store.theme_choice.get_untracked();
+                                store.set_theme_choice(ThemeChoice {
+                                    look: LookConfig {
+                                        menu_accent,
+                                        ..now.look
+                                    },
+                                    ..now
+                                });
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-menu-accent-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.high_contrast")),
+                    move || SharedString::from(t!("settings.high_contrast_hint")),
+                    ui_switch(
+                        move || store.theme_choice.get().contrast == Contrast::High,
+                        move || Some(SharedString::from(t!("settings.high_contrast"))),
+                        move |_: &bool| {
+                            let next = toggle_contrast(store.theme_choice.get_untracked());
+                            store.set_theme_choice(next);
+                        },
+                    ),
+                )),
+        )
+        .child(
+            ui_card()
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.app_icon_title")),
+                    move || SharedString::from(t!("settings.app_icon_hint")),
+                    ui_select(
+                        app_icon_items,
+                        move || Some(SharedString::from(store.app_icon.get().id())),
+                        move || SharedString::from(t!(store.app_icon.get().short_label_key())),
+                        move || Some(SharedString::from(t!("settings.app_icon_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(style) = AppIconStyle::from_id(id.as_ref())
+                            {
+                                store.set_app_icon(style);
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-app-icon-select"),
+                ))
                 .child(view().flex_row().flex_wrap().gap_3().children(
                     AppIconStyle::ALL.into_iter().map(move |style| {
                         ui_app_icon_tile(
@@ -431,25 +772,40 @@ fn appearance_tab(store: AppStore) -> View {
                         )
                         .test_id(&format!("app-icon-tile-{}", style.id()))
                     }),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.app_icon_sync_shortcuts")),
+                    move || SharedString::from(t!("settings.app_icon_hint")),
+                    ui_switch(
+                        move || store.sync_shell_icon_shortcuts.get(),
+                        move || Some(SharedString::from(t!("settings.app_icon_sync_shortcuts"))),
+                        move |on: &bool| store.set_sync_shell_icon_shortcuts(*on),
+                    )
+                    .test_id("app-icon-sync-shortcuts-switch"),
                 )),
         )
         .child(
             ui_card()
-                .child(
-                    view()
-                        .gap_0p5()
-                        .child(
-                            text(move || t!("settings.ui_icon_pack_title"))
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            text(move || t!("settings.ui_icon_pack_hint"))
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.ui_icon_pack_title")),
+                    move || SharedString::from(t!("settings.ui_icon_pack_hint")),
+                    ui_select(
+                        icon_pack_items,
+                        move || Some(SharedString::from(store.ui_icon_pack.get().id())),
+                        move || SharedString::from(t!(store.ui_icon_pack.get().label_key())),
+                        move || Some(SharedString::from(t!("settings.ui_icon_pack_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Some(pack) = UiIconPack::from_id(id.as_ref())
+                            {
+                                store.set_ui_icon_pack(pack);
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-ui-icon-pack-select"),
+                ))
                 .child(view().flex_row().flex_wrap().gap_3().children(
                     UiIconPack::ALL.into_iter().map(move |pack| {
                         ui_icon_pack_tile(
@@ -468,45 +824,6 @@ fn appearance_tab(store: AppStore) -> View {
         .child(
             ui_card()
                 .child(
-                    text(move || t!("settings.theme"))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    text(move || t!("settings.theme_hint"))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(FAMILIES.iter().map(|family| {
-                            ui_theme_chip(
-                                move || SharedString::from(t!(family.name_key)),
-                                move || store.theme_choice.get().family.id == family.id,
-                                ui_theme_family_preview(family, move || {
-                                    store.theme_choice.get().contrast
-                                }),
-                                move || {
-                                    let now = store.theme_choice.get_untracked();
-                                    store.set_theme_choice(ThemeChoice {
-                                        family,
-                                        appearance: family
-                                            .preferred_appearance
-                                            .unwrap_or(now.appearance),
-                                        ..now
-                                    });
-                                },
-                            )
-                        })),
-                ),
-        )
-        .child(
-            ui_card()
-                .child(
                     text(move || t!("settings.layout_title"))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -515,38 +832,50 @@ fn appearance_tab(store: AppStore) -> View {
                 .child(setting_row(
                     move || SharedString::from(t!("settings.reading_pane_label")),
                     move || SharedString::from(t!("settings.layout_title")),
-                    ui_tabs()
-                        .child(ui_tab(
-                            move || SharedString::from(t!("settings.reading_pane_right")),
-                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Right,
-                            move || store.set_reading_pane_layout(ReadingPaneLayout::Right),
-                        ))
-                        .child(ui_tab(
-                            move || SharedString::from(t!("settings.reading_pane_bottom")),
-                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Bottom,
-                            move || store.set_reading_pane_layout(ReadingPaneLayout::Bottom),
-                        ))
-                        .child(ui_tab(
-                            move || SharedString::from(t!("settings.reading_pane_hidden")),
-                            move || store.reading_pane_layout.get() == ReadingPaneLayout::Hidden,
-                            move || store.set_reading_pane_layout(ReadingPaneLayout::Hidden),
-                        )),
+                    ui_select(
+                        pane_items,
+                        move || Some(SharedString::from(store.reading_pane_layout.get().id())),
+                        move || {
+                            SharedString::from(match store.reading_pane_layout.get() {
+                                ReadingPaneLayout::Right => t!("settings.reading_pane_right"),
+                                ReadingPaneLayout::Bottom => t!("settings.reading_pane_bottom"),
+                                ReadingPaneLayout::Hidden => t!("settings.reading_pane_hidden"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.reading_pane_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_reading_pane_layout(ReadingPaneLayout::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-reading-pane-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
                     move || SharedString::from(t!("settings.density_label")),
                     move || SharedString::from(t!("settings.layout_title")),
-                    ui_tabs()
-                        .child(ui_tab(
-                            move || SharedString::from(t!("settings.density_comfortable")),
-                            move || store.list_density.get() == ListDensity::Comfortable,
-                            move || store.set_list_density(ListDensity::Comfortable),
-                        ))
-                        .child(ui_tab(
-                            move || SharedString::from(t!("settings.density_compact")),
-                            move || store.list_density.get() == ListDensity::Compact,
-                            move || store.set_list_density(ListDensity::Compact),
-                        )),
+                    ui_select(
+                        list_density_items,
+                        move || Some(SharedString::from(store.list_density.get().id())),
+                        move || {
+                            SharedString::from(match store.list_density.get() {
+                                ListDensity::Comfortable => t!("settings.density_comfortable"),
+                                ListDensity::Compact => t!("settings.density_compact"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.density_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_list_density(ListDensity::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-list-density-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -566,19 +895,6 @@ fn appearance_tab(store: AppStore) -> View {
         .child(
             ui_card()
                 .child(setting_row(
-                    move || SharedString::from(t!("settings.high_contrast")),
-                    move || SharedString::from(t!("settings.high_contrast_hint")),
-                    ui_switch(
-                        move || store.theme_choice.get().contrast == Contrast::High,
-                        move || Some(SharedString::from(t!("settings.high_contrast"))),
-                        move |_: &bool| {
-                            let next = toggle_contrast(store.theme_choice.get_untracked());
-                            store.set_theme_choice(next);
-                        },
-                    ),
-                ))
-                .child(ui_separator())
-                .child(setting_row(
                     move || SharedString::from(t!("settings.language")),
                     move || SharedString::from(t!("settings.language_hint")),
                     ui_select(
@@ -591,7 +907,8 @@ fn appearance_tab(store: AppStore) -> View {
                                 store.set_language(AppLanguage::from_tag(tag.as_ref()));
                             }
                         },
-                    ),
+                    )
+                    .min_w(px(184.0)),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -607,50 +924,69 @@ fn appearance_tab(store: AppStore) -> View {
                                 store.set_reading_font(ReadingFont::from_id(id.as_ref()));
                             }
                         },
-                    ),
+                    )
+                    .min_w(px(184.0)),
                 ))
                 .child(ui_separator())
-                .child(
+                .child(setting_row(
+                    move || {
+                        SharedString::from(t!(
+                            "settings.ui_zoom",
+                            percent = ((store.ui_zoom.get() * 100.0).round() as i32).to_string()
+                        ))
+                    },
+                    move || SharedString::from(t!("look.zoom_desc")),
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap_1p5()
                         .child(
-                            text(move || {
-                                t!(
-                                    "settings.ui_zoom",
-                                    percent =
-                                        ((store.ui_zoom.get() * 100.0).round() as i32).to_string()
-                                )
-                            })
-                            .text_sm()
-                            .tabular_nums()
-                            .text_color(move || theme().card_foreground),
+                            ui_select(
+                                zoom_items,
+                                move || {
+                                    let pct = (store.ui_zoom.get() * 100.0).round() as i32;
+                                    let nearest = ZOOM_PRESETS
+                                        .iter()
+                                        .min_by_key(|&&(_, s)| {
+                                            ((s * 100.0).round() as i32 - pct).abs()
+                                        })
+                                        .map_or("100", |&(id, _)| id);
+                                    Some(SharedString::from(nearest))
+                                },
+                                move || {
+                                    SharedString::from(format!(
+                                        "{}%",
+                                        (store.ui_zoom.get() * 100.0).round() as i32
+                                    ))
+                                },
+                                move || Some(SharedString::from(t!("look.zoom_desc"))),
+                                move |next: &Option<SharedString>| {
+                                    if let Some(id) = next
+                                        && let Some(&(_, scale)) =
+                                            ZOOM_PRESETS.iter().find(|&&(k, _)| k == id.as_ref())
+                                    {
+                                        store.set_ui_zoom(scale);
+                                    }
+                                },
+                            )
+                            .min_w(px(110.0))
+                            .test_id("settings-ui-zoom-select"),
                         )
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_1()
-                                .child(ui_icon_button(
-                                    UiIcon::Minus,
-                                    move || {
-                                        Some(SharedString::from(t!("viewport.font_size_decrease")))
-                                    },
-                                    ControlSize::Sm,
-                                    || false,
-                                    move || store.set_ui_zoom(store.ui_zoom.get_untracked() - 0.1),
-                                ))
-                                .child(ui_icon_button(
-                                    UiIcon::Plus,
-                                    move || {
-                                        Some(SharedString::from(t!("viewport.font_size_increase")))
-                                    },
-                                    ControlSize::Sm,
-                                    || false,
-                                    move || store.set_ui_zoom(store.ui_zoom.get_untracked() + 0.1),
-                                )),
-                        ),
-                ),
+                        .child(ui_icon_button(
+                            UiIcon::Minus,
+                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || store.set_ui_zoom(store.ui_zoom.get_untracked() - 0.1),
+                        ))
+                        .child(ui_icon_button(
+                            UiIcon::Plus,
+                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
+                            ControlSize::Sm,
+                            || false,
+                            move || store.set_ui_zoom(store.ui_zoom.get_untracked() + 0.1),
+                        )),
+                )),
         )
 }
 
@@ -1149,7 +1485,7 @@ fn packs_tab(store: AppStore) -> View {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Key, 16.0, move || theme().primary))
+                                .child(icon(UiIcon::Key, 28.0, move || theme().primary))
                                 .child(ui_badge(
                                     move || {
                                         SharedString::from(if key_present {
@@ -1305,6 +1641,11 @@ fn portability_tab(store: AppStore) -> View {
 
 fn intelligence_tab(store: AppStore) -> View {
     let byok_api_key = signal(String::new());
+    let ai_mode_items = vec![
+        SelectItem::new("air_gapped", t!("settings.ai_mode_airgapped")),
+        SelectItem::new("local_slm", t!("settings.ai_slm_pack")),
+        SelectItem::new("byok", t!("settings.ai_mode_byok")),
+    ];
 
     effect(move || {
         let ep = store.byok_endpoint.get();
@@ -1318,35 +1659,45 @@ fn intelligence_tab(store: AppStore) -> View {
         }))
         .child(
             ui_card()
-                .child(
-                    text(move || t!("settings.intelligence_hint"))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
                 .child(setting_row(
-                    move || {
-                        SharedString::from(match store.ai_privacy_mode.get() {
-                            AiPrivacyMode::AirGapped => t!("settings.ai_mode_airgapped"),
-                            _ => t!("settings.ai_mode_byok"),
-                        })
-                    },
+                    move || SharedString::from(t!("settings.intelligence")),
                     move || SharedString::from(t!("settings.intelligence_hint")),
-                    ui_switch(
-                        move || store.ai_privacy_mode.get() != AiPrivacyMode::AirGapped,
-                        move || Some(SharedString::from(t!("settings.ai_mode_byok"))),
-                        move |on: &bool| {
-                            let mode = if *on {
-                                AiPrivacyMode::ByokWithExplicitConsent
-                            } else {
-                                AiPrivacyMode::AirGapped
-                            };
-                            store.ai_privacy_mode.set(mode);
-                            store.update_and_persist_settings(|s| s.ai_privacy_mode = mode);
+                    ui_select(
+                        ai_mode_items,
+                        move || {
+                            Some(SharedString::from(match store.ai_privacy_mode.get() {
+                                AiPrivacyMode::AirGapped => "air_gapped",
+                                AiPrivacyMode::LocalSlmPackOnly => "local_slm",
+                                AiPrivacyMode::ByokWithExplicitConsent => "byok",
+                            }))
                         },
-                    ),
+                        move || {
+                            SharedString::from(match store.ai_privacy_mode.get() {
+                                AiPrivacyMode::AirGapped => t!("settings.ai_mode_airgapped"),
+                                AiPrivacyMode::LocalSlmPackOnly => t!("settings.ai_slm_pack"),
+                                AiPrivacyMode::ByokWithExplicitConsent => {
+                                    t!("settings.ai_mode_byok")
+                                }
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.intelligence"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                let mode = match id.as_ref() {
+                                    "local_slm" => AiPrivacyMode::LocalSlmPackOnly,
+                                    "byok" => AiPrivacyMode::ByokWithExplicitConsent,
+                                    _ => AiPrivacyMode::AirGapped,
+                                };
+                                store.ai_privacy_mode.set(mode);
+                                store.update_and_persist_settings(|s| s.ai_privacy_mode = mode);
+                            }
+                        },
+                    )
+                    .min_w(px(200.0))
+                    .test_id("settings-ai-mode-select"),
                 ))
                 .child(when(
-                    move || store.ai_privacy_mode.get() != AiPrivacyMode::AirGapped,
+                    move || store.ai_privacy_mode.get() == AiPrivacyMode::ByokWithExplicitConsent,
                     move || {
                         view()
                             .gap_2()

@@ -15,8 +15,19 @@ use nsh_base::{
 use nsh_core::element::ImageSrc;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
+use nsh_ui::components::button::{
+    BUTTON_DEFAULT_FOREGROUND, BUTTON_DESTRUCTIVE_FOREGROUND, BUTTON_GHOST_FOREGROUND,
+    BUTTON_OUTLINE_FOREGROUND, BUTTON_SECONDARY_FOREGROUND,
+};
+use nsh_ui::components::card::{CARD_BORDER, CARD_GAP, CARD_PADDING, CARD_RADIUS, CARD_SHADOW};
+use nsh_ui::components::tabs::{
+    TABS_LIST, TABS_LIST_BORDER, TABS_LIST_PADDING, TABS_LIST_RADIUS, TABS_TRIGGER_FOREGROUND,
+    TABS_TRIGGER_PADDING_X, TABS_TRIGGER_RADIUS, TABS_TRIGGER_SELECTED,
+    TABS_TRIGGER_SELECTED_BORDER, TABS_TRIGGER_SELECTED_FOREGROUND, TABS_TRIGGER_SELECTED_SHADOW,
+};
+use nsh_ui::foundation::shadow as nsh_shadow;
 use nsh_ui::theme::{
-    semantic::{RADIUS_LG, RADIUS_MD, RADIUS_XL},
+    semantic::{BORDER_WIDTH, CARD, CARD_FOREGROUND, RADIUS_LG, RADIUS_MD},
     theme as nsh_ui_theme,
 };
 use nsh_ui::{
@@ -142,11 +153,13 @@ pub enum BadgeTone {
 }
 
 fn button_fg(variant: ButtonVariant) -> AdaptiveColor {
+    let t = nsh_ui_theme();
     match variant {
-        ButtonVariant::Primary => theme().primary_foreground,
-        ButtonVariant::Secondary => theme().secondary_foreground,
-        ButtonVariant::Outline | ButtonVariant::Ghost => theme().foreground,
-        ButtonVariant::Danger => destructive_foreground(),
+        ButtonVariant::Primary => t.color(BUTTON_DEFAULT_FOREGROUND),
+        ButtonVariant::Secondary => t.color(BUTTON_SECONDARY_FOREGROUND),
+        ButtonVariant::Outline => t.color(BUTTON_OUTLINE_FOREGROUND),
+        ButtonVariant::Ghost => t.color(BUTTON_GHOST_FOREGROUND),
+        ButtonVariant::Danger => t.color(BUTTON_DESTRUCTIVE_FOREGROUND),
     }
 }
 
@@ -275,27 +288,39 @@ pub fn ui_select(
         .on_change(on_change)
 }
 
-/// Styled horizontal tab strip aligned to `nsh-ui`'s `Tabs` surface, radius, and indicator tokens.
+/// Styled horizontal tab strip driven directly by `nsh-ui`'s `Tabs` surface, border, padding,
+/// radius, and indicator shadow tokens so every visual style (`Showcase`, `Sharp`, `Crisp`, etc.)
+/// reshapes tab strips consistently.
 pub fn ui_tabs() -> TabsElement {
     let t = nsh_ui_theme();
     tabs()
         .flex_row()
         .items_center()
         .gap_1()
-        .p(px(2.0))
-        .rounded(move || t.length(RADIUS_LG))
+        .p(move || t.length(TABS_LIST_PADDING))
+        .rounded(move || t.length(TABS_LIST_RADIUS))
         .border_curve(BorderCurve::Continuous)
-        .bg(move || theme().muted)
+        .bg(move || t.color(TABS_LIST))
+        .border(move || t.length(BORDER_WIDTH))
+        .border_color(move || t.color(TABS_LIST_BORDER))
         .indicator_style(move |s| {
-            s.top(px(2.0))
-                .bottom(px(2.0))
-                .rounded(move || (t.length(RADIUS_LG) - px(2.0)).max(px(4.0)))
-                .bg(move || theme().background)
-                .shadow_sm()
+            s.top(move || t.length(TABS_LIST_PADDING))
+                .bottom(move || t.length(TABS_LIST_PADDING))
+                .rounded(move || t.length(TABS_TRIGGER_RADIUS).max(px(0.0)))
+                .bg(move || t.color(TABS_TRIGGER_SELECTED))
+                .border(move || t.length(BORDER_WIDTH))
+                .border_color(move || t.color(TABS_TRIGGER_SELECTED_BORDER))
+                .style_with(move |st| {
+                    st.shadow(nsh_shadow::box_shadows(
+                        t,
+                        nsh_shadow::level(t.number(TABS_TRIGGER_SELECTED_SHADOW)),
+                    ))
+                })
         })
 }
 
-/// Single selectable tab button aligned to `nsh-ui` tab sizing and focus ring tokens.
+/// Single selectable tab button driven by `nsh-ui`'s `TabsTrigger` radius, padding, and foreground
+/// tokens.
 pub fn ui_tab(
     label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
@@ -305,9 +330,9 @@ pub fn ui_tab(
     tab()
         .selected(selected)
         .on_press(move |_: &()| on_press())
-        .px_2p5()
+        .px(move || t.length(TABS_TRIGGER_PADDING_X))
         .py_1()
-        .rounded(move || (t.length(RADIUS_LG) - px(2.0)).max(px(4.0)))
+        .rounded(move || t.length(TABS_TRIGGER_RADIUS).max(px(0.0)))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
@@ -315,9 +340,9 @@ pub fn ui_tab(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if selected() {
-                        theme().foreground
+                        t.color(TABS_TRIGGER_SELECTED_FOREGROUND)
                     } else {
-                        theme().muted_foreground
+                        t.color(TABS_TRIGGER_FOREGROUND)
                     }
                 }),
         )
@@ -703,11 +728,11 @@ pub fn ui_icon_pack_tile(
                     .items_center()
                     .gap_3()
                     .py_1()
-                    .child(icon_in_pack(pack, UiIcon::Inbox, 20.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Mail, 20.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Folder, 20.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Lock, 20.0, preview_tint))
-                    .child(icon_in_pack(pack, UiIcon::Star, 20.0, preview_tint)),
+                    .child(icon_in_pack(pack, UiIcon::Inbox, 28.0, preview_tint))
+                    .child(icon_in_pack(pack, UiIcon::Mail, 28.0, preview_tint))
+                    .child(icon_in_pack(pack, UiIcon::Folder, 28.0, preview_tint))
+                    .child(icon_in_pack(pack, UiIcon::Lock, 28.0, preview_tint))
+                    .child(icon_in_pack(pack, UiIcon::Star, 28.0, preview_tint)),
             )
             .child(
                 text(description)
@@ -774,20 +799,25 @@ pub fn ui_email_cta_button(
         )
 }
 
-/// Surface container card aligned with `nsh-ui` `Card` radius (`radius-xl`), spacing (`p-5`,
-/// `gap-3.5`), hairline border, and restrained `shadow-sm` elevation.
+/// Surface container card driven directly by `nsh-ui`'s `Card` tokens (`card-padding`,
+/// `card-gap`, `card-radius`, `card-border`, `card-shadow`, `border-width`).
 pub fn ui_card() -> View {
     let t = nsh_ui_theme();
     view()
-        .p_5()
-        .gap_3p5()
-        .rounded(move || t.length(RADIUS_XL))
+        .p(move || t.length(CARD_PADDING))
+        .gap(move || t.length(CARD_GAP))
+        .rounded(move || t.length(CARD_RADIUS))
         .border_curve(BorderCurve::Continuous)
-        .bg(move || theme().card)
-        .text_color(move || theme().card_foreground)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_sm()
+        .bg(move || t.color(CARD))
+        .text_color(move || t.color(CARD_FOREGROUND))
+        .border(move || t.length(BORDER_WIDTH))
+        .border_color(move || t.color(CARD_BORDER))
+        .style_with(move |s| {
+            s.shadow(nsh_shadow::box_shadows(
+                t,
+                nsh_shadow::level(t.number(CARD_SHADOW)),
+            ))
+        })
 }
 
 /// Single hairline horizontal separator backed by `nsh_ui::separator()` and EcclesiaMail's
@@ -871,8 +901,9 @@ pub fn ui_section_header(title: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-/// Consistent navigation rail row with icon slot, label, optional count badge, and active tint
-/// aligned to `nsh-ui` control height and radius tokens.
+/// Consistent navigation rail row with 28px icon slot, label, optional count badge, and active
+/// tint aligned to `nsh-ui` radius and sidebar tokens (shared by the main left rail and Settings
+/// sidebar).
 pub fn ui_nav_row(
     kind: UiIcon,
     label: impl IntoReactive<SharedString>,
@@ -893,12 +924,12 @@ pub fn ui_nav_row(
             .on_press(on_press)
             .selected(selected)
             .w_full()
-            .min_h(px(32.0))
+            .min_h(px(40.0))
             .px_2p5()
-            .py_1()
+            .py_1p5()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_2p5()
             .rounded(move || t.length(RADIUS_MD))
             .border_curve(BorderCurve::Continuous)
             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.60)))
@@ -910,10 +941,12 @@ pub fn ui_nav_row(
             })
             .child(
                 view()
-                    .w(px(18.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .flex_shrink(0.0)
                     .items_center()
                     .justify_center()
-                    .child(icon(kind, 15.0, fg)),
+                    .child(icon(kind, 28.0, fg)),
             )
             .child(
                 text(label)

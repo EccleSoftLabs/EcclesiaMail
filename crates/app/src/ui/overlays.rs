@@ -7,11 +7,25 @@ use nsh_base::{
     Anchor, ContextMenuElement, HoverCardElement, MenuElement, MenuItemElement, PopoverElement,
     SheetElement, SheetEvent, SubmenuElement, ToastManager, ToastMotion, ToastOptions,
     ToastStackState, context_menu, hover_card, menu, menu_item, menu_separator, popover, sheet,
-    submenu, theme, toast, toast_stack,
+    submenu, toast, toast_stack,
 };
 use nsh_core::LiveRegion;
 use nsh_core::prelude::*;
 use nsh_core::time::now;
+use nsh_ui::components::dialog::DIALOG_RADIUS;
+use nsh_ui::components::sheet::{SHEET, SHEET_BORDER, SHEET_SHADOW};
+use nsh_ui::components::toast::{
+    TOAST, TOAST_BORDER, TOAST_FOREGROUND, TOAST_RADIUS, TOAST_SHADOW,
+};
+use nsh_ui::foundation::menu::{
+    MENU_ITEM_FOCUS, MENU_ITEM_FOCUS_FOREGROUND, MENU_ITEM_GAP, MENU_ITEM_ICON_FOREGROUND,
+    MENU_ITEM_PADDING_X, MENU_ITEM_RADIUS, MENU_SEPARATOR,
+};
+use nsh_ui::foundation::shadow as nsh_shadow;
+use nsh_ui::theme::{
+    semantic::{BORDER_WIDTH, POPOVER_FOREGROUND},
+    theme as nsh_ui_theme,
+};
 use nsh_ui::{TooltipElement, tooltip as nsh_ui_tooltip};
 
 use crate::ui::controls::{ButtonVariant, ControlSize, ui_button, ui_kbd};
@@ -47,68 +61,74 @@ pub fn ui_hover_card(trigger: impl IntoElement) -> HoverCardElement {
         .trigger(trigger)
 }
 
-/// Styled menu action row with optional icon and shortcut hint.
+/// Styled menu action row driven by `nsh-ui`'s `menu-*` tokens (`menu-item-focus`,
+/// `menu-item-radius`, `menu-item-padding-x`) with optional icon and shortcut keycap.
 pub fn ui_menu_item(
     label: impl IntoReactive<SharedString>,
     leading_icon: Option<UiIcon>,
     shortcut: Option<SharedString>,
     on_select: impl Fn() + 'static,
 ) -> MenuItemElement {
+    let t = nsh_ui_theme();
     with_row_motion(
         menu_item()
             .on_select(on_select)
-            .px_2p5()
+            .px(move || t.length(MENU_ITEM_PADDING_X))
             .py_1p5()
             .flex_row()
             .items_center()
-            .gap_2()
-            .rounded(px(6.0))
-            .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().accent))
+            .gap(move || t.length(MENU_ITEM_GAP))
+            .rounded(move || t.length(MENU_ITEM_RADIUS).max(px(0.0)))
+            .text_color(move || t.color(POPOVER_FOREGROUND))
+            .hover(|s| {
+                s.bg(move || t.color(MENU_ITEM_FOCUS))
+                    .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
+            })
+            .active(|s| {
+                s.bg(move || t.color(MENU_ITEM_FOCUS))
+                    .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
+            })
             .child(
                 view().w(px(16.0)).items_center().justify_center().children(
-                    leading_icon.map(|k| icon(k, 14.0, move || theme().popover_foreground)),
+                    leading_icon.map(|k| icon(k, 14.0, move || t.color(POPOVER_FOREGROUND))),
                 ),
             )
-            .child(
-                text(label)
-                    .flex_1()
-                    .text_sm()
-                    .text_color(move || theme().popover_foreground),
-            )
+            .child(text(label).flex_1().text_sm())
             .children(shortcut.map(ui_kbd)),
     )
 }
 
-/// Styled cascading submenu row ending in a crisp geometric right chevron SVG.
+/// Styled cascading submenu row driven by `nsh-ui`'s `menu-*` tokens.
 pub fn ui_submenu(label: impl IntoReactive<SharedString>) -> SubmenuElement {
+    let t = nsh_ui_theme();
     submenu().trigger(
         view()
-            .px_2p5()
+            .px(move || t.length(MENU_ITEM_PADDING_X))
             .py_1p5()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_2()
-            .rounded(px(6.0))
-            .hover(|s| s.bg(move || theme().accent))
-            .child(
-                text(label)
-                    .text_sm()
-                    .text_color(move || theme().popover_foreground),
-            )
+            .gap(move || t.length(MENU_ITEM_GAP))
+            .rounded(move || t.length(MENU_ITEM_RADIUS).max(px(0.0)))
+            .text_color(move || t.color(POPOVER_FOREGROUND))
+            .hover(|s| {
+                s.bg(move || t.color(MENU_ITEM_FOCUS))
+                    .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
+            })
+            .child(text(label).text_sm())
             .child(icon(UiIcon::ChevronRight, 14.0, move || {
-                theme().muted_foreground
+                t.color(MENU_ITEM_ICON_FOREGROUND)
             })),
     )
 }
 
-/// Styled menu hairline separator.
+/// Styled menu hairline separator driven by `nsh-ui`'s `menu-separator` token.
 pub fn ui_menu_separator() -> impl IntoElement {
+    let t = nsh_ui_theme();
     menu_separator()
-        .h(px(1.0))
+        .h(move || t.length(BORDER_WIDTH))
         .my_1()
-        .bg(move || theme().border)
+        .bg(move || t.color(MENU_SEPARATOR))
 }
 
 /// Styled anchored popover wrapping `nsh_base::popover()`.
@@ -116,8 +136,9 @@ pub fn ui_popover(trigger: impl IntoElement) -> PopoverElement {
     popover().offset(px(6.0)).margin(px(8.0)).trigger(trigger)
 }
 
-/// Styled edge-sliding sheet wrapping `nsh_base::sheet()`.
+/// Styled edge-sliding sheet wrapping `nsh_base::sheet()` with `nsh-ui` `sheet-*` tokens.
 pub fn ui_sheet(open: Signal<bool>, content: impl IntoElement) -> SheetElement {
+    let t = nsh_ui_theme();
     sheet()
         .open(move || Some(open.get()))
         .on_open_change(move |ev: &SheetEvent| {
@@ -128,12 +149,17 @@ pub fn ui_sheet(open: Signal<bool>, content: impl IntoElement) -> SheetElement {
         .child(
             view()
                 .p_6()
-                .rounded_t(px(14.0))
+                .rounded_t(move || t.length(DIALOG_RADIUS))
                 .border_curve(BorderCurve::Continuous)
-                .bg(move || theme().popover)
-                .border_t_1()
-                .border_color(move || theme().border)
-                .shadow_lg()
+                .bg(move || t.color(SHEET))
+                .border_t(move || t.length(BORDER_WIDTH))
+                .border_color(move || t.color(SHEET_BORDER))
+                .style_with(move |s| {
+                    s.shadow(nsh_shadow::box_shadows(
+                        t,
+                        nsh_shadow::level(t.number(SHEET_SHADOW)),
+                    ))
+                })
                 .child(content),
         )
 }
@@ -270,6 +296,7 @@ impl ToastController {
     pub fn view(&self, on_action: impl Fn(&str) + Copy + 'static) -> impl IntoElement {
         let controller = *self;
         let stack_state = controller.state.with(|s| *s);
+        let t = nsh_ui_theme();
         toast_stack()
             .placement(Anchor::BottomCenter)
             .state(stack_state)
@@ -291,14 +318,19 @@ impl ToastController {
                         .gap_3()
                         .px_4()
                         .py_2p5()
-                        .rounded(px(10.0))
+                        .rounded(move || t.length(TOAST_RADIUS))
                         .border_curve(BorderCurve::Continuous)
-                        .bg(move || theme().popover)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .shadow_lg()
-                        .when(!reduce_motion(), |t| {
-                            t.transition_all()
+                        .bg(move || t.color(TOAST))
+                        .border(move || t.length(BORDER_WIDTH))
+                        .border_color(move || t.color(TOAST_BORDER))
+                        .style_with(move |s| {
+                            s.shadow(nsh_shadow::box_shadows(
+                                t,
+                                nsh_shadow::level(t.number(TOAST_SHADOW)),
+                            ))
+                        })
+                        .when(!reduce_motion(), |el| {
+                            el.transition_all()
                                 .duration(FAST_MS)
                                 .starting_class("opacity-0 translate-y-2")
                                 .ending_class("opacity-0 scale-95")
@@ -308,7 +340,7 @@ impl ToastController {
                                 .accessibility_live_region(|| LiveRegion::Polite)
                                 .flex_1()
                                 .text_sm()
-                                .text_color(move || theme().popover_foreground),
+                                .text_color(move || t.color(TOAST_FOREGROUND)),
                         )
                         .child(when(action_btn_visible, move || {
                             ui_button(

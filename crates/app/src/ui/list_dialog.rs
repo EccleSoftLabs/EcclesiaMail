@@ -10,6 +10,11 @@ use std::rc::Rc;
 use nsh_base::{CommandElement, dialog, theme};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
+use nsh_ui::components::dialog::{
+    DIALOG, DIALOG_BORDER, DIALOG_FOREGROUND, DIALOG_RADIUS, DIALOG_SHADOW,
+};
+use nsh_ui::foundation::shadow as nsh_shadow;
+use nsh_ui::theme::{semantic::BORDER_WIDTH, theme as nsh_ui_theme};
 
 use crate::i18n::current_direction;
 
@@ -18,9 +23,6 @@ pub const PALETTE_TOP_OFFSET: Points = px(72.0);
 
 /// Palette card width (`560px`).
 pub const PALETTE_WIDTH: Points = px(560.0);
-
-/// Corner radius for floating dialog and palette cards (`12px`).
-const CARD_RADIUS: Points = px(12.0);
 
 /// Test id on the transparent click-outside dismissal backdrop.
 pub const BACKDROP_TEST_ID: &str = "dialog-backdrop";
@@ -33,13 +35,14 @@ pub const fn use_native_dialog_window() -> bool {
 }
 
 /// Applies EcclesiaMail's palette styling to an `nsh_base::command()` element (`560px` wide,
-/// `max-h-96` = `384px` max viewport height, theme tokens throughout).
+/// `max-h-96` = `384px` max viewport height, driven by `nsh-ui` `dialog-*` tokens).
 #[must_use]
 pub fn style_command(list: CommandElement) -> CommandElement {
+    let t = nsh_ui_theme();
     list.search_bar_class("flex-row items-center h-12 px-4 border-b border-border")
         .search_class("flex-1 text-base")
         .search_style(|s| {
-            s.text_color(move || theme().popover_foreground)
+            s.text_color(move || t.color(DIALOG_FOREGROUND))
                 .placeholder_color(move || theme().muted_foreground)
                 .caret_color(move || theme().primary)
         })
@@ -50,25 +53,38 @@ pub fn style_command(list: CommandElement) -> CommandElement {
              focus:bg-accent focus:text-accent-foreground checked:font-medium",
         )
         .w(PALETTE_WIDTH)
-        .bg(move || theme().popover)
-        .rounded(CARD_RADIUS)
+        .bg(move || t.color(DIALOG))
+        .rounded(move || t.length(DIALOG_RADIUS))
         .border_curve(BorderCurve::Continuous)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_lg()
+        .border(move || t.length(BORDER_WIDTH))
+        .border_color(move || t.color(DIALOG_BORDER))
+        .style_with(move |s| {
+            s.shadow(nsh_shadow::box_shadows(
+                t,
+                nsh_shadow::level(t.number(DIALOG_SHADOW)),
+            ))
+        })
 }
 
-/// Wraps modal card content inside EcclesiaMail's elevated popover card frame.
+/// Wraps modal card content inside EcclesiaMail's elevated dialog frame driven by `nsh-ui`'s
+/// `dialog-*` tokens (`dialog-radius`, `dialog-border`, `dialog-shadow`).
 #[must_use]
 pub fn dialog_card(content: View) -> View {
+    let t = nsh_ui_theme();
     content
         .overflow_hidden()
-        .bg(move || theme().popover)
-        .rounded(CARD_RADIUS)
+        .bg(move || t.color(DIALOG))
+        .text_color(move || t.color(DIALOG_FOREGROUND))
+        .rounded(move || t.length(DIALOG_RADIUS))
         .border_curve(BorderCurve::Continuous)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_lg()
+        .border(move || t.length(BORDER_WIDTH))
+        .border_color(move || t.color(DIALOG_BORDER))
+        .style_with(move |s| {
+            s.shadow(nsh_shadow::box_shadows(
+                t,
+                nsh_shadow::level(t.number(DIALOG_SHADOW)),
+            ))
+        })
 }
 
 /// Where an in-window modal card sits inside the window.

@@ -10,7 +10,13 @@ use nsh_core::GlassEffect;
 use nsh_core::element::StyleRefinement;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
-use nsh_ui::theme::{semantic::RADIUS_LG, theme as nsh_ui_theme};
+use nsh_ui::foundation::menu::MENU_PADDING;
+use nsh_ui::foundation::popup::{POPOVER_BORDER, POPOVER_RADIUS, POPOVER_SHADOW};
+use nsh_ui::foundation::shadow as nsh_shadow;
+use nsh_ui::theme::{
+    semantic::{BORDER_WIDTH, POPOVER, POPOVER_FOREGROUND},
+    theme as nsh_ui_theme,
+};
 
 use crate::theme::{
     canvas_bg, canvas_fg, paper_dark_bg, paper_dark_fg, paper_light_bg, paper_light_fg,
@@ -67,37 +73,41 @@ pub fn shell_rail_surface(rail: View) -> View {
     }
 }
 
-/// Unified floating popup surface shared across `Menu`, `Popover`, `Select`, and `Tooltip`.
-///
-/// Uses bare Liquid Glass on iOS 26+, tinted Liquid Glass + blur on macOS 26+, near-opaque `0.96`
-/// Acrylic-safe fill on Windows 11, and crisp opaque surface on Linux.
+/// Unified floating popup surface shared across `Menu`, `Popover`, `Select`, and `Tooltip`,
+/// driven directly by `nsh-ui`'s `popover-*` and `menu-padding` tokens.
 #[must_use]
 pub fn floating_popup_style(s: StyleRefinement) -> StyleRefinement {
     let t = nsh_ui_theme();
     let base = s
-        .p_1()
-        .rounded(move || t.length(RADIUS_LG))
-        .border_curve(BorderCurve::Continuous);
+        .p(move || t.length(MENU_PADDING))
+        .rounded(move || t.length(POPOVER_RADIUS))
+        .border_curve(BorderCurve::Continuous)
+        .text_color(move || t.color(POPOVER_FOREGROUND));
     if is_ios_liquid_glass() {
         base.glass_effect(GlassEffect::Regular)
             .backdrop_blur(px(20.0))
     } else if is_macos_liquid_glass() {
         base.glass_effect(GlassEffect::Regular)
             .backdrop_blur(px(24.0))
-            .bg(move || theme().popover.opacity(0.76))
-            .border_1()
-            .border_color(move || theme().border.opacity(0.5))
-            .shadow_lg()
-    } else if os() == Os::Windows {
-        base.bg(move || theme().popover)
-            .border_1()
-            .border_color(move || theme().border)
-            .shadow_lg()
+            .bg(move || t.color(POPOVER).opacity(0.76))
+            .border(move || t.length(BORDER_WIDTH))
+            .border_color(move || t.color(POPOVER_BORDER).opacity(0.5))
+            .style_with(move |st| {
+                st.shadow(nsh_shadow::box_shadows(
+                    t,
+                    nsh_shadow::level(t.number(POPOVER_SHADOW)),
+                ))
+            })
     } else {
-        base.bg(move || theme().popover)
-            .border_1()
-            .border_color(move || theme().border)
-            .shadow_lg()
+        base.bg(move || t.color(POPOVER))
+            .border(move || t.length(BORDER_WIDTH))
+            .border_color(move || t.color(POPOVER_BORDER))
+            .style_with(move |st| {
+                st.shadow(nsh_shadow::box_shadows(
+                    t,
+                    nsh_shadow::level(t.number(POPOVER_SHADOW)),
+                ))
+            })
     }
 }
 

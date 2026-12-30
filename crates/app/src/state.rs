@@ -5364,6 +5364,7 @@ impl AppStore {
              Platform: {}\n\
              UI Engine: Native Shell 0.11.1 + nsh-ui 0.2.0\n\
              Theme: {} ({:?})\n\
+             UI Look: {} / radius={} / density={} / menu={} ({})\n\
              App Icon: {}\n\
              Interface Icons: {}\n\
              Vault Enclave: {}\n\
@@ -5372,6 +5373,11 @@ impl AppStore {
             build_platform_label(),
             theme.family.id,
             theme.contrast,
+            theme.look.style.id(),
+            theme.look.radius.id(),
+            theme.look.density.id(),
+            theme.look.menu_style.id(),
+            theme.look.menu_accent.id(),
             app_icon.id(),
             icon_pack.id(),
             if enclave { "enabled" } else { "ephemeral" },

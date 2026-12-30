@@ -1082,6 +1082,359 @@ impl FromStr for UiIconPack {
     }
 }
 
+/// Official `nsh-ui` visual style presets matching Theme Studio (`https://ui.nsh.dev/customize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiStyle {
+    /// Floating cards, generous padding, refined shadows, link-tinted outlines (default).
+    #[default]
+    Showcase,
+    /// Native Shell UI's balanced baseline proportions.
+    Classic,
+    /// Large gray panels, pill controls, crisp outlines, zero card shadows.
+    Nsh,
+    /// Thin edges, framed ranges, crisp ink tabs and badges.
+    Market,
+    /// Filled inputs, soft rounded cards, tactile controls.
+    Soft,
+    /// Elevated floating cards with primary-tinted secondary controls.
+    Crisp,
+    /// Square corners (`0px`), crisp hairlines, high-contrast active surfaces.
+    Sharp,
+    /// Generous margins, calm hairlines, refined editorial strokes.
+    Editorial,
+    /// Compact Nova-inspired proportions with delicate hairline borders.
+    Shadcn,
+    /// Crisp panels, pill status badges, color reserved for key signals.
+    Console,
+}
+
+impl UiStyle {
+    /// All 10 selectable `nsh-ui` visual styles in Settings display order.
+    pub const ALL: [Self; 10] = [
+        Self::Showcase,
+        Self::Classic,
+        Self::Nsh,
+        Self::Market,
+        Self::Soft,
+        Self::Crisp,
+        Self::Sharp,
+        Self::Editorial,
+        Self::Shadcn,
+        Self::Console,
+    ];
+
+    /// Stable persisted identifier stored in `settings.toml`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Showcase => "showcase",
+            Self::Classic => "classic",
+            Self::Nsh => "nsh",
+            Self::Market => "market",
+            Self::Soft => "soft",
+            Self::Crisp => "crisp",
+            Self::Sharp => "sharp",
+            Self::Editorial => "editorial",
+            Self::Shadcn => "shadcn",
+            Self::Console => "console",
+        }
+    }
+
+    /// Parses a persisted style identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "showcase" => Some(Self::Showcase),
+            "classic" => Some(Self::Classic),
+            "nsh" => Some(Self::Nsh),
+            "market" => Some(Self::Market),
+            "soft" => Some(Self::Soft),
+            "crisp" => Some(Self::Crisp),
+            "sharp" => Some(Self::Sharp),
+            "editorial" => Some(Self::Editorial),
+            "shadcn" => Some(Self::Shadcn),
+            "console" => Some(Self::Console),
+            _ => None,
+        }
+    }
+
+    /// Localization key for the style display name in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Showcase => "style.showcase",
+            Self::Classic => "style.classic",
+            Self::Nsh => "style.nsh",
+            Self::Market => "style.market",
+            Self::Soft => "style.soft",
+            Self::Crisp => "style.crisp",
+            Self::Sharp => "style.sharp",
+            Self::Editorial => "style.editorial",
+            Self::Shadcn => "style.shadcn",
+            Self::Console => "style.console",
+        }
+    }
+
+    /// Localization key for the concise style description in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn desc_key(self) -> &'static str {
+        match self {
+            Self::Showcase => "style.showcase_desc",
+            Self::Classic => "style.classic_desc",
+            Self::Nsh => "style.nsh_desc",
+            Self::Market => "style.market_desc",
+            Self::Soft => "style.soft_desc",
+            Self::Crisp => "style.crisp_desc",
+            Self::Sharp => "style.sharp_desc",
+            Self::Editorial => "style.editorial_desc",
+            Self::Shadcn => "style.shadcn_desc",
+            Self::Console => "style.console_desc",
+        }
+    }
+}
+
+impl fmt::Display for UiStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl FromStr for UiStyle {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_id(s).ok_or_else(|| ParseEnumError {
+            kind: "UiStyle",
+            value: s.to_owned(),
+        })
+    }
+}
+
+/// Corner radius override matching `nsh-ui` Theme Studio (`As the style` or explicit seed radius).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiRadius {
+    /// Keep every corner radius defined by the selected [`UiStyle`].
+    StyleDefault,
+    /// Square `0px` corners across every surface and control.
+    None,
+    /// Tight `6px` seed radius.
+    Small,
+    /// Balanced `10px` seed radius.
+    Medium,
+    /// Expressive `16px` seed radius (default, matching the customized Showcase theme).
+    #[default]
+    Large,
+}
+
+impl UiRadius {
+    /// All selectable radius options in Settings display order.
+    pub const ALL: [Self; 5] = [
+        Self::StyleDefault,
+        Self::None,
+        Self::Small,
+        Self::Medium,
+        Self::Large,
+    ];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::StyleDefault => "style_default",
+            Self::None => "none",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    /// Explicit pixel seed radius (`None` means inherit the active [`UiStyle`]'s own radii).
+    #[must_use]
+    pub const fn seed_px(self) -> Option<u16> {
+        match self {
+            Self::StyleDefault => None,
+            Self::None => Some(0),
+            Self::Small => Some(6),
+            Self::Medium => Some(10),
+            Self::Large => Some(16),
+        }
+    }
+
+    /// Parses a persisted radius identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "style_default" | "style-default" | "default" | "auto" => Some(Self::StyleDefault),
+            "none" | "0" => Some(Self::None),
+            "small" | "sm" | "6" => Some(Self::Small),
+            "medium" | "md" | "10" => Some(Self::Medium),
+            "large" | "lg" | "16" => Some(Self::Large),
+            _ => None,
+        }
+    }
+
+    /// Localization key in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::StyleDefault => "look.radius_style",
+            Self::None => "look.radius_none",
+            Self::Small => "look.radius_small",
+            Self::Medium => "look.radius_medium",
+            Self::Large => "look.radius_large",
+        }
+    }
+}
+
+/// Control density preset matching `nsh-ui` Theme Studio (`Default` vs `Compact`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    /// Standard spacing and control heights defined by the active style.
+    #[default]
+    Default,
+    /// Compact desktop control heights (`28px`) and tightened spacing (`3px`).
+    Compact,
+}
+
+impl UiDensity {
+    /// All selectable control densities.
+    pub const ALL: [Self; 2] = [Self::Default, Self::Compact];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Compact => "compact",
+        }
+    }
+
+    /// Parses a persisted density identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "comfortable" | "normal" => Some(Self::Default),
+            "compact" | "dense" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    /// Localization key in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Default => "look.density_default",
+            Self::Compact => "look.density_compact",
+        }
+    }
+}
+
+/// Floating menu and popover surface treatment matching `nsh-ui` Theme Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMenuStyle {
+    /// Opaque theme popover fill (default).
+    #[default]
+    Solid,
+    /// High-contrast inverted floating menu surface.
+    Inverted,
+    /// Soft translucent menu surface letting background tint breathe through.
+    Translucent,
+    /// High-contrast inverted translucent menu surface.
+    InvertedTranslucent,
+}
+
+impl UiMenuStyle {
+    /// All selectable menu surfaces.
+    pub const ALL: [Self; 4] = [
+        Self::Solid,
+        Self::Inverted,
+        Self::Translucent,
+        Self::InvertedTranslucent,
+    ];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Inverted => "inverted",
+            Self::Translucent => "translucent",
+            Self::InvertedTranslucent => "inverted_translucent",
+        }
+    }
+
+    /// Parses a persisted menu surface identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "solid" => Some(Self::Solid),
+            "inverted" => Some(Self::Inverted),
+            "translucent" => Some(Self::Translucent),
+            "inverted_translucent" | "inverted-translucent" => Some(Self::InvertedTranslucent),
+            _ => None,
+        }
+    }
+
+    /// Localization key in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Solid => "look.menu_solid",
+            Self::Inverted => "look.menu_inverted",
+            Self::Translucent => "look.menu_translucent",
+            Self::InvertedTranslucent => "look.menu_inverted_translucent",
+        }
+    }
+}
+
+/// Menu row highlight emphasis matching `nsh-ui` Theme Studio (`Subtle` vs `Bold`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMenuAccent {
+    /// Subtle neutral accent highlight on hovered/focused menu items (default).
+    #[default]
+    Subtle,
+    /// Vivid primary color highlight with contrasting foreground text.
+    Bold,
+}
+
+impl UiMenuAccent {
+    /// All selectable menu accent strengths.
+    pub const ALL: [Self; 2] = [Self::Subtle, Self::Bold];
+
+    /// Stable persisted identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Subtle => "subtle",
+            Self::Bold => "bold",
+        }
+    }
+
+    /// Parses a persisted menu accent identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subtle" => Some(Self::Subtle),
+            "bold" => Some(Self::Bold),
+            _ => None,
+        }
+    }
+
+    /// Localization key in `app/locales/{en,ar}.json`.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Subtle => "look.menu_accent_subtle",
+            Self::Bold => "look.menu_accent_bold",
+        }
+    }
+}
+
 #[cfg(test)]
 mod app_icon_style_tests {
     use std::collections::HashSet;

@@ -6,6 +6,8 @@
 use nsh_base::Theme;
 use serde_json::{Map, Value, json};
 
+use crate::theme::look::{LookConfig, apply_look_tokens};
+
 /// Contrast mode for theme generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Contrast {
@@ -297,7 +299,8 @@ fn oklch(l: f32, c: f32, h: f32) -> String {
     format!("oklch({l:.3} {c:.4} {h:.1})")
 }
 
-/// Builds a compiled NSH [`Theme`] and any ignored keys from a TOML palette source.
+/// Builds a compiled NSH [`Theme`] and any ignored keys from a TOML palette source using
+/// baseline library geometry.
 pub(crate) fn build(source: &str, contrast: Contrast) -> Result<(Theme, Vec<String>), String> {
     let file = parse(source)?;
     let side = |side: Side| {
@@ -310,10 +313,53 @@ pub(crate) fn build(source: &str, contrast: Contrast) -> Result<(Theme, Vec<Stri
                 tokens.extend(overrides.clone());
             }
         }
-        Value::Object(tokens)
+        tokens
     };
     let css_vars = json!({
-        "cssVars": { "light": side(Side::Light), "dark": side(Side::Dark) }
+        "cssVars": {
+            "light": Value::Object(side(Side::Light)),
+            "dark": Value::Object(side(Side::Dark)),
+        }
+    });
+    Theme::from_json_lenient(&css_vars.to_string()).map_err(|err| err.to_string())
+}
+
+/// Builds a compiled NSH [`Theme`] combining a TOML color palette with an `nsh-ui` [`LookConfig`]
+/// (style preset, corner radius, control density, menu surface, and menu accent).
+pub(crate) fn build_with_look(
+    source: &str,
+    contrast: Contrast,
+    look: LookConfig,
+) -> Result<(Theme, Vec<String>), String> {
+    let file = parse(source)?;
+    let side = |side: Side| {
+        let mut tokens: Map<String, Value> = palette_tokens(file.hues, contrast, side)
+            .into_iter()
+            .map(|(name, css)| (name.to_owned(), Value::String(css)))
+            .collect();
+        for (c, s, overrides) in &file.overrides {
+            if (*c, *s) == (contrast, side) {
+                tokens.extend(overrides.clone());
+            }
+        }
+        tokens
+    };
+    let mut theme_vars = Map::new();
+    let mut light_vars = side(Side::Light);
+    let mut dark_vars = side(Side::Dark);
+    apply_look_tokens(
+        look,
+        contrast,
+        &mut theme_vars,
+        &mut light_vars,
+        &mut dark_vars,
+    );
+    let css_vars = json!({
+        "cssVars": {
+            "theme": Value::Object(theme_vars),
+            "light": Value::Object(light_vars),
+            "dark": Value::Object(dark_vars),
+        }
     });
     Theme::from_json_lenient(&css_vars.to_string()).map_err(|err| err.to_string())
 }

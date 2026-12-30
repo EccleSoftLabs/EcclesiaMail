@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
-use ecclesiamail_core::{AppIconStyle, UiIconPack};
+use ecclesiamail_core::{
+    AppIconStyle, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+};
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
     wrap_master_key_with_recovery,
@@ -29,7 +31,7 @@ use nsh_core::platform::Appearance;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::AppLanguage;
-use crate::theme::{Contrast, ReadingFont, ThemeChoice, find_family};
+use crate::theme::{Contrast, LookConfig, ReadingFont, ThemeChoice, find_family};
 
 const SETTINGS_FILENAME: &str = "settings.toml";
 const MASTER_KEY_NAME: &str = "vault-master";
@@ -46,12 +48,22 @@ fn unique_sibling_tmp(dir: &Path, stem: &str) -> PathBuf {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    /// Active OKLCH theme identifier (`"obsidian_midnight"`, `"warm_linen"`, etc.).
+    /// Active studio theme identifier (`"silver_blue"`, `"obsidian_midnight"`, etc.).
     pub theme_id: String,
     /// Contrast tier (`"standard"` or `"high"`).
     pub contrast: String,
-    /// Preferred light/dark appearance (`"light"`, `"dark"`, or `"system"`).
+    /// Preferred light/dark appearance (`"system"`, `"light"`, or `"dark"`).
     pub appearance: String,
+    /// Official `nsh-ui` visual style preset (`Showcase` by default).
+    pub ui_style: UiStyle,
+    /// Corner radius override (`Large` / `16px` by default).
+    pub ui_radius: UiRadius,
+    /// Control spacing & height density (`Default` or `Compact`).
+    pub ui_density: UiDensity,
+    /// Floating menu & popover surface treatment (`Solid`, `Inverted`, `Translucent`, etc.).
+    pub ui_menu_style: UiMenuStyle,
+    /// Menu focus/hover accent strength (`Subtle` or `Bold`).
+    pub ui_menu_accent: UiMenuAccent,
     /// Active BCP-47 locale tag (`"en"` or `"ar"`).
     pub language: String,
     /// Interface zoom scale (`0.85..=1.35`).
@@ -125,9 +137,14 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme_id: "obsidian_midnight".to_owned(),
+            theme_id: "silver_blue".to_owned(),
             contrast: "standard".to_owned(),
-            appearance: "dark".to_owned(),
+            appearance: "system".to_owned(),
+            ui_style: UiStyle::Showcase,
+            ui_radius: UiRadius::Large,
+            ui_density: UiDensity::Default,
+            ui_menu_style: UiMenuStyle::Solid,
+            ui_menu_accent: UiMenuAccent::Subtle,
             language: "en".to_owned(),
             ui_zoom: 1.0,
             reading_font: ReadingFont::Newsreader.id().to_owned(),
@@ -179,12 +196,20 @@ impl AppSettings {
         let appearance = match self.appearance.to_ascii_lowercase().as_str() {
             "light" => Appearance::Light,
             "dark" => Appearance::Dark,
-            _ => family.preferred_appearance.unwrap_or(Appearance::Dark),
+            "system" => Appearance::System,
+            _ => family.preferred_appearance.unwrap_or(Appearance::System),
         };
         ThemeChoice {
             family,
             contrast,
             appearance,
+            look: LookConfig {
+                style: self.ui_style,
+                radius: self.ui_radius,
+                density: self.ui_density,
+                menu_style: self.ui_menu_style,
+                menu_accent: self.ui_menu_accent,
+            },
         }
     }
 
@@ -200,6 +225,11 @@ impl AppSettings {
             Appearance::Dark => "dark".to_owned(),
             _ => "system".to_owned(),
         };
+        self.ui_style = choice.look.style;
+        self.ui_radius = choice.look.radius;
+        self.ui_density = choice.look.density;
+        self.ui_menu_style = choice.look.menu_style;
+        self.ui_menu_accent = choice.look.menu_accent;
     }
 
     /// Resolves the saved [`AppLanguage`].
@@ -568,6 +598,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut settings = AppSettings {
             theme_id: "warm_linen".to_owned(),
+            ui_style: UiStyle::Sharp,
+            ui_radius: UiRadius::None,
+            ui_density: UiDensity::Compact,
+            ui_menu_style: UiMenuStyle::Inverted,
+            ui_menu_accent: UiMenuAccent::Bold,
             language: "ar".to_owned(),
             cues_enabled: true,
             list_pane_width: 410.0,
@@ -601,6 +636,11 @@ mod tests {
 
         let loaded = AppSettings::load_from_dir(dir.path());
         assert_eq!(loaded.theme_id, "warm_linen");
+        assert_eq!(loaded.ui_style, UiStyle::Sharp);
+        assert_eq!(loaded.ui_radius, UiRadius::None);
+        assert_eq!(loaded.ui_density, UiDensity::Compact);
+        assert_eq!(loaded.ui_menu_style, UiMenuStyle::Inverted);
+        assert_eq!(loaded.ui_menu_accent, UiMenuAccent::Bold);
         assert_eq!(loaded.language, "ar");
         assert!(loaded.cues_enabled);
         assert!((loaded.list_pane_width - 410.0).abs() < f32::EPSILON);

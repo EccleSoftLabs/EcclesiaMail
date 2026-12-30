@@ -779,8 +779,8 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
     shell_rail_surface(
         view()
             .test_id("navigation-rail")
-            .w(px(220.0))
-            .min_w(px(184.0))
+            .w(px(244.0))
+            .min_w(px(210.0))
             .h_full()
             .min_h(px(0.0))
             .border_e(px(1.0))

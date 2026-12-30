@@ -776,6 +776,13 @@ fn runtime_details_card(store: AppStore, narrow: Memo<bool>) -> impl IntoElement
                     )
                     .child(
                         description_item()
+                            .child(description_term().child(text(move || t!("look.style_label"))))
+                            .child(description_details().child(text(move || {
+                                t!(store.theme_choice.get().look.style.label_key())
+                            }))),
+                    )
+                    .child(
+                        description_item()
                             .child(description_term().child(text(move || t!("about.meta_icons"))))
                             .child(
                                 description_details()

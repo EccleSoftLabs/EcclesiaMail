@@ -1,15 +1,18 @@
-//! OKLCH studio theme engine, 16-palette matrix (`app/themes/*.toml`), semantic color helpers,
-//! typography families, and live runtime switching.
+//! OKLCH studio theme engine, 17-palette matrix (`app/themes/*.toml`), all 10 official `nsh-ui`
+//! visual style presets (`look`), semantic color helpers, typography families, and live runtime
+//! switching.
 //!
 //! Presentation code consumes semantic tokens strictly via [`nsh_base::theme`] and the semantic
 //! role accessors in this module, never raw hex or RGBA literals.
 
+pub mod look;
 pub mod palette;
 
 use nsh_base::{Theme, theme};
 use nsh_core::element::{AdaptiveColor, Tokens, set_color_scheme, set_font_scale, set_tokens};
 use nsh_core::platform::Appearance;
 
+pub use look::LookConfig;
 pub use palette::Contrast;
 
 /// Metadata for a built-in EcclesiaMail OKLCH studio theme family.
@@ -25,7 +28,8 @@ pub struct ThemeFamily {
     pub preferred_appearance: Option<Appearance>,
 }
 
-/// Active theme configuration combining family, WCAG contrast tier, and appearance polarity.
+/// Active theme configuration combining color family, WCAG contrast tier, appearance polarity,
+/// and `nsh-ui` visual Look settings (style, radius, density, menu surface & accent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeChoice {
     /// Selected studio theme family.
@@ -34,6 +38,8 @@ pub struct ThemeChoice {
     pub contrast: Contrast,
     /// System, Light, or Dark appearance polarity.
     pub appearance: Appearance,
+    /// Active `nsh-ui` visual Look preset and geometry/menu preferences.
+    pub look: LookConfig,
 }
 
 impl Default for ThemeChoice {
@@ -42,6 +48,7 @@ impl Default for ThemeChoice {
             family: &FAMILIES[0],
             contrast: Contrast::Standard,
             appearance: Appearance::System,
+            look: LookConfig::default(),
         }
     }
 }
@@ -114,8 +121,15 @@ impl ReadingFont {
     }
 }
 
-/// All 16 built-in EcclesiaMail OKLCH theme families.
-pub const FAMILIES: [ThemeFamily; 16] = [
+/// All 17 built-in EcclesiaMail studio theme families (`Silver Blue` Showcase default + 16 OKLCH
+/// palettes).
+pub const FAMILIES: [ThemeFamily; 17] = [
+    ThemeFamily {
+        id: "silver_blue",
+        name_key: "theme.silver_blue",
+        source: include_str!("../../../../app/themes/silver_blue.toml"),
+        preferred_appearance: None,
+    },
     ThemeFamily {
         id: "obsidian_midnight",
         name_key: "theme.obsidian_midnight",
@@ -220,10 +234,10 @@ pub fn find_family(id: &str) -> Option<&'static ThemeFamily> {
     FAMILIES.iter().find(|family| family.id == id)
 }
 
-/// Builds a compiled [`Theme`] for `family` and `contrast`.
+/// Builds a compiled [`Theme`] for `family`, `contrast`, and `look`.
 #[must_use]
-pub fn theme_of(family: &ThemeFamily, contrast: Contrast) -> Theme {
-    match palette::build(family.source, contrast) {
+pub fn theme_of_with_look(family: &ThemeFamily, contrast: Contrast, look: LookConfig) -> Theme {
+    match palette::build_with_look(family.source, contrast, look) {
         Ok((built, _)) => built,
         Err(err) => {
             log::error!("failed to build theme `{}`: {err}", family.id);
@@ -232,16 +246,29 @@ pub fn theme_of(family: &ThemeFamily, contrast: Contrast) -> Theme {
     }
 }
 
-/// Builds an NSH [`Tokens`] map for the requested family identifier and contrast mode.
+/// Builds a compiled [`Theme`] for `family` and `contrast` using the default [`LookConfig`].
+#[must_use]
+pub fn theme_of(family: &ThemeFamily, contrast: Contrast) -> Theme {
+    theme_of_with_look(family, contrast, LookConfig::default())
+}
+
+/// Builds an NSH [`Tokens`] map for the requested family identifier and contrast mode using the
+/// default [`LookConfig`].
 #[must_use]
 pub fn tokens_for(id: &str, contrast: Contrast) -> Tokens {
     let family = find_family(id).unwrap_or(&FAMILIES[0]);
     theme_of(family, contrast).into_tokens()
 }
 
+/// Builds an NSH [`Tokens`] map for a complete [`ThemeChoice`] including its `nsh-ui` Look.
+#[must_use]
+pub fn tokens_for_choice(choice: ThemeChoice) -> Tokens {
+    theme_of_with_look(choice.family, choice.contrast, choice.look).into_tokens()
+}
+
 /// Applies `choice` immediately to the running NSH surface with zero restart.
 pub fn apply_choice(choice: ThemeChoice) {
-    set_tokens(tokens_for(choice.family.id, choice.contrast));
+    set_tokens(tokens_for_choice(choice));
     set_color_scheme(choice.appearance);
 }
 
@@ -250,10 +277,11 @@ pub fn apply_ui_zoom(scale: f32) {
     set_font_scale(Some(scale.clamp(0.85, 1.50)));
 }
 
-/// Returns the default startup NSH token map (`obsidian_midnight`, standard contrast).
+/// Returns the default startup NSH token map (`silver_blue`, `Showcase` style, `Large` 16px
+/// radius, standard contrast).
 #[must_use]
 pub fn default_tokens() -> Tokens {
-    tokens_for(FAMILIES[0].id, Contrast::Standard)
+    tokens_for_choice(ThemeChoice::default())
 }
 
 /// Returns the default startup appearance polarity (follows system preference).
@@ -461,7 +489,7 @@ mod tests {
         let mut built_in: Vec<String> = FAMILIES.iter().map(|f| f.id.to_owned()).collect();
         built_in.sort();
         assert_eq!(on_disk, built_in);
-        assert_eq!(FAMILIES.len(), 16);
+        assert_eq!(FAMILIES.len(), 17);
 
         let en = crate::i18n::LOCALES[0].1;
         for family in &FAMILIES {
@@ -513,5 +541,49 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn every_nsh_ui_look_combination_parses_without_ignored_tokens() {
+        use ecclesiamail_core::{UiDensity, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle};
+
+        let sample_family = &FAMILIES[0];
+        for style in UiStyle::ALL {
+            for radius in UiRadius::ALL {
+                for density in UiDensity::ALL {
+                    for contrast in [Contrast::Standard, Contrast::High] {
+                        let look = LookConfig {
+                            style,
+                            radius,
+                            density,
+                            ..LookConfig::default()
+                        };
+                        let (_theme, ignored) =
+                            palette::build_with_look(sample_family.source, contrast, look)
+                                .expect("look builds");
+                        assert!(
+                            ignored.is_empty(),
+                            "style={style:?} radius={radius:?} density={density:?} contrast={contrast:?}: ignored {ignored:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for menu_style in UiMenuStyle::ALL {
+            for menu_accent in UiMenuAccent::ALL {
+                let look = LookConfig {
+                    menu_style,
+                    menu_accent,
+                    ..LookConfig::default()
+                };
+                let (_theme, ignored) =
+                    palette::build_with_look(sample_family.source, Contrast::Standard, look)
+                        .expect("menu look builds");
+                assert!(
+                    ignored.is_empty(),
+                    "menu_style={menu_style:?} menu_accent={menu_accent:?}: ignored {ignored:?}"
+                );
+            }
+        }
     }
 }
