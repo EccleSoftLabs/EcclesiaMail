@@ -30,7 +30,7 @@ pub fn sync_native_application_menu(store: AppStore) {
                 store.open_about();
             }),
             MenuItem::new(t!("menu.check_updates")).on_select(move || {
-                store.open_about();
+                store.open_update_dialog();
                 store.check_for_updates(true);
             }),
             MenuItem::separator(),
@@ -300,7 +300,7 @@ pub fn titlebar_app_menu(store: AppStore) -> impl IntoElement {
         Some(UiIcon::Refresh),
         None,
         move || {
-            store.open_about();
+            store.open_update_dialog();
             store.check_for_updates(true);
         },
     ))

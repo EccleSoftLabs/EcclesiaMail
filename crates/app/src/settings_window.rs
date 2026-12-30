@@ -2170,6 +2170,16 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                             }
                                             UpdatePhase::Downloading => t!("updates.downloading"),
                                             UpdatePhase::Ready => t!("updates.ready_detail"),
+                                            UpdatePhase::ScheduledOnQuit => {
+                                                let v =
+                                                    snap.available_version.unwrap_or_else(|| {
+                                                        SharedString::from(CURRENT_VERSION)
+                                                    });
+                                                t!(
+                                                    "updates.scheduled_on_quit_title",
+                                                    version = v.as_ref()
+                                                )
+                                            }
                                             UpdatePhase::Installing => t!("updates.installing"),
                                             UpdatePhase::Error => t!("updates.status_error"),
                                         }
@@ -2193,20 +2203,66 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                 .child(
                                     text(move || {
                                         let snap = store.update_state.get();
+                                        let ver = snap
+                                            .available_version
+                                            .clone()
+                                            .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                                        let size_opt = snap.total_bytes.filter(|&b| b > 0);
                                         match snap.phase {
-                                            UpdatePhase::Downloading => match snap.total_bytes {
-                                                Some(total) if total > 0 => t!(
-                                                    "updates.download_progress",
-                                                    received =
-                                                        format_byte_size(snap.received_bytes),
-                                                    total = format_byte_size(total)
-                                                ),
-                                                _ => t!(
-                                                    "updates.download_progress_unknown",
+                                            UpdatePhase::Available => {
+                                                match (
+                                                    size_opt.map(format_byte_size),
+                                                    snap.asset_name.as_deref(),
+                                                ) {
+                                                    (Some(sz), Some(file)) => t!(
+                                                        "updates.file_size_with_name",
+                                                        size = sz,
+                                                        file = file
+                                                    ),
+                                                    (Some(sz), None) => {
+                                                        t!("updates.file_size_label", size = sz)
+                                                    }
+                                                    (None, _) => t!(
+                                                        "updates.available_detail",
+                                                        version = ver.as_ref()
+                                                    ),
+                                                }
+                                            }
+                                            UpdatePhase::Downloading => match size_opt {
+                                                Some(total) => {
+                                                    let pct =
+                                                        snap.progress_percent().unwrap_or(0.0);
+                                                    t!(
+                                                        "updates.download_progress_pct",
+                                                        version = ver.as_ref(),
+                                                        received =
+                                                            format_byte_size(snap.received_bytes),
+                                                        total = format_byte_size(total),
+                                                        percent = format!("{pct:.0}")
+                                                    )
+                                                }
+                                                None => t!(
+                                                    "updates.download_progress_version",
+                                                    version = ver.as_ref(),
                                                     received =
                                                         format_byte_size(snap.received_bytes)
                                                 ),
                                             },
+                                            UpdatePhase::Ready => match size_opt {
+                                                Some(total) => t!(
+                                                    "updates.ready_verified_size",
+                                                    version = ver.as_ref(),
+                                                    size = format_byte_size(total)
+                                                ),
+                                                None => t!(
+                                                    "updates.ready_verified",
+                                                    version = ver.as_ref()
+                                                ),
+                                            },
+                                            UpdatePhase::ScheduledOnQuit => t!(
+                                                "updates.scheduled_on_quit_detail",
+                                                version = ver.as_ref()
+                                            ),
                                             UpdatePhase::Error => snap
                                                 .error
                                                 .map(|e| e.to_string())
@@ -2215,6 +2271,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                         }
                                     })
                                     .text_xs()
+                                    .tabular_nums()
                                     .text_color(move || theme().muted_foreground),
                                 ),
                         )
@@ -2227,21 +2284,109 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                     .gap_2()
                                     .child(ui_spinner(ControlSize::Sm))
                                     .into_element(),
-                                UpdatePhase::Available
-                                    if snap.can_install_in_app && snap.download_url.is_some() =>
-                                {
-                                    ui_button(
-                                        move || SharedString::from(t!("updates.download_action")),
-                                        ButtonVariant::Primary,
-                                        ControlSize::Sm,
-                                        Some(UiIcon::Download),
-                                        move || store.download_available_update(),
-                                    )
-                                    .test_id("settings-update-download-btn")
-                                    .into_element()
+                                UpdatePhase::Available => {
+                                    let size_str =
+                                        snap.total_bytes.filter(|&b| b > 0).map(format_byte_size);
+                                    let dl_label = match size_str.as_deref() {
+                                        Some(sz) => t!("updates.download_action_size", size = sz),
+                                        None => t!("updates.download_action"),
+                                    };
+                                    let release_url = snap.release_url.to_string();
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!("updates.review_details"))
+                                            },
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            None,
+                                            move || {
+                                                close_settings();
+                                                store.open_update_dialog();
+                                            },
+                                        ))
+                                        .child(
+                                            if snap.can_install_in_app
+                                                && snap.download_url.is_some()
+                                            {
+                                                let lbl = dl_label.clone();
+                                                ui_button(
+                                                    move || SharedString::from(lbl.clone()),
+                                                    ButtonVariant::Primary,
+                                                    ControlSize::Sm,
+                                                    Some(UiIcon::Download),
+                                                    move || store.download_available_update(),
+                                                )
+                                                .test_id("settings-update-download-btn")
+                                                .into_element()
+                                            } else {
+                                                ui_button(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "updates.download_github"
+                                                        ))
+                                                    },
+                                                    ButtonVariant::Primary,
+                                                    ControlSize::Sm,
+                                                    Some(UiIcon::ExternalLink),
+                                                    move || {
+                                                        let target = release_url.clone();
+                                                        spawn(async move {
+                                                            let _ = open_url(target).await;
+                                                        });
+                                                    },
+                                                )
+                                                .test_id("settings-update-download-btn")
+                                                .into_element()
+                                            },
+                                        )
+                                        .into_element()
                                 }
-                                UpdatePhase::Ready => ui_button(
-                                    move || SharedString::from(t!("updates.install_restart")),
+                                UpdatePhase::Downloading => ui_button(
+                                    move || SharedString::from(t!("updates.cancel_download")),
+                                    ButtonVariant::Outline,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Close),
+                                    move || store.cancel_update_download(),
+                                )
+                                .test_id("settings-update-cancel-btn")
+                                .into_element(),
+                                UpdatePhase::Ready => view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(snap.in_place_staged.then(|| {
+                                        ui_button(
+                                            move || {
+                                                SharedString::from(t!("updates.install_on_quit"))
+                                            },
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            None,
+                                            move || store.install_update_on_quit(),
+                                        )
+                                        .test_id("settings-update-install-quit-btn")
+                                    }))
+                                    .child(
+                                        ui_button(
+                                            move || {
+                                                SharedString::from(t!("updates.install_relaunch"))
+                                            },
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Package),
+                                            move || store.install_ready_update(),
+                                        )
+                                        .test_id("settings-update-install-btn"),
+                                    )
+                                    .into_element(),
+                                UpdatePhase::ScheduledOnQuit => ui_button(
+                                    move || SharedString::from(t!("updates.install_relaunch_now")),
                                     ButtonVariant::Primary,
                                     ControlSize::Sm,
                                     Some(UiIcon::Package),
@@ -2268,12 +2413,15 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                         })
                     },
                     move || {
-                        let snap = store.update_state.get();
-                        ui_progress(
-                            snap.progress_percent().unwrap_or(0.0),
-                            snap.phase == UpdatePhase::Checking || snap.total_bytes.is_none(),
-                            move || Some(SharedString::from(t!("updates.downloading"))),
-                        )
+                        dynamic(move || {
+                            let snap = store.update_state.get();
+                            ui_progress(
+                                snap.progress_percent().unwrap_or(0.0),
+                                snap.phase == UpdatePhase::Checking || snap.total_bytes.is_none(),
+                                move || Some(SharedString::from(t!("updates.downloading"))),
+                            )
+                            .into_element()
+                        })
                     },
                 )),
         )

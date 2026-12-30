@@ -1,15 +1,21 @@
-//! Pure-Rust in-app release detection, streaming download with SHA-256 verification, and
-//! installation built on `nsh-updater` (`0.11.1`) and GitHub Releases (`EccleSoftLabs/EcclesiaMail`).
+//! Pure-Rust in-app release detection, streaming download with cancellation and SHA-256
+//! verification, in-place staging, and installer fallback built on `nsh-updater` (`0.11.1`) and
+//! GitHub Releases (`EccleSoftLabs/EcclesiaMail`).
 //!
 //! Primary checks read NSH's canonical `latest.json` manifest from GitHub Releases
 //! (`releases/latest/download/latest.json`) and verify it via [`nsh_updater::Config::check`].
-//! When a GitHub Release does not attach `latest.json` yet, or when the user opts into the Beta
-//! channel, the updater falls back cleanly to the GitHub Releases REST API, enforcing strict
-//! anti-downgrade version comparison and HTTPS-only asset URLs.
+//! When the installation directory is user-writable, updates stage in place via
+//! [`nsh_updater::install::Installation::directory`] and [`nsh_updater::install::Installation::stage`]
+//! so users can choose **Install & relaunch** or **Install on quit** cleanly. On read-only
+//! per-machine Windows installations (such as `%ProgramFiles%\EcclesiaMail`), the updater resolves
+//! the matching signed/checksummed `.msi` installer asset with its exact byte size, verifies its
+//! SHA-256 digest during download, and launches Windows Installer cleanly for elevation.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nsh_core::prelude::SharedString;
@@ -18,6 +24,13 @@ use nsh_updater::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    windows
+))]
+use nsh_updater::install::{Installation, Staged};
 
 /// Canonical GitHub `owner/repo` slug for EcclesiaMail.
 pub const GITHUB_REPO: &str = "EccleSoftLabs/EcclesiaMail";
@@ -41,8 +54,201 @@ pub const KUBAI_ICONS_URL: &str = "https://icons.kubai.design";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const USER_AGENT: &str = concat!("EcclesiaMail/", env!("CARGO_PKG_VERSION"));
+
+struct UpdaterRuntime {
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    staged: Mutex<Option<Staged>>,
+    install_on_quit: AtomicBool,
+    cancel_download: Arc<AtomicBool>,
+}
+
+impl UpdaterRuntime {
+    fn new() -> Self {
+        Self {
+            #[cfg(any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            ))]
+            staged: Mutex::new(None),
+            install_on_quit: AtomicBool::new(false),
+            cancel_download: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+static RUNTIME: OnceLock<UpdaterRuntime> = OnceLock::new();
+
+fn rt() -> &'static UpdaterRuntime {
+    RUNTIME.get_or_init(UpdaterRuntime::new)
+}
+
+/// Resolves the running desktop [`Installation`] directory (Windows install folder, macOS `.app`,
+/// or Linux install folder) using `nsh-updater`'s directory replacement mode.
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    windows
+))]
+#[must_use]
+pub fn current_installation() -> Option<Installation> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let parent = exe.parent()?;
+    let root = if cfg!(target_os = "macos") {
+        parent
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+            .unwrap_or(parent)
+    } else {
+        parent
+    };
+    Installation::directory(root, &exe)
+}
+
+/// Returns `true` when the running installation directory is writable for in-place staging.
+#[must_use]
+pub fn can_install_in_place_dir() -> bool {
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    {
+        current_installation().is_some_and(|inst| inst.can_install())
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )))]
+    {
+        false
+    }
+}
+
+/// Removes leftover `.nsh-updater-old-*` files left behind by an earlier in-place update on
+/// Windows (where the previous executable could not be unlinked while still running).
+pub fn cleanup_leftovers_on_startup() {
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    if let Some(inst) = current_installation() {
+        inst.remove_leftovers();
+    }
+}
+
+/// Finishes any staged in-place update scheduled with "Install on quit".
+pub fn finish_staged_on_quit() {
+    if !rt().install_on_quit.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    {
+        let staged = rt().staged.lock().ok().and_then(|mut g| g.take());
+        if let Some(staged) = staged {
+            let _ = staged.finish();
+        }
+    }
+}
+
+/// Requests cancellation of any active update download.
+pub fn cancel_active_download() {
+    rt().cancel_download.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` when an in-place update archive has already been staged and awaits completion.
+#[must_use]
+pub fn has_staged_update() -> bool {
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    {
+        rt().staged.lock().ok().is_some_and(|g| g.is_some())
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )))]
+    {
+        false
+    }
+}
+
+/// Drops any pending staged in-place update and clears the install-on-quit flag.
+pub fn clear_staged_update() {
+    rt().install_on_quit.store(false, Ordering::SeqCst);
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    if let Ok(mut guard) = rt().staged.lock() {
+        *guard = None;
+    }
+}
+
+/// Marks the staged in-place update to swap cleanly when the user quits EcclesiaMail.
+///
+/// # Errors
+/// Returns an error when no staged in-place update is currently held.
+pub fn schedule_staged_install_on_quit() -> Result<(), String> {
+    if !has_staged_update() {
+        return Err("No downloaded update is staged for install on quit.".to_owned());
+    }
+    rt().install_on_quit.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Finalizes the staged in-place update immediately so the caller can invoke `desktop::restart()`.
+///
+/// # Errors
+/// Returns an error if no staged update exists or finalizing the replacement fails.
+pub fn apply_staged_install_and_relaunch() -> Result<(), String> {
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    {
+        let staged = rt()
+            .staged
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "No downloaded update is ready to install.".to_owned())?;
+        rt().install_on_quit.store(false, Ordering::SeqCst);
+        staged
+            .finish()
+            .map_err(|e| format!("Could not install update: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )))]
+    {
+        Err("In-place updates are not supported on this platform.".to_owned())
+    }
+}
 
 /// Release update channel chosen by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,17 +305,19 @@ pub enum UpdatePhase {
     UpToDate,
     /// A newer release was detected and can be downloaded or opened.
     Available,
-    /// Downloading and hashing the release installer or archive.
+    /// Downloading and hashing the release archive or installer.
     Downloading,
-    /// Verified release asset is saved locally and ready to install.
+    /// Verified release asset is staged or saved locally and ready to install.
     Ready,
+    /// Verified in-place update is staged and scheduled to swap cleanly on app exit.
+    ScheduledOnQuit,
     /// Launching the installer or swapping the packaged NSH bundle.
     Installing,
     /// Network, verification, or installation error occurred.
     Error,
 }
 
-/// Snapshot of live updater state projected to About and Settings -> Updates views.
+/// Snapshot of live updater state projected to the titlebar, Update modal, About, and Settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSnapshot {
     /// Active updater phase.
@@ -120,19 +328,23 @@ pub struct UpdateSnapshot {
     pub release_notes: Option<SharedString>,
     /// Canonical HTTPS release page URL on GitHub.
     pub release_url: SharedString,
-    /// Direct HTTPS download URL for the matched platform installer/archive.
+    /// Direct HTTPS download URL for the matched platform archive or installer.
     pub download_url: Option<SharedString>,
     /// Sanitized asset filename (single path segment).
     pub asset_name: Option<SharedString>,
     /// Optional expected lowercase hex SHA-256 checksum for verification.
     pub expected_sha256: Option<String>,
-    /// Local path of a verified downloaded installer or archive.
+    /// Local path of a verified downloaded installer (when not staged in place).
     pub downloaded_path: Option<PathBuf>,
     /// Bytes received so far during download.
     pub received_bytes: u64,
-    /// Total expected bytes when known.
+    /// Total expected bytes when known (resolved before download whenever available).
     pub total_bytes: Option<u64>,
-    /// Whether this run can download and launch an in-app install directly.
+    /// Whether the asset supports direct in-place `nsh-updater` staging in the install folder.
+    pub can_install_in_place: bool,
+    /// Whether an in-place staged update handle is currently ready for relaunch or install-on-quit.
+    pub in_place_staged: bool,
+    /// Whether this run can download and launch an in-app install directly (in-place or MSI).
     pub can_install_in_app: bool,
     /// Short label naming the source feed (`"NSH Manifest"` or `"GitHub Releases"`).
     pub source_label: Option<SharedString>,
@@ -157,6 +369,8 @@ impl Default for UpdateSnapshot {
             downloaded_path: None,
             received_bytes: 0,
             total_bytes: None,
+            can_install_in_place: false,
+            in_place_staged: false,
             can_install_in_app: false,
             source_label: None,
             checked_at_label: None,
@@ -193,6 +407,29 @@ pub const fn is_offering_phase(phase: UpdatePhase) -> bool {
             | UpdatePhase::Ready
             | UpdatePhase::Installing
     )
+}
+
+/// Once-per-version update announcement filter.
+///
+/// Returns `Some(version)` when an available or ready update has not yet been announced in this
+/// session and was not explicitly skipped by the user.
+#[must_use]
+pub fn should_announce_update(
+    snap: &UpdateSnapshot,
+    announced_version: Option<&str>,
+    skipped_version: Option<&str>,
+) -> Option<String> {
+    if !matches!(snap.phase, UpdatePhase::Available | UpdatePhase::Ready) {
+        return None;
+    }
+    let version = snap.available_version.as_deref()?;
+    if version.is_empty()
+        || announced_version == Some(version)
+        || skipped_version.is_some_and(|s| !s.is_empty() && s == version)
+    {
+        return None;
+    }
+    Some(version.to_owned())
 }
 
 /// Tracks whether an explicit Check for Updates press on the About page is awaiting its outcome.
@@ -237,7 +474,9 @@ pub const fn follow_about_check(
         _ if ended <= before => (asked, None),
         UpdatePhase::UpToDate => (AboutUpdateCheck::Idle, Some(AboutCheckOutcome::UpToDate)),
         UpdatePhase::Error => (AboutUpdateCheck::Idle, Some(AboutCheckOutcome::Failed)),
-        UpdatePhase::Idle | UpdatePhase::Installing => (AboutUpdateCheck::Idle, None),
+        UpdatePhase::Idle | UpdatePhase::ScheduledOnQuit | UpdatePhase::Installing => {
+            (AboutUpdateCheck::Idle, None)
+        }
     }
 }
 
@@ -262,21 +501,49 @@ pub struct AvailableRelease {
     pub notes: Option<String>,
     /// Canonical HTTPS GitHub release URL.
     pub release_url: String,
-    /// Direct HTTPS asset URL if a compatible platform installer or archive was matched.
+    /// Direct HTTPS asset URL if a compatible platform archive or installer was matched.
     pub download_url: Option<String>,
     /// Sanitized single-segment asset filename.
     pub asset_name: Option<String>,
     /// Expected lowercase hex SHA-256 checksum when provided by manifest or `.sha256` sidecar.
     pub expected_sha256: Option<String>,
-    /// Expected byte length when reported.
+    /// Expected byte length when reported by manifest, GitHub API, or HTTP `HEAD`.
     pub expected_size: Option<u64>,
+    /// Whether this release can be staged in place inside the current installation directory.
+    pub can_install_in_place: bool,
     /// Whether this platform can download and launch an in-app install for the matched asset.
     pub can_install_in_app: bool,
     /// Short label identifying the feed (`"NSH Manifest"` or `"GitHub Releases"`).
     pub source_label: String,
 }
 
-/// Action to execute after installing or staging a downloaded update.
+/// Verified payload produced once a background update download completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedUpdate {
+    /// Archive was verified and staged next to the running executable via `nsh-updater`.
+    StagedInPlace {
+        /// Total verified bytes downloaded.
+        total_bytes: u64,
+    },
+    /// Verified platform installer saved on disk (for example Windows MSI on read-only installs).
+    InstallerFile {
+        /// Local verified file path.
+        path: PathBuf,
+        /// Total verified bytes downloaded.
+        total_bytes: u64,
+    },
+}
+
+/// Failure or cancellation outcome for an active update download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadFailure {
+    /// The user cancelled the download in progress.
+    Cancelled,
+    /// Download, integrity verification, or staging failed.
+    Failed(String),
+}
+
+/// Action to execute after installing a downloaded standalone installer asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOutcome {
     /// Packaged NSH archive was installed in place; call `desktop::restart()`.
@@ -302,7 +569,9 @@ pub fn nsh_updater_config(current_version: &str) -> NshUpdaterConfig {
 ///
 /// Tries NSH's canonical `latest.json` manifest first on the Stable channel, verifying it with
 /// [`nsh_updater::Config::check`], and falls back cleanly to the GitHub Releases API when no
-/// `latest.json` asset exists yet or when the Beta channel is active.
+/// `latest.json` asset exists yet or when the Beta channel is active. Resolves the exact download
+/// file size via manifest metadata, GitHub asset metadata, or a best-effort HTTP `HEAD` probe so
+/// users always see the update size before downloading.
 ///
 /// # Errors
 /// Returns a user-readable error string if the network request fails or returns an invalid
@@ -313,22 +582,67 @@ pub fn check_for_release(
 ) -> Result<ReleaseCheckOutcome, String> {
     let agent = build_http_agent(MANIFEST_TIMEOUT);
     let platform_key = nsh_updater::platform();
+    let dir_writable = can_install_in_place_dir();
 
     if channel == UpdateChannel::Stable {
         let cfg = nsh_updater_config(CURRENT_VERSION);
         let manifest_url = cfg.manifest_url();
-        match fetch_bytes_optional(&agent, &manifest_url)? {
-            Some(bytes) => {
-                return evaluate_nsh_manifest(&cfg, &bytes, &platform_key, locale, |url| {
-                    fetch_bytes_optional(&agent, url).ok().flatten()
-                });
+        match fetch_bytes_optional(&agent, &manifest_url) {
+            Ok(Some(bytes)) => {
+                let sig_bytes = match cfg.signature_url() {
+                    Some(sig_url) => fetch_bytes_optional(&agent, &sig_url)?,
+                    None => None,
+                };
+                let outcome = evaluate_nsh_manifest_with_caps(
+                    &cfg,
+                    &bytes,
+                    sig_bytes.as_deref(),
+                    &platform_key,
+                    locale,
+                    dir_writable,
+                    |url| fetch_bytes_optional(&agent, url).ok().flatten(),
+                )?;
+                return Ok(enrich_release_outcome(
+                    &agent,
+                    outcome,
+                    &platform_key,
+                    dir_writable,
+                ));
             }
-            None => {
+            Ok(None) => {
                 // `latest.json` is not published on the latest release yet; fall back cleanly.
+            }
+            Err(manifest_err) => {
+                if let Ok(fallback) =
+                    check_github_releases_api(&agent, channel, &platform_key, dir_writable)
+                {
+                    return Ok(enrich_release_outcome(
+                        &agent,
+                        fallback,
+                        &platform_key,
+                        dir_writable,
+                    ));
+                }
+                return Err(manifest_err);
             }
         }
     }
 
+    let outcome = check_github_releases_api(&agent, channel, &platform_key, dir_writable)?;
+    Ok(enrich_release_outcome(
+        &agent,
+        outcome,
+        &platform_key,
+        dir_writable,
+    ))
+}
+
+fn check_github_releases_api(
+    agent: &ureq::Agent,
+    channel: UpdateChannel,
+    platform_key: &str,
+    dir_writable: bool,
+) -> Result<ReleaseCheckOutcome, String> {
     let api_url = match channel {
         UpdateChannel::Stable => {
             format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
@@ -338,7 +652,7 @@ pub fn check_for_release(
         }
     };
 
-    let Some(body) = fetch_bytes_optional(&agent, &api_url)? else {
+    let Some(body) = fetch_bytes_optional(agent, &api_url)? else {
         return Ok(ReleaseCheckOutcome::UpToDate {
             source_label: "GitHub Releases".to_owned(),
         });
@@ -348,21 +662,105 @@ pub fn check_for_release(
         UpdateChannel::Stable => {
             let release: GitHubRelease = serde_json::from_slice(&body)
                 .map_err(|e| format!("Could not read release information: {e}"))?;
-            evaluate_github_releases(&[release], CURRENT_VERSION, channel, &platform_key, |url| {
-                fetch_bytes_optional(&agent, url).ok().flatten()
-            })
+            evaluate_github_releases(
+                &[release],
+                CURRENT_VERSION,
+                channel,
+                platform_key,
+                dir_writable,
+                |url| fetch_bytes_optional(agent, url).ok().flatten(),
+            )
         }
         UpdateChannel::Beta => {
             let releases: Vec<GitHubRelease> = serde_json::from_slice(&body)
                 .map_err(|e| format!("Could not read releases list: {e}"))?;
-            evaluate_github_releases(&releases, CURRENT_VERSION, channel, &platform_key, |url| {
-                fetch_bytes_optional(&agent, url).ok().flatten()
-            })
+            evaluate_github_releases(
+                &releases,
+                CURRENT_VERSION,
+                channel,
+                platform_key,
+                dir_writable,
+                |url| fetch_bytes_optional(agent, url).ok().flatten(),
+            )
         }
     }
 }
 
+/// Ensures exact file size is populated and, on read-only Windows per-machine installs where an
+/// in-place `.zip` cannot write into `%ProgramFiles%`, resolves the matching `.msi` installer
+/// asset (with its exact byte size and `.sha256` sidecar) from that same GitHub Release tag.
+fn enrich_release_outcome(
+    agent: &ureq::Agent,
+    outcome: ReleaseCheckOutcome,
+    platform_key: &str,
+    dir_writable: bool,
+) -> ReleaseCheckOutcome {
+    let ReleaseCheckOutcome::Available(mut rel) = outcome else {
+        return outcome;
+    };
+
+    #[cfg(target_os = "windows")]
+    if !dir_writable
+        && rel
+            .asset_name
+            .as_deref()
+            .is_some_and(|n| !has_ext_ci(n, "msi"))
+        && let Some((msi_url, msi_name, msi_size, msi_sha)) =
+            lookup_windows_msi_for_tag(agent, &rel.version, platform_key)
+    {
+        rel.download_url = Some(msi_url);
+        rel.asset_name = Some(msi_name);
+        rel.expected_size = msi_size.or(rel.expected_size);
+        rel.expected_sha256 = msi_sha;
+        rel.can_install_in_place = false;
+        rel.can_install_in_app = true;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = (platform_key, dir_writable);
+
+    if rel.expected_size.is_none()
+        && let Some(ref url) = rel.download_url
+    {
+        let head_agent = build_http_agent(HEAD_PROBE_TIMEOUT);
+        rel.expected_size = probe_content_length(&head_agent, url);
+    }
+
+    ReleaseCheckOutcome::Available(rel)
+}
+
+#[cfg(target_os = "windows")]
+fn lookup_windows_msi_for_tag(
+    agent: &ureq::Agent,
+    version: &str,
+    platform_key: &str,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    let clean = version.trim().trim_start_matches(['v', 'V']);
+    let tag_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{clean}");
+    let body = fetch_bytes_optional(agent, &tag_url).ok().flatten()?;
+    let release: GitHubRelease = serde_json::from_slice(&body).ok()?;
+    let asset = select_platform_asset(&release.assets, platform_key, false)?;
+    if !has_ext_ci(&asset.name, "msi") || !is_allowed_https_url(&asset.browser_download_url) {
+        return None;
+    }
+    let safe_name = sanitize_filename(&asset.name)?;
+    let sha = find_sha256_sidecar(&release.assets, &asset.name)
+        .and_then(|sidecar| {
+            fetch_bytes_optional(agent, &sidecar.browser_download_url)
+                .ok()
+                .flatten()
+        })
+        .and_then(|bytes| parse_sha256_sidecar(&bytes, &asset.name));
+    Some((
+        asset.browser_download_url.clone(),
+        safe_name,
+        (asset.size > 0).then_some(asset.size),
+        sha,
+    ))
+}
+
 /// Evaluates an NSH `latest.json` manifest using [`nsh_updater::Config::check`].
+#[cfg(test)]
 pub(crate) fn evaluate_nsh_manifest(
     cfg: &NshUpdaterConfig,
     manifest_bytes: &[u8],
@@ -370,9 +768,29 @@ pub(crate) fn evaluate_nsh_manifest(
     locale: &str,
     fetch_sidecar: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<ReleaseCheckOutcome, String> {
+    evaluate_nsh_manifest_with_caps(
+        cfg,
+        manifest_bytes,
+        None,
+        platform_key,
+        locale,
+        true,
+        fetch_sidecar,
+    )
+}
+
+fn evaluate_nsh_manifest_with_caps(
+    cfg: &NshUpdaterConfig,
+    manifest_bytes: &[u8],
+    signature_bytes: Option<&[u8]>,
+    platform_key: &str,
+    locale: &str,
+    dir_writable: bool,
+    fetch_sidecar: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<ReleaseCheckOutcome, String> {
     let available = cfg
-        .check(manifest_bytes, None, platform_key)
-        .map_err(|e| e.to_string())?;
+        .check(manifest_bytes, signature_bytes, platform_key)
+        .map_err(|e| format!("Update verification failed: {e}"))?;
     let Some(avail) = available else {
         return Ok(ReleaseCheckOutcome::UpToDate {
             source_label: "NSH Manifest".to_owned(),
@@ -387,9 +805,13 @@ pub(crate) fn evaluate_nsh_manifest(
         .or(avail.notes);
 
     let asset_name = extract_safe_filename(&avail.url);
-    let can_install = asset_name
-        .as_deref()
-        .is_some_and(asset_supports_in_app_install);
+    let expected_sha256 = avail.sha256.map(|h| h.to_ascii_lowercase());
+    let is_archive = asset_name.as_deref().is_some_and(asset_is_in_place_archive);
+    let can_install_in_place = dir_writable && is_archive && expected_sha256.is_some();
+    let can_install_in_app = can_install_in_place
+        || asset_name
+            .as_deref()
+            .is_some_and(asset_supports_installer_launch);
     let release_url = format!("{GITHUB_RELEASES_URL}/tag/v{}", avail.version);
 
     Ok(ReleaseCheckOutcome::Available(AvailableRelease {
@@ -398,9 +820,10 @@ pub(crate) fn evaluate_nsh_manifest(
         release_url,
         download_url: Some(avail.url),
         asset_name,
-        expected_sha256: avail.sha256.map(|h| h.to_ascii_lowercase()),
+        expected_sha256,
         expected_size: avail.size,
-        can_install_in_app: can_install,
+        can_install_in_place,
+        can_install_in_app,
         source_label: "NSH Manifest".to_owned(),
     }))
 }
@@ -433,6 +856,7 @@ fn evaluate_github_releases(
     current_version: &str,
     channel: UpdateChannel,
     platform_key: &str,
+    dir_writable: bool,
     fetch_sidecar: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<ReleaseCheckOutcome, String> {
     let mut best: Option<(&GitHubRelease, String)> = None;
@@ -469,30 +893,41 @@ fn evaluate_github_releases(
         GITHUB_RELEASES_URL.to_owned()
     };
 
-    let matched = select_platform_asset(&rel.assets, platform_key);
-    let (download_url, asset_name, expected_size, expected_sha256, can_install) =
-        if let Some(asset) = matched {
-            if is_allowed_https_url(&asset.browser_download_url) {
-                let sha = find_sha256_sidecar(&rel.assets, &asset.name)
-                    .and_then(|sidecar| fetch_sidecar(&sidecar.browser_download_url))
-                    .and_then(|bytes| parse_sha256_sidecar(&bytes));
-                let safe_name = sanitize_filename(&asset.name);
-                let installable = safe_name
+    let matched = select_platform_asset(&rel.assets, platform_key, dir_writable);
+    let (
+        download_url,
+        asset_name,
+        expected_size,
+        expected_sha256,
+        can_install_in_place,
+        can_install_in_app,
+    ) = if let Some(asset) = matched {
+        if is_allowed_https_url(&asset.browser_download_url) {
+            let sha = find_sha256_sidecar(&rel.assets, &asset.name)
+                .and_then(|sidecar| fetch_sidecar(&sidecar.browser_download_url))
+                .and_then(|bytes| parse_sha256_sidecar(&bytes, &asset.name));
+            let safe_name = sanitize_filename(&asset.name);
+            let in_place = dir_writable
+                && sha.is_some()
+                && safe_name.as_deref().is_some_and(asset_is_in_place_archive);
+            let in_app = in_place
+                || safe_name
                     .as_deref()
-                    .is_some_and(asset_supports_in_app_install);
-                (
-                    Some(asset.browser_download_url.clone()),
-                    safe_name,
-                    (asset.size > 0).then_some(asset.size),
-                    sha,
-                    installable,
-                )
-            } else {
-                (None, None, None, None, false)
-            }
+                    .is_some_and(asset_supports_installer_launch);
+            (
+                Some(asset.browser_download_url.clone()),
+                safe_name,
+                (asset.size > 0).then_some(asset.size),
+                sha,
+                in_place,
+                in_app,
+            )
         } else {
-            (None, None, None, None, false)
-        };
+            (None, None, None, None, false, false)
+        }
+    } else {
+        (None, None, None, None, false, false)
+    };
 
     Ok(ReleaseCheckOutcome::Available(AvailableRelease {
         version,
@@ -502,9 +937,89 @@ fn evaluate_github_releases(
         asset_name,
         expected_sha256,
         expected_size,
-        can_install_in_app: can_install,
+        can_install_in_place,
+        can_install_in_app,
         source_label: "GitHub Releases".to_owned(),
     }))
+}
+
+/// Downloads, SHA-256 verifies, and (when eligible) stages an update archive in place via
+/// `nsh-updater`, supporting live byte progress and instant cancellation.
+///
+/// # Errors
+/// Returns [`DownloadFailure::Cancelled`] when cancelled by the user or
+/// [`DownloadFailure::Failed`] if the URL is invalid, network I/O fails, SHA-256 verification
+/// fails, or staging cannot prepare the replacement.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit updater request parameters"
+)]
+pub fn download_and_prepare_update(
+    support_dir: &Path,
+    url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    stage_in_place: bool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PreparedUpdate, DownloadFailure> {
+    rt().cancel_download.store(false, Ordering::SeqCst);
+    let cancel = Arc::clone(&rt().cancel_download);
+
+    let (final_path, verified_bytes) = download_release_asset_cancellable(
+        support_dir,
+        url,
+        asset_name,
+        expected_sha256,
+        expected_size,
+        &cancel,
+        &mut on_progress,
+    )?;
+
+    if stage_in_place {
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        {
+            if expected_sha256.is_none() {
+                let _ = fs::remove_file(&final_path);
+                return Err(DownloadFailure::Failed(
+                    "This release does not carry an archive digest for in-place updates; download from GitHub Releases instead.".to_owned(),
+                ));
+            }
+            let Some(inst) = current_installation() else {
+                let _ = fs::remove_file(&final_path);
+                return Err(DownloadFailure::Failed(
+                    "Could not locate the installed application directory.".to_owned(),
+                ));
+            };
+            if !inst.can_install() {
+                let _ = fs::remove_file(&final_path);
+                return Err(DownloadFailure::Failed(
+                    "The installation folder is read-only. Download the installer from GitHub Releases to update.".to_owned(),
+                ));
+            }
+            let staged = inst.stage(&final_path).map_err(|e| {
+                let _ = fs::remove_file(&final_path);
+                DownloadFailure::Failed(format!("Could not stage update package: {e}"))
+            })?;
+            let _ = fs::remove_file(&final_path);
+            if let Ok(mut guard) = rt().staged.lock() {
+                *guard = Some(staged);
+            }
+            rt().install_on_quit.store(false, Ordering::SeqCst);
+            return Ok(PreparedUpdate::StagedInPlace {
+                total_bytes: verified_bytes,
+            });
+        }
+    }
+
+    Ok(PreparedUpdate::InstallerFile {
+        path: final_path,
+        total_bytes: verified_bytes,
+    })
 }
 
 /// Downloads a verified release asset into `<support_dir>/updates/` while streaming progress
@@ -522,14 +1037,42 @@ pub fn download_release_asset(
     expected_size: Option<u64>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
+    let never_cancel = AtomicBool::new(false);
+    download_release_asset_cancellable(
+        support_dir,
+        url,
+        asset_name,
+        expected_sha256,
+        expected_size,
+        &never_cancel,
+        &mut on_progress,
+    )
+    .map(|(path, _)| path)
+    .map_err(|e| match e {
+        DownloadFailure::Cancelled => "Download cancelled.".to_owned(),
+        DownloadFailure::Failed(msg) => msg,
+    })
+}
+
+fn download_release_asset_cancellable(
+    support_dir: &Path,
+    url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<(PathBuf, u64), DownloadFailure> {
     if !is_allowed_https_url(url) {
-        return Err("Update download refused: URL must use HTTPS.".to_owned());
+        return Err(DownloadFailure::Failed(
+            "Update download refused: URL must use HTTPS.".to_owned(),
+        ));
     }
-    let safe_name =
-        sanitize_filename(asset_name).ok_or_else(|| "Invalid update asset filename.".to_owned())?;
+    let safe_name = sanitize_filename(asset_name)
+        .ok_or_else(|| DownloadFailure::Failed("Invalid update asset filename.".to_owned()))?;
     let updates_dir = support_dir.join("updates");
     fs::create_dir_all(&updates_dir)
-        .map_err(|e| format!("Could not create updates directory: {e}"))?;
+        .map_err(|e| DownloadFailure::Failed(format!("Could not create updates directory: {e}")))?;
 
     let final_path = updates_dir.join(&safe_name);
     let part_path = updates_dir.join(format!("{safe_name}.part"));
@@ -540,13 +1083,19 @@ pub fn download_release_asset(
         .get(url)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| DownloadFailure::Failed(friendly_http_error(url, &e)))?;
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(DownloadFailure::Failed(friendly_status_error(url, status)));
+    }
 
     let content_len = response
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
         .or(expected_size);
 
     let mut reader = response.into_body().into_reader();
@@ -557,7 +1106,8 @@ pub fn download_release_asset(
         expected_sha256,
         expected_size,
         content_len,
-        &mut on_progress,
+        cancel,
+        on_progress,
     );
     if result.is_err() {
         let _ = fs::remove_file(&part_path);
@@ -565,6 +1115,7 @@ pub fn download_release_asset(
     result
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal streaming verifier")]
 fn stream_and_verify_reader(
     reader: &mut impl Read,
     part_path: &Path,
@@ -572,27 +1123,35 @@ fn stream_and_verify_reader(
     expected_sha256: Option<&str>,
     expected_size: Option<u64>,
     reported_total: Option<u64>,
+    cancel: &AtomicBool,
     on_progress: &mut impl FnMut(u64, Option<u64>),
-) -> Result<PathBuf, String> {
-    let mut file =
-        File::create(part_path).map_err(|e| format!("Could not create update file: {e}"))?;
+) -> Result<(PathBuf, u64), DownloadFailure> {
+    let mut file = File::create(part_path)
+        .map_err(|e| DownloadFailure::Failed(format!("Could not create update file: {e}")))?;
     let mut verifier = expected_sha256.map(|hash| NshVerifiedDownload::new(hash, expected_size));
     let mut fallback_hasher = Sha256::new();
     let mut received: u64 = 0;
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = [0u8; 64 * 1024];
 
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Interrupted while downloading update: {e}"))?;
+        if cancel.load(Ordering::SeqCst) {
+            drop(file);
+            let _ = fs::remove_file(part_path);
+            return Err(DownloadFailure::Cancelled);
+        }
+        let n = reader.read(&mut buf).map_err(|e| {
+            DownloadFailure::Failed(format!("Interrupted while downloading update: {e}"))
+        })?;
         if n == 0 {
             break;
         }
         let chunk = &buf[..n];
         file.write_all(chunk)
-            .map_err(|e| format!("Could not write update data: {e}"))?;
+            .map_err(|e| DownloadFailure::Failed(format!("Could not write update data: {e}")))?;
         if let Some(v) = verifier.as_mut() {
-            v.update(chunk).map_err(|e| e.to_string())?;
+            v.update(chunk).map_err(|e| {
+                DownloadFailure::Failed(format!("Download integrity check failed: {e}"))
+            })?;
         } else {
             fallback_hasher.update(chunk);
         }
@@ -600,17 +1159,19 @@ fn stream_and_verify_reader(
         on_progress(received, reported_total);
     }
     file.sync_all()
-        .map_err(|e| format!("Could not flush update file: {e}"))?;
+        .map_err(|e| DownloadFailure::Failed(format!("Could not flush update file: {e}")))?;
     drop(file);
 
     if let Some(v) = verifier {
-        v.finish().map_err(|e| e.to_string())?;
+        v.finish().map_err(|e| {
+            DownloadFailure::Failed(format!("Update archive SHA-256 mismatch: {e}"))
+        })?;
     } else if let Some(size) = expected_size
         && received != size
     {
-        return Err(format!(
+        return Err(DownloadFailure::Failed(format!(
             "Downloaded file size mismatch ({received} bytes, expected {size})."
-        ));
+        )));
     } else {
         let _digest = hex::encode(fallback_hasher.finalize());
     }
@@ -618,13 +1179,15 @@ fn stream_and_verify_reader(
     if final_path.exists() {
         let _ = fs::remove_file(final_path);
     }
-    fs::rename(part_path, final_path)
-        .map_err(|e| format!("Could not finalize downloaded update: {e}"))?;
-    Ok(final_path.to_path_buf())
+    fs::rename(part_path, final_path).map_err(|e| {
+        DownloadFailure::Failed(format!("Could not finalize downloaded update: {e}"))
+    })?;
+    Ok((final_path.to_path_buf(), received))
 }
 
-/// Installs a verified downloaded update asset (packaged NSH archive via `nsh-updater`, Windows
-/// MSI via `msiexec.exe /i`, or browser handoff when in-app replacement is unsupported).
+/// Installs a verified downloaded standalone update asset (packaged NSH archive via
+/// [`current_installation`], Windows MSI via `msiexec.exe /i`, or browser handoff when in-app
+/// replacement is unsupported).
 ///
 /// # Errors
 /// Returns an error if the downloaded file is missing, fails final checksum verification, or
@@ -647,24 +1210,23 @@ pub fn install_downloaded_update(
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    // 1. Packaged NSH archive (.zip / .tar.gz): install natively through `nsh-updater`.
+    // 1. Packaged NSH archive (.zip / .tar.gz): install natively through `Installation::directory`.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
-    if has_ext_ci(&file_name, "zip") || has_double_ext_ci(&file_name, "tar", "gz") {
-        let cfg = nsh_updater_config(CURRENT_VERSION);
-        if let Ok(cfg_bytes) = serde_json::to_vec(&cfg)
-            && let Some(inst) = nsh_updater::install::Installation::current(&cfg.id, &cfg_bytes)
-            && inst.can_install()
-        {
-            inst.install(downloaded_path).map_err(|e| e.to_string())?;
-            return Ok(InstallOutcome::RestartApp);
-        }
+    if asset_is_in_place_archive(&file_name)
+        && let Some(inst) = current_installation()
+        && inst.can_install()
+    {
+        let staged = inst.stage(downloaded_path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(downloaded_path);
+        staged.finish().map_err(|e| e.to_string())?;
+        return Ok(InstallOutcome::RestartApp);
     }
 
-    // 2. Windows MSI installer: launch msiexec cleanly so Windows upgrades in place.
+    // 2. Windows MSI installer: launch msiexec cleanly so Windows upgrades in place (with UAC).
     #[cfg(target_os = "windows")]
     if has_ext_ci(&file_name, "msi") {
         std::process::Command::new("msiexec.exe")
@@ -701,10 +1263,39 @@ fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
 
 fn build_http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(12)))
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+fn friendly_http_error(url: &str, err: &ureq::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("404") {
+        friendly_status_error(url, 404)
+    } else if raw.contains("403") || raw.contains("401") {
+        friendly_status_error(url, 403)
+    } else if lower.contains("dns") || lower.contains("connect") || lower.contains("timeout") {
+        "Could not reach GitHub. Check your internet connection and try again.".to_owned()
+    } else {
+        format!("Update request failed: {raw}")
+    }
+}
+
+fn friendly_status_error(url: &str, status: u16) -> String {
+    if status == 404 {
+        if url.ends_with("latest.json") {
+            "No published update manifest was found yet on GitHub Releases.".to_owned()
+        } else {
+            "The update file could not be found on GitHub Releases (HTTP 404).".to_owned()
+        }
+    } else if status == 401 || status == 403 {
+        "GitHub denied access to the release feed (HTTP 403).".to_owned()
+    } else {
+        format!("Update server returned HTTP {status}.")
+    }
 }
 
 fn fetch_bytes_optional(agent: &ureq::Agent, url: &str) -> Result<Option<Vec<u8>>, String> {
@@ -716,19 +1307,43 @@ fn fetch_bytes_optional(agent: &ureq::Agent, url: &str) -> Result<Option<Vec<u8>
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json, application/json")
         .call()
-        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+        .map_err(|e| friendly_http_error(url, &e))?;
     let status = resp.status().as_u16();
     if status == 404 {
         return Ok(None);
     }
     if !(200..300).contains(&status) {
-        return Err(format!("Update server returned HTTP {status}."));
+        return Err(friendly_status_error(url, status));
     }
-    let bytes = resp
-        .body_mut()
-        .read_to_vec()
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("Could not read update response: {e}"))?;
     Ok(Some(bytes))
+}
+
+/// Best-effort HTTP `HEAD` probe to discover exact download byte length when a manifest omits
+/// `size`. Never fails the update check.
+fn probe_content_length(agent: &ureq::Agent, url: &str) -> Option<u64> {
+    if !is_allowed_https_url(url) {
+        return None;
+    }
+    let resp = agent
+        .head(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .ok()?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    resp.headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 fn is_allowed_https_url(url: &str) -> bool {
@@ -763,14 +1378,19 @@ fn matches_asset_kind(name: &str, kind: &str) -> bool {
     }
 }
 
-fn asset_supports_in_app_install(asset_name: &str) -> bool {
+fn asset_is_in_place_archive(asset_name: &str) -> bool {
+    has_ext_ci(asset_name, "zip") || has_double_ext_ci(asset_name, "tar", "gz")
+}
+
+fn asset_supports_installer_launch(asset_name: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        has_ext_ci(asset_name, "msi") || has_ext_ci(asset_name, "zip")
+        has_ext_ci(asset_name, "msi")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        has_double_ext_ci(asset_name, "tar", "gz") || has_ext_ci(asset_name, "zip")
+        let _ = asset_name;
+        false
     }
 }
 
@@ -797,6 +1417,7 @@ fn extract_safe_filename(url: &str) -> Option<String> {
 fn select_platform_asset<'a>(
     assets: &'a [GitHubAsset],
     platform_key: &str,
+    prefer_in_place_archive: bool,
 ) -> Option<&'a GitHubAsset> {
     let (os_key, arch_key) = platform_key.split_once('-').unwrap_or((platform_key, ""));
     let arch_aliases: &[&str] = match arch_key {
@@ -804,10 +1425,11 @@ fn select_platform_asset<'a>(
         "aarch64" => &["arm64", "aarch64"],
         other => &[other],
     };
-    let preferred_exts: &[&str] = match os_key {
-        "windows" => &["msi", "zip"],
-        "macos" => &["tar.gz", "dmg", "zip"],
-        _ => &["tar.gz", "appimage"],
+    let preferred_exts: &[&str] = match (os_key, prefer_in_place_archive) {
+        ("windows", true) => &["zip", "msi"],
+        ("windows", false) => &["msi", "zip"],
+        ("macos", _) => &["tar.gz", "dmg", "zip"],
+        _ => &["tar.gz", "appimage", "deb"],
     };
 
     for ext in preferred_exts {
@@ -838,20 +1460,42 @@ fn find_sha256_sidecar<'a>(assets: &'a [GitHubAsset], asset_name: &str) -> Optio
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(&exact))
         .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"))
+            assets.iter().find(|a| {
+                a.name.eq_ignore_ascii_case("SHA256SUMS.txt")
+                    || a.name.eq_ignore_ascii_case("SHA256SUMS")
+            })
         })
 }
 
-fn parse_sha256_sidecar(bytes: &[u8]) -> Option<String> {
+fn parse_sha256_sidecar(bytes: &[u8], asset_name: &str) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let token = text.split_whitespace().next()?.trim();
-    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(token.to_ascii_lowercase())
-    } else {
-        None
+    let target = asset_name.trim().to_ascii_lowercase();
+    let mut first_valid: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lower_hash = hash.to_ascii_lowercase();
+        if first_valid.is_none() {
+            first_valid = Some(lower_hash.clone());
+        }
+        if let Some(file_col) = parts.next() {
+            let cleaned = file_col
+                .trim_start_matches('*')
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(file_col)
+                .to_ascii_lowercase();
+            if cleaned == target {
+                return Some(lower_hash);
+            }
+        }
     }
+    first_valid
 }
 
 /// Extracts a normalized semver string from GitHub release tags such as `"v0.2.0"`,
@@ -864,7 +1508,10 @@ pub fn extract_semver_from_tag(tag: &str) -> Option<String> {
     {
         return Some(tail.to_owned());
     }
-    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
     parse_semver_tuple(stripped).map(|_| stripped.to_owned())
 }
 
@@ -917,17 +1564,20 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// Formats byte progress concisely for the About and Updates UI (`4.2 MB / 13.4 MB`).
+/// Formats byte sizes concisely for the update dialog, About, and Settings (`15.3 MB`, `512 KB`).
 #[must_use]
 pub fn format_byte_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     if bytes < 1024 {
         format!("{bytes} B")
     } else if (bytes as f64) < MB {
-        format!("{:.1} KB", bytes as f64 / KB)
-    } else {
+        format!("{:.0} KB", bytes as f64 / KB)
+    } else if (bytes as f64) < GB {
         format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GB)
     }
 }
 
@@ -960,17 +1610,17 @@ mod tests {
     }
 
     #[test]
-    fn nsh_manifest_check_detects_newer_release_and_blocks_downgrade() {
+    fn nsh_manifest_check_detects_portable_zip_size_and_in_place_capability() {
         let cfg = nsh_updater_config("0.1.0");
         let newer = serde_json::json!({
             "id": "com.ecclesiamail.app",
             "version": "0.2.0",
-            "notes": "Added nsh-ui polish and in-app updater.",
+            "notes": "In-place staging and visible download size.",
             "platforms": {
                 "windows-x86_64": {
-                    "url": "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/EcclesiaMail-0.2.0-win-x64.msi",
+                    "url": "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/EcclesiaMail-v0.2.0-win-x64.zip",
                     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                    "size": 123456
+                    "size": 16_043_212
                 }
             }
         });
@@ -982,8 +1632,11 @@ mod tests {
                 assert_eq!(rel.version, "0.2.0");
                 assert_eq!(
                     rel.asset_name.as_deref(),
-                    Some("EcclesiaMail-0.2.0-win-x64.msi")
+                    Some("EcclesiaMail-v0.2.0-win-x64.zip")
                 );
+                assert_eq!(rel.expected_size, Some(16_043_212));
+                assert!(rel.can_install_in_place);
+                assert!(rel.can_install_in_app);
                 assert_eq!(rel.source_label, "NSH Manifest");
             }
             other => panic!("expected Available release, got {other:?}"),
@@ -996,88 +1649,136 @@ mod tests {
     }
 
     #[test]
-    fn github_releases_fallback_filters_channels_and_matches_platform_assets() {
-        let releases = vec![
-            GitHubRelease {
-                tag_name: "v0.3.0-beta.1".to_owned(),
-                body: Some("Preview build".to_owned()),
-                html_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/tag/v0.3.0-beta.1"
-                    .to_owned(),
-                draft: false,
-                prerelease: true,
-                assets: vec![GitHubAsset {
-                    name: "EcclesiaMail-v26-12-30.1-v0.3.0-beta.1-win-x64.msi".to_owned(),
-                    browser_download_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.3.0-beta.1/EcclesiaMail-v26-12-30.1-v0.3.0-beta.1-win-x64.msi".to_owned(),
-                    size: 13_000_000,
-                }],
-            },
-            GitHubRelease {
-                tag_name: "v0.2.0".to_owned(),
-                body: Some("Stable release".to_owned()),
-                html_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/tag/v0.2.0"
-                    .to_owned(),
-                draft: false,
-                prerelease: false,
-                assets: vec![GitHubAsset {
-                    name: "EcclesiaMail-v26-12-29.4-v0.2.0-win-x64.msi".to_owned(),
-                    browser_download_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/EcclesiaMail-v26-12-29.4-v0.2.0-win-x64.msi".to_owned(),
-                    size: 12_500_000,
-                }],
-            },
-        ];
+    fn github_releases_fallback_prefers_zip_when_writable_and_msi_when_readonly() {
+        let releases = vec![GitHubRelease {
+            tag_name: "v0.2.0".to_owned(),
+            body: Some("Stable release".to_owned()),
+            html_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/tag/v0.2.0"
+                .to_owned(),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                GitHubAsset {
+                    name: "EcclesiaMail-v26-12-30.1-v0.2.0-win-x64.msi".to_owned(),
+                    browser_download_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/EcclesiaMail-v26-12-30.1-v0.2.0-win-x64.msi".to_owned(),
+                    size: 16_100_000,
+                },
+                GitHubAsset {
+                    name: "EcclesiaMail-v0.2.0-win-x64.zip".to_owned(),
+                    browser_download_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/EcclesiaMail-v0.2.0-win-x64.zip".to_owned(),
+                    size: 15_400_000,
+                },
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".to_owned(),
+                    browser_download_url: "https://github.com/EccleSoftLabs/EcclesiaMail/releases/download/v0.2.0/SHA256SUMS.txt".to_owned(),
+                    size: 200,
+                },
+            ],
+        }];
 
-        let stable = evaluate_github_releases(
+        let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  EcclesiaMail-v26-12-30.1-v0.2.0-win-x64.msi\n\
+                     bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  EcclesiaMail-v0.2.0-win-x64.zip\n";
+
+        let writable = evaluate_github_releases(
             &releases,
             "0.1.0",
             UpdateChannel::Stable,
             "windows-x86_64",
-            |_| None,
+            true,
+            |_| Some(sums.to_vec()),
         )
-        .expect("stable check");
-        match stable {
-            ReleaseCheckOutcome::Available(rel) => assert_eq!(rel.version, "0.2.0"),
-            other => panic!("expected stable 0.2.0, got {other:?}"),
+        .expect("writable check");
+        match writable {
+            ReleaseCheckOutcome::Available(rel) => {
+                assert_eq!(
+                    rel.asset_name.as_deref(),
+                    Some("EcclesiaMail-v0.2.0-win-x64.zip")
+                );
+                assert_eq!(rel.expected_size, Some(15_400_000));
+                assert_eq!(
+                    rel.expected_sha256.as_deref(),
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                );
+                assert!(rel.can_install_in_place);
+                assert!(rel.can_install_in_app);
+            }
+            other => panic!("expected writable zip, got {other:?}"),
         }
 
-        let beta = evaluate_github_releases(
+        let readonly = evaluate_github_releases(
             &releases,
             "0.1.0",
-            UpdateChannel::Beta,
+            UpdateChannel::Stable,
             "windows-x86_64",
-            |_| None,
+            false,
+            |_| Some(sums.to_vec()),
         )
-        .expect("beta check");
-        match beta {
-            ReleaseCheckOutcome::Available(rel) => assert_eq!(rel.version, "0.3.0-beta.1"),
-            other => panic!("expected beta 0.3.0-beta.1, got {other:?}"),
+        .expect("readonly check");
+        match readonly {
+            ReleaseCheckOutcome::Available(rel) => {
+                assert_eq!(
+                    rel.asset_name.as_deref(),
+                    Some("EcclesiaMail-v26-12-30.1-v0.2.0-win-x64.msi")
+                );
+                assert_eq!(rel.expected_size, Some(16_100_000));
+                assert_eq!(
+                    rel.expected_sha256.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
+                assert!(!rel.can_install_in_place);
+            }
+            other => panic!("expected readonly msi, got {other:?}"),
         }
     }
 
     #[test]
-    fn streaming_download_verifies_sha256_and_rejects_tampering() {
+    fn streaming_download_verifies_sha256_supports_cancel_and_rejects_tampering() {
         let dir = tempfile::tempdir().expect("tempdir");
         let payload = b"ecclesiamail-verified-release-payload";
         let expected_hash = hex::encode(Sha256::digest(payload));
-        let part = dir.path().join("release.msi.part");
-        let final_path = dir.path().join("release.msi");
+        let part = dir.path().join("release.zip.part");
+        let final_path = dir.path().join("release.zip");
         let mut cursor = Cursor::new(payload.as_slice());
         let mut seen_bytes = 0u64;
+        let cancel = AtomicBool::new(false);
 
-        let ok = stream_and_verify_reader(
+        let (ok_path, total) = stream_and_verify_reader(
             &mut cursor,
             &part,
             &final_path,
             Some(&expected_hash),
             Some(payload.len() as u64),
             Some(payload.len() as u64),
+            &cancel,
             &mut |received, _| seen_bytes = received,
         )
         .expect("matching sha256 passes");
-        assert_eq!(ok, final_path);
+        assert_eq!(ok_path, final_path);
+        assert_eq!(total, payload.len() as u64);
         assert_eq!(seen_bytes, payload.len() as u64);
 
-        let bad_part = dir.path().join("bad.msi.part");
-        let bad_final = dir.path().join("bad.msi");
+        // Pre-cancelled download exits cleanly without erroring or leaving partial files.
+        let cancel_flag = AtomicBool::new(true);
+        let c_part = dir.path().join("cancel.zip.part");
+        let c_final = dir.path().join("cancel.zip");
+        let mut c_cursor = Cursor::new(payload.as_slice());
+        let cancelled = stream_and_verify_reader(
+            &mut c_cursor,
+            &c_part,
+            &c_final,
+            Some(&expected_hash),
+            Some(payload.len() as u64),
+            Some(payload.len() as u64),
+            &cancel_flag,
+            &mut |_, _| {},
+        );
+        assert_eq!(cancelled, Err(DownloadFailure::Cancelled));
+        assert!(!c_part.exists());
+        assert!(!c_final.exists());
+
+        // Tampered stream fails integrity check and removes temp files.
+        let bad_part = dir.path().join("bad.zip.part");
+        let bad_final = dir.path().join("bad.zip");
         let mut bad_cursor = Cursor::new(b"tampered-bytes".as_slice());
         let err = stream_and_verify_reader(
             &mut bad_cursor,
@@ -1086,14 +1787,39 @@ mod tests {
             Some(&expected_hash),
             Some(payload.len() as u64),
             Some(payload.len() as u64),
+            &cancel,
             &mut |_, _| {},
         );
-        assert!(err.is_err());
+        assert!(matches!(err, Err(DownloadFailure::Failed(_))));
         assert!(!bad_final.exists());
     }
 
     #[test]
-    fn about_follow_state_machine_matches_argus_contract() {
+    fn once_per_version_announcement_and_byte_formatting() {
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(64 * 1024), "64 KB");
+        assert_eq!(format_byte_size(16_043_212), "15.3 MB");
+
+        let snap = UpdateSnapshot {
+            phase: UpdatePhase::Available,
+            available_version: Some(SharedString::from("0.2.0")),
+            total_bytes: Some(16_043_212),
+            ..UpdateSnapshot::default()
+        };
+        assert_eq!(
+            should_announce_update(&snap, None, None),
+            Some("0.2.0".to_owned())
+        );
+        assert_eq!(should_announce_update(&snap, Some("0.2.0"), None), None);
+        assert_eq!(should_announce_update(&snap, None, Some("0.2.0")), None);
+        assert_eq!(
+            should_announce_update(&snap, Some("0.1.5"), Some("0.1.5")),
+            Some("0.2.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn about_follow_state_machine_handles_all_phases() {
         let asked = AboutUpdateCheck::Asked { ended: 2 };
         assert_eq!(
             follow_about_check(asked, UpdatePhase::Checking, 2),
@@ -1116,7 +1842,7 @@ mod tests {
             (AboutUpdateCheck::Idle, Some(AboutCheckOutcome::Found))
         );
         assert_eq!(
-            follow_about_check(AboutUpdateCheck::Idle, UpdatePhase::UpToDate, 9),
+            follow_about_check(asked, UpdatePhase::ScheduledOnQuit, 3),
             (AboutUpdateCheck::Idle, None)
         );
     }

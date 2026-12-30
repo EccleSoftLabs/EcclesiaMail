@@ -77,9 +77,11 @@ use crate::theme::{
 use crate::ui::feedback::{CueKind, StudioCues};
 use crate::ui::overlays::ToastController;
 use crate::updater::{
-    CURRENT_VERSION, InstallOutcome, ReleaseCheckOutcome, UpdateChannel, UpdatePhase,
-    UpdateSnapshot, build_platform_label, check_for_release, download_release_asset,
-    install_downloaded_update,
+    CURRENT_VERSION, DownloadFailure, InstallOutcome, PreparedUpdate, ReleaseCheckOutcome,
+    UpdateChannel, UpdatePhase, UpdateSnapshot, apply_staged_install_and_relaunch,
+    build_platform_label, cancel_active_download, check_for_release, clear_staged_update,
+    download_and_prepare_update, format_byte_size, has_staged_update, install_downloaded_update,
+    schedule_staged_install_on_quit, should_announce_update,
 };
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1809,6 +1811,10 @@ pub struct AppStore {
     pub recent_searches: Signal<Vec<SharedString>>,
     /// Live in-app release updater state (NSH manifest + GitHub Releases).
     pub update_state: Signal<UpdateSnapshot>,
+    /// Centered Software Update modal dialog open flag.
+    pub update_dialog_open: Signal<bool>,
+    /// Latest update version already announced in this session (prevents repeat nags).
+    announced_update_version: Stored<Option<String>>,
     /// Whether EcclesiaMail checks for updates quietly in the background after startup.
     pub auto_check_updates: Signal<bool>,
     /// Selected release update channel (`Stable` or `Beta`).
@@ -2108,6 +2114,8 @@ impl AppStore {
             search_filter_unread: signal(false),
             recent_searches: signal(Vec::new()),
             update_state: signal(UpdateSnapshot::default()),
+            update_dialog_open: signal(false),
+            announced_update_version: stored(None),
             auto_check_updates: signal(initial_auto_check_updates),
             update_channel: signal(initial_update_channel),
             skipped_update_version: signal(initial_skipped_update),
@@ -2217,6 +2225,7 @@ impl AppStore {
             || self.theme_picker_open.get_untracked()
             || self.onboarding_open.get_untracked()
             || self.settings_open.get_untracked()
+            || self.update_dialog_open.get_untracked()
             || self.raw_source_open.get_untracked()
             || self.shortcuts_help_open.get_untracked()
             || self.move_to_open.get_untracked()
@@ -2238,6 +2247,7 @@ impl AppStore {
             self.theme_picker_open.set(false);
             self.onboarding_open.set(false);
             self.settings_open.set(false);
+            self.update_dialog_open.set(false);
             self.raw_source_open.set(false);
             self.shortcuts_help_open.set(false);
             self.move_to_open.set(false);
@@ -2259,6 +2269,10 @@ impl AppStore {
     pub fn close_top_modal(&self) -> bool {
         if self.pending_phish_confirm.with_untracked(Option::is_some) {
             self.pending_phish_confirm.set(None);
+            return true;
+        }
+        if self.update_dialog_open.get_untracked() {
+            self.update_dialog_open.set(false);
             return true;
         }
         if self.preview_attachment.with_untracked(Option::is_some) {
@@ -2333,6 +2347,17 @@ impl AppStore {
     pub fn open_settings(&self) {
         self.close_all_modals();
         self.settings_open.set(true);
+    }
+
+    /// Opens the centered Software Update modal dialog after closing any other floating modal.
+    pub fn open_update_dialog(&self) {
+        self.close_all_modals();
+        self.update_dialog_open.set(true);
+    }
+
+    /// Closes the centered Software Update modal dialog.
+    pub fn close_update_dialog(&self) {
+        self.update_dialog_open.set(false);
     }
 
     /// Opens Account Onboarding after closing any other floating modal.
@@ -6889,6 +6914,7 @@ impl AppStore {
         if self.update_channel.get_untracked() == channel {
             return;
         }
+        clear_staged_update();
         self.update_channel.set(channel);
         self.update_and_persist_settings(|s| s.update_channel = channel.id().to_owned());
         self.update_state.update(|snap| {
@@ -6905,9 +6931,11 @@ impl AppStore {
 
     /// Marks `version` as skipped and clears the current update offer from the UI.
     pub fn skip_update_version(&self, version: &str) {
+        clear_staged_update();
         let owned = version.trim().to_owned();
         self.skipped_update_version.set(owned.clone());
         self.update_and_persist_settings(|s| s.skipped_update_version = owned);
+        self.update_dialog_open.set(false);
         self.update_state.update(|snap| {
             let ended = snap.checks_ended;
             *snap = UpdateSnapshot {
@@ -6917,22 +6945,27 @@ impl AppStore {
         });
     }
 
-    /// Schedules one quiet background update check 45 seconds after desktop launch when enabled
+    /// Schedules one quiet background update check shortly after desktop launch when enabled
     /// (never runs in headless tests where `data_dir()` is `None`).
     pub fn schedule_startup_update_check(&self) {
         if data_dir().is_none() || !self.auto_check_updates.get_untracked() {
             return;
         }
+        if !self.root_owner.is_live() {
+            return;
+        }
         let store = *self;
-        spawn(async move {
-            timer(Duration::from_secs(45)).await;
-            if store.auto_check_updates.get_untracked()
-                && store
-                    .update_state
-                    .with_untracked(|s| s.phase == UpdatePhase::Idle)
-            {
-                store.check_for_updates(false);
-            }
+        self.root_owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_secs(6)).await;
+                if store.auto_check_updates.get_untracked()
+                    && store
+                        .update_state
+                        .with_untracked(|s| s.phase == UpdatePhase::Idle)
+                {
+                    store.check_for_updates(false);
+                }
+            });
         });
     }
 
@@ -6965,98 +6998,139 @@ impl AppStore {
                 let _ = tx.send(res);
             });
 
+        if !self.root_owner.is_live() {
+            return;
+        }
         let store = *self;
-        spawn(async move {
-            loop {
-                match rx.try_recv() {
-                    Ok(result) => {
-                        let checked_label = SharedString::from(t!("sync.just_now"));
-                        match result {
-                            Ok(ReleaseCheckOutcome::UpToDate { source_label }) => {
-                                store.update_state.update(|s| {
-                                    s.phase = UpdatePhase::UpToDate;
-                                    s.available_version = None;
-                                    s.release_notes = None;
-                                    s.download_url = None;
-                                    s.asset_name = None;
-                                    s.expected_sha256 = None;
-                                    s.downloaded_path = None;
-                                    s.received_bytes = 0;
-                                    s.total_bytes = None;
-                                    s.can_install_in_app = false;
-                                    s.source_label = Some(SharedString::from(source_label));
-                                    s.checked_at_label = Some(checked_label);
-                                    s.checks_ended += 1;
-                                    s.error = None;
-                                });
-                            }
-                            Ok(ReleaseCheckOutcome::Available(rel)) => {
-                                if !manual && !skipped.is_empty() && rel.version == skipped {
+        self.root_owner.run(|| {
+            spawn(async move {
+                loop {
+                    match rx.try_recv() {
+                        Ok(result) => {
+                            let checked_label = SharedString::from(t!("sync.just_now"));
+                            match result {
+                                Ok(ReleaseCheckOutcome::UpToDate { source_label }) => {
+                                    clear_staged_update();
                                     store.update_state.update(|s| {
                                         s.phase = UpdatePhase::UpToDate;
-                                        s.checked_at_label = Some(checked_label);
-                                        s.checks_ended += 1;
-                                        s.error = None;
-                                    });
-                                } else {
-                                    let ver_copy = rel.version.clone();
-                                    store.update_state.update(|s| {
-                                        s.phase = UpdatePhase::Available;
-                                        s.available_version = Some(SharedString::from(rel.version));
-                                        s.release_notes = rel.notes.map(SharedString::from);
-                                        s.release_url = SharedString::from(rel.release_url);
-                                        s.download_url = rel.download_url.map(SharedString::from);
-                                        s.asset_name = rel.asset_name.map(SharedString::from);
-                                        s.expected_sha256 = rel.expected_sha256;
+                                        s.available_version = None;
+                                        s.release_notes = None;
+                                        s.download_url = None;
+                                        s.asset_name = None;
+                                        s.expected_sha256 = None;
                                         s.downloaded_path = None;
                                         s.received_bytes = 0;
-                                        s.total_bytes = rel.expected_size;
-                                        s.can_install_in_app = rel.can_install_in_app;
-                                        s.source_label = Some(SharedString::from(rel.source_label));
+                                        s.total_bytes = None;
+                                        s.can_install_in_place = false;
+                                        s.in_place_staged = false;
+                                        s.can_install_in_app = false;
+                                        s.source_label = Some(SharedString::from(source_label));
                                         s.checked_at_label = Some(checked_label);
                                         s.checks_ended += 1;
                                         s.error = None;
                                     });
-                                    if !manual {
-                                        store.toasts.push(
-                                            t!("updates.found_toast", version = ver_copy.as_str()),
-                                            Duration::from_secs(6),
-                                        );
+                                }
+                                Ok(ReleaseCheckOutcome::Available(rel)) => {
+                                    if !manual && !skipped.is_empty() && rel.version == skipped {
+                                        store.update_state.update(|s| {
+                                            s.phase = UpdatePhase::UpToDate;
+                                            s.checked_at_label = Some(checked_label);
+                                            s.checks_ended += 1;
+                                            s.error = None;
+                                        });
+                                    } else {
+                                        let size_opt = rel.expected_size;
+                                        store.update_state.update(|s| {
+                                            s.phase = UpdatePhase::Available;
+                                            s.available_version =
+                                                Some(SharedString::from(rel.version));
+                                            s.release_notes = rel.notes.map(SharedString::from);
+                                            s.release_url = SharedString::from(rel.release_url);
+                                            s.download_url =
+                                                rel.download_url.map(SharedString::from);
+                                            s.asset_name = rel.asset_name.map(SharedString::from);
+                                            s.expected_sha256 = rel.expected_sha256;
+                                            s.downloaded_path = None;
+                                            s.received_bytes = 0;
+                                            s.total_bytes = size_opt;
+                                            s.can_install_in_place = rel.can_install_in_place;
+                                            s.in_place_staged = false;
+                                            s.can_install_in_app = rel.can_install_in_app;
+                                            s.source_label =
+                                                Some(SharedString::from(rel.source_label));
+                                            s.checked_at_label = Some(checked_label);
+                                            s.checks_ended += 1;
+                                            s.error = None;
+                                        });
+                                        let current_snap = store.update_state.get_untracked();
+                                        let announced =
+                                            store.announced_update_version.with(Clone::clone);
+                                        let skipped_opt =
+                                            (!skipped.is_empty()).then_some(skipped.as_str());
+                                        if !manual
+                                            && let Some(ver) = should_announce_update(
+                                                &current_snap,
+                                                announced.as_deref(),
+                                                skipped_opt,
+                                            )
+                                        {
+                                            store
+                                                .announced_update_version
+                                                .with(|slot| *slot = Some(ver.clone()));
+                                            let toast_msg = match size_opt {
+                                                Some(bytes) if bytes > 0 => t!(
+                                                    "updates.found_toast_size",
+                                                    version = ver.as_str(),
+                                                    size = format_byte_size(bytes)
+                                                ),
+                                                _ => t!(
+                                                    "updates.found_toast",
+                                                    version = ver.as_str()
+                                                ),
+                                            };
+                                            store.toasts.push(toast_msg, Duration::from_secs(6));
+                                        }
                                     }
                                 }
+                                Err(err) => {
+                                    store.update_state.update(|s| {
+                                        s.phase = if manual {
+                                            UpdatePhase::Error
+                                        } else {
+                                            UpdatePhase::Idle
+                                        };
+                                        s.checked_at_label = Some(checked_label);
+                                        s.checks_ended += 1;
+                                        s.error = manual.then(|| SharedString::from(err));
+                                    });
+                                }
                             }
-                            Err(err) => {
-                                store.update_state.update(|s| {
-                                    s.phase = if manual {
-                                        UpdatePhase::Error
-                                    } else {
-                                        UpdatePhase::Idle
-                                    };
-                                    s.checked_at_label = Some(checked_label);
-                                    s.checks_ended += 1;
-                                    s.error = manual.then(|| SharedString::from(err));
-                                });
-                            }
+                            break;
                         }
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        timer(Duration::from_millis(80)).await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        store.update_state.update(|s| {
-                            s.phase = UpdatePhase::Error;
-                            s.checks_ended += 1;
-                            s.error = Some(SharedString::from(t!("updates.error_hint")));
-                        });
-                        break;
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            timer(Duration::from_millis(80)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            store.update_state.update(|s| {
+                                s.phase = UpdatePhase::Error;
+                                s.checks_ended += 1;
+                                s.error = Some(SharedString::from(t!("updates.error_hint")));
+                            });
+                            break;
+                        }
                     }
                 }
-            }
+            });
         });
     }
 
-    /// Downloads and SHA-256 verifies the currently offered release asset in the background.
+    /// Cancels an active update download and returns cleanly to the Available state.
+    pub fn cancel_update_download(&self) {
+        cancel_active_download();
+    }
+
+    /// Downloads, SHA-256 verifies, and (when eligible) stages the offered release in the
+    /// background with live byte progress and cancellation support.
     pub fn download_available_update(&self) {
         let snap = self.update_state.get_untracked();
         if snap.phase != UpdatePhase::Available {
@@ -7071,6 +7145,7 @@ impl AppStore {
         };
         let expected_sha256 = snap.expected_sha256;
         let expected_size = snap.total_bytes;
+        let stage_in_place = snap.can_install_in_place;
         let support_dir = self.support_dir_path();
 
         self.update_state.update(|s| {
@@ -7081,7 +7156,7 @@ impl AppStore {
 
         enum DownloadMsg {
             Progress(u64, Option<u64>),
-            Done(Result<PathBuf, String>),
+            Done(Result<PreparedUpdate, DownloadFailure>),
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -7089,12 +7164,13 @@ impl AppStore {
             .name("ecclesiamail-update-download".to_owned())
             .spawn(move || {
                 let mut last_sent = std::time::Instant::now();
-                let res = download_release_asset(
+                let res = download_and_prepare_update(
                     &support_dir,
                     url.as_ref(),
                     asset_name.as_ref(),
                     expected_sha256.as_deref(),
                     expected_size,
+                    stage_in_place,
                     |received, total| {
                         if last_sent.elapsed() >= Duration::from_millis(120)
                             || total.is_some_and(|t| received >= t)
@@ -7107,50 +7183,135 @@ impl AppStore {
                 let _ = tx.send(DownloadMsg::Done(res));
             });
 
+        if !self.root_owner.is_live() {
+            return;
+        }
         let store = *self;
-        spawn(async move {
-            loop {
-                let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        DownloadMsg::Progress(received, total) => {
-                            store.update_state.update(|s| {
-                                s.received_bytes = received;
-                                if total.is_some() {
-                                    s.total_bytes = total;
-                                }
-                            });
-                        }
-                        DownloadMsg::Done(Ok(path)) => {
-                            store.update_state.update(|s| {
-                                s.phase = UpdatePhase::Ready;
-                                s.downloaded_path = Some(path);
-                                s.error = None;
-                            });
-                            finished = true;
-                            break;
-                        }
-                        DownloadMsg::Done(Err(err)) => {
-                            store.update_state.update(|s| {
-                                s.phase = UpdatePhase::Error;
-                                s.error = Some(SharedString::from(err));
-                            });
-                            finished = true;
-                            break;
+        self.root_owner.run(|| {
+            spawn(async move {
+                loop {
+                    let mut finished = false;
+                    while let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            DownloadMsg::Progress(received, total) => {
+                                store.update_state.update(|s| {
+                                    s.received_bytes = received;
+                                    if total.is_some() {
+                                        s.total_bytes = total;
+                                    }
+                                });
+                            }
+                            DownloadMsg::Done(Ok(PreparedUpdate::StagedInPlace {
+                                total_bytes,
+                            })) => {
+                                store.update_state.update(|s| {
+                                    s.phase = UpdatePhase::Ready;
+                                    s.in_place_staged = true;
+                                    s.downloaded_path = None;
+                                    s.received_bytes = total_bytes;
+                                    if s.total_bytes.is_none() && total_bytes > 0 {
+                                        s.total_bytes = Some(total_bytes);
+                                    }
+                                    s.error = None;
+                                });
+                                finished = true;
+                                break;
+                            }
+                            DownloadMsg::Done(Ok(PreparedUpdate::InstallerFile {
+                                path,
+                                total_bytes,
+                            })) => {
+                                store.update_state.update(|s| {
+                                    s.phase = UpdatePhase::Ready;
+                                    s.in_place_staged = false;
+                                    s.downloaded_path = Some(path);
+                                    s.received_bytes = total_bytes;
+                                    if s.total_bytes.is_none() && total_bytes > 0 {
+                                        s.total_bytes = Some(total_bytes);
+                                    }
+                                    s.error = None;
+                                });
+                                finished = true;
+                                break;
+                            }
+                            DownloadMsg::Done(Err(DownloadFailure::Cancelled)) => {
+                                store.update_state.update(|s| {
+                                    s.phase = UpdatePhase::Available;
+                                    s.received_bytes = 0;
+                                    s.error = None;
+                                });
+                                finished = true;
+                                break;
+                            }
+                            DownloadMsg::Done(Err(DownloadFailure::Failed(err))) => {
+                                store.update_state.update(|s| {
+                                    s.phase = UpdatePhase::Error;
+                                    s.error = Some(SharedString::from(err));
+                                });
+                                finished = true;
+                                break;
+                            }
                         }
                     }
+                    if finished {
+                        break;
+                    }
+                    timer(Duration::from_millis(100)).await;
                 }
-                if finished {
-                    break;
-                }
-                timer(Duration::from_millis(100)).await;
-            }
+            });
         });
     }
 
-    /// Launches the verified downloaded installer or swaps the packaged NSH app bundle and restarts.
+    /// Schedules the staged in-place update to swap cleanly when the user exits EcclesiaMail.
+    pub fn install_update_on_quit(&self) {
+        let ver = self
+            .update_state
+            .with_untracked(|s| s.available_version.clone())
+            .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+        match schedule_staged_install_on_quit() {
+            Ok(()) => {
+                self.update_state.update(|s| {
+                    s.phase = UpdatePhase::ScheduledOnQuit;
+                    s.error = None;
+                });
+                self.update_dialog_open.set(false);
+                self.toasts.push(
+                    t!("updates.scheduled_on_quit_toast", version = ver.as_ref()),
+                    Duration::from_secs(5),
+                );
+            }
+            Err(err) => {
+                self.update_state.update(|s| {
+                    s.phase = UpdatePhase::Error;
+                    s.error = Some(SharedString::from(err));
+                });
+            }
+        }
+    }
+
+    /// Applies the staged in-place update and relaunches, or launches the verified platform
+    /// installer cleanly.
     pub fn install_ready_update(&self) {
         let snap = self.update_state.get_untracked();
+        if snap.in_place_staged || has_staged_update() {
+            self.update_state.update(|s| {
+                s.phase = UpdatePhase::Installing;
+                s.error = None;
+            });
+            match apply_staged_install_and_relaunch() {
+                Ok(()) => {
+                    nsh_core::element::desktop::restart();
+                }
+                Err(err) => {
+                    self.update_state.update(|s| {
+                        s.phase = UpdatePhase::Error;
+                        s.error = Some(SharedString::from(err));
+                    });
+                }
+            }
+            return;
+        }
+
         let Some(path) = snap.downloaded_path.clone() else {
             return;
         };

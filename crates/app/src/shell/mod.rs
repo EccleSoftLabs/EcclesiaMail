@@ -13,7 +13,7 @@ use nsh_core::element::desktop::{
 };
 use nsh_core::prelude::*;
 
-use crate::about_ui::about_view;
+use crate::about_ui::{about_view, update_release_dialog};
 use crate::calendar_ui::calendar_view;
 use crate::collab_ui::collab_view;
 use crate::composer::{composer_modal, undo_send_live_banner};
@@ -35,6 +35,7 @@ use crate::ui::{
     ui_alert, ui_button, ui_card, ui_icon_button, ui_input, ui_nav_row, ui_section_header,
     ui_separator,
 };
+use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
 use crate::viewport::url_hover::phishing_confirm_modal;
 use crate::views_extra::{
@@ -274,6 +275,10 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
         .child(when(
             move || store.settings_open.get(),
             move || settings_window_host(store),
+        ))
+        .child(when(
+            move || store.update_dialog_open.get(),
+            move || update_release_dialog(store),
         ))
         .child(phishing_confirm_modal(store))
         .child(store.toasts.view(on_toast_action))
@@ -800,6 +805,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .window_drag(false)
+                .child(titlebar_update_pill(store))
                 .child(
                     ui_icon_button(
                         UiIcon::Sidebar,
@@ -831,6 +837,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .window_drag(false)
+                .child(titlebar_update_pill(store))
                 .child(
                     ui_icon_button(
                         UiIcon::EyeOff,
@@ -1367,7 +1374,15 @@ fn navigation_rail(store: AppStore) -> impl IntoElement {
                                 UiIcon::Settings,
                                 move || SharedString::from(t!("nav.settings")),
                                 move || store.settings_open.get(),
-                                || None,
+                                move || {
+                                    store.update_state.with(|u| {
+                                        matches!(
+                                            u.phase,
+                                            UpdatePhase::Available | UpdatePhase::Ready
+                                        )
+                                        .then_some(1usize)
+                                    })
+                                },
                                 move || {
                                     close_drawer_if_compact();
                                     store.open_settings();
@@ -1456,4 +1471,55 @@ fn live_sync_status_footer(store: AppStore) -> impl IntoElement {
                 .test_id("sync-reconnect-btn")
             },
         ))
+}
+
+fn titlebar_update_pill(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let snap = store.update_state.get();
+        if !matches!(snap.phase, UpdatePhase::Available | UpdatePhase::Ready) {
+            return view().into_element();
+        }
+        let Some(ver) = snap.available_version else {
+            return view().into_element();
+        };
+        let skipped = store.skipped_update_version.get();
+        if !skipped.is_empty() && skipped == ver.as_ref() {
+            return view().into_element();
+        }
+        let is_ready = snap.phase == UpdatePhase::Ready;
+        let label = if is_ready {
+            t!("updates.pill_ready", version = ver.as_ref())
+        } else if let Some(bytes) = snap.total_bytes.filter(|&b| b > 0) {
+            t!(
+                "updates.pill_available_size",
+                version = ver.as_ref(),
+                size = format_byte_size(bytes)
+            )
+        } else {
+            t!("updates.pill_available", version = ver.as_ref())
+        };
+        let pill_icon = if is_ready {
+            UiIcon::Package
+        } else {
+            UiIcon::Download
+        };
+        nsh_ui::button()
+            .test_id("titlebar-update-pill")
+            .variant(nsh_ui::ButtonVariant::Outline)
+            .size(nsh_ui::Size::Sm)
+            .accessibility_label(move || Some(SharedString::from(t!("updates.pill_a11y"))))
+            .on_press(move |_: &nsh_ui::PressEvent| store.open_update_dialog())
+            .rounded_full()
+            .bg(move || theme().primary.opacity(0.14))
+            .border_color(move || theme().primary.opacity(0.45))
+            .child(icon(pill_icon, 13.0, move || theme().primary))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tabular_nums()
+                    .text_color(move || theme().primary),
+            )
+            .into_element()
+    })
 }

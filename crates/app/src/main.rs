@@ -84,6 +84,7 @@ fn main() -> ExitCode {
             ..Default::default()
         },
     );
+    ecclesiamail_app::finish_staged_update_on_quit();
     #[cfg(target_os = "linux")]
     {
         exit.into()

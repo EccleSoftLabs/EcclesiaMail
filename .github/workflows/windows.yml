@@ -1,4 +1,4 @@
-# Windows x64 MSI installer build and validation workflow.
+# Windows x64 MSI installer, portable ZIP, and NSH updater manifest workflow.
 # Focused on Windows x64 installer output for fast turnaround; uncomment checks/x64/arm64 below
 # (and push/pull_request triggers in linux.yml and macos.yml) to restore full multi-platform CI.
 name: windows
@@ -37,7 +37,7 @@ jobs:
   #     clippy: true
 
   msi:
-    name: release msi and test-msi (windows-x64)
+    name: release msi, zip, and test-msi (windows-x64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -54,12 +54,76 @@ jobs:
           }
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi
+      - name: Package portable ZIP, checksums, and NSH latest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verMatch = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $verMatch) { throw "Could not resolve workspace version from Cargo.toml" }
+          $ver = $verMatch.Matches[0].Groups[1].Value
+          $tag = "v$ver"
+          $repo = "${{ github.repository }}"
+
+          # Package portable ZIP wrapped in a single top-level folder (required by nsh-updater in-place install).
+          $stageRoot = "stage-win-x64"
+          $appDir = "$stageRoot/EcclesiaMail"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+          Copy-Item "target/release/ecclesiamail.exe" "$appDir/"
+          Copy-Item "target/release/ecclesiamail-cli.exe" "$appDir/"
+          $crtDir = Get-ChildItem -Directory -ErrorAction SilentlyContinue -Path @(
+            "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT"
+          ) | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if ($crtDir) {
+            foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+              $src = Join-Path $crtDir $dll
+              if (Test-Path $src) { Copy-Item $src "$appDir/" }
+            }
+          }
+          Copy-Item "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" "$appDir/"
+          $zipName = "EcclesiaMail-$tag-win-x64.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path $appDir -DestinationPath $zipPath -Force
+
+          # Compute per-file SHA-256 sidecars, SHA256SUMS.txt, and NSH updater latest.json.
+          $sumsLines = @()
+          foreach ($f in (Get-ChildItem "dist" -File | Where-Object { $_.Extension -in @(".msi", ".zip") } | Sort-Object Name)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            $line = "$hash  $($f.Name)"
+            Set-Content -Path "$($f.FullName).sha256" -Value $line -NoNewline -Encoding Ascii
+            $sumsLines += $line
+          }
+          Set-Content -Path "dist/SHA256SUMS.txt" -Value ($sumsLines -join "`n") -Encoding Ascii
+
+          $zipItem = Get-Item $zipPath
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipItem.FullName).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            id        = "com.ecclesiamail.app"
+            version   = $ver
+            notes     = "EcclesiaMail $tag desktop release for Windows."
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url    = "https://github.com/$repo/releases/download/$tag/$zipName"
+                sha256 = $zipHash
+                size   = [int64]$zipItem.Length
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path "dist/latest.json" -Encoding Utf8
+          Get-ChildItem "dist" | Format-Table Name, Length -AutoSize
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64-installer
-          path: dist/*.msi
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+            dist/latest.json
           retention-days: 14
 
   # arm64:

@@ -282,51 +282,59 @@ fn about_update_action_button(
                 .child(ui_spinner(ControlSize::Sm))
                 .child(text(move || t!("updates.checking")))
                 .into_element(),
-            UpdatePhase::Downloading => nsh_ui_button()
+            UpdatePhase::Downloading => {
+                let ver = snap
+                    .available_version
+                    .clone()
+                    .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                ui_button(
+                    move || {
+                        SharedString::from(t!(
+                            "updates.hero_downloading_btn",
+                            version = ver.as_ref()
+                        ))
+                    },
+                    ButtonVariant::Secondary,
+                    ControlSize::Sm,
+                    Some(UiIcon::Download),
+                    move || store.open_update_dialog(),
+                )
                 .test_id("about-check-update-btn")
-                .variant(NshButtonVariant::Secondary)
-                .size(NshSize::Sm)
-                .disabled(true)
-                .child(ui_spinner(ControlSize::Sm))
-                .child(text(move || t!("updates.downloading")))
-                .into_element(),
-            UpdatePhase::Ready => ui_button(
-                move || SharedString::from(t!("updates.install_restart")),
-                ButtonVariant::Primary,
-                ControlSize::Sm,
-                Some(UiIcon::Package),
-                move || store.install_ready_update(),
-            )
-            .test_id("about-install-update-btn")
-            .into_element(),
+                .into_element()
+            }
+            UpdatePhase::Ready | UpdatePhase::ScheduledOnQuit => {
+                let ver = snap
+                    .available_version
+                    .clone()
+                    .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                ui_button(
+                    move || {
+                        SharedString::from(t!("updates.hero_install_btn", version = ver.as_ref()))
+                    },
+                    ButtonVariant::Primary,
+                    ControlSize::Sm,
+                    Some(UiIcon::Package),
+                    move || store.open_update_dialog(),
+                )
+                .test_id("about-install-update-btn")
+                .into_element()
+            }
             UpdatePhase::Available => {
-                if snap.can_install_in_app && snap.download_url.is_some() {
-                    ui_button(
-                        move || SharedString::from(t!("updates.download_action")),
-                        ButtonVariant::Primary,
-                        ControlSize::Sm,
-                        Some(UiIcon::Download),
-                        move || store.download_available_update(),
-                    )
-                    .test_id("about-download-update-btn")
-                    .into_element()
-                } else {
-                    let url = snap.release_url.to_string();
-                    ui_button(
-                        move || SharedString::from(t!("updates.open_release")),
-                        ButtonVariant::Primary,
-                        ControlSize::Sm,
-                        Some(UiIcon::ExternalLink),
-                        move || {
-                            let target = url.clone();
-                            spawn(async move {
-                                let _ = open_url(target).await;
-                            });
-                        },
-                    )
-                    .test_id("about-open-release-btn")
-                    .into_element()
-                }
+                let ver = snap
+                    .available_version
+                    .clone()
+                    .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                ui_button(
+                    move || {
+                        SharedString::from(t!("updates.hero_update_btn", version = ver.as_ref()))
+                    },
+                    ButtonVariant::Primary,
+                    ControlSize::Sm,
+                    Some(UiIcon::Download),
+                    move || store.open_update_dialog(),
+                )
+                .test_id("about-download-update-btn")
+                .into_element()
             }
             _ => ui_button(
                 move || SharedString::from(t!("updates.check_now")),
@@ -336,6 +344,7 @@ fn about_update_action_button(
                 move || {
                     let current = store.update_state.get_untracked();
                     if is_offering_phase(current.phase) {
+                        store.open_update_dialog();
                         return;
                     }
                     asked_check.set(AboutUpdateCheck::Asked {
@@ -371,7 +380,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                             .gap_2()
                                             .child(ui_spinner(ControlSize::Sm))
                                             .child(
-                                                text(move || t!("updates.checking"))
+                                                text(move || t!("updates.checking_github"))
                                                     .text_sm()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(move || theme().card_foreground),
@@ -400,6 +409,44 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                     )
                     .test_id("about-update-card")
                     .into_element(),
+                    UpdatePhase::ScheduledOnQuit => {
+                        let ver = snap
+                            .available_version
+                            .clone()
+                            .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                        let ver_detail = ver.clone();
+                        card()
+                            .test_id("about-update-card")
+                            .child(
+                                card_header()
+                                    .child(card_title().child(text(move || {
+                                        t!(
+                                            "updates.scheduled_on_quit_title",
+                                            version = ver.as_ref()
+                                        )
+                                    })))
+                                    .child(card_description().child(text(move || {
+                                        t!(
+                                            "updates.scheduled_on_quit_detail",
+                                            version = ver_detail.as_ref()
+                                        )
+                                    }))),
+                            )
+                            .child(card_content().child(
+                                view().flex_row().flex_wrap().items_center().gap_2().child(
+                                    ui_button(
+                                        move || {
+                                            SharedString::from(t!("updates.install_relaunch_now"))
+                                        },
+                                        ButtonVariant::Primary,
+                                        ControlSize::Sm,
+                                        Some(UiIcon::Package),
+                                        move || store.install_ready_update(),
+                                    ),
+                                ),
+                            ))
+                            .into_element()
+                    }
                     UpdatePhase::Available
                     | UpdatePhase::Downloading
                     | UpdatePhase::Ready
@@ -414,24 +461,48 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                         let is_downloading = snap.phase == UpdatePhase::Downloading;
                         let is_ready = snap.phase == UpdatePhase::Ready;
                         let is_installing = snap.phase == UpdatePhase::Installing;
+                        let in_place_staged = snap.in_place_staged;
+                        let size_opt = snap.total_bytes.filter(|&b| b > 0);
+                        let size_label = size_opt.map(format_byte_size);
+                        let asset_label = snap.asset_name.clone();
                         let progress_text = if is_downloading {
-                            match snap.total_bytes {
-                                Some(total) if total > 0 => t!(
-                                    "updates.download_progress",
+                            match size_opt {
+                                Some(total) => t!(
+                                    "updates.download_progress_pct",
+                                    version = ver.as_ref(),
                                     received = format_byte_size(snap.received_bytes),
-                                    total = format_byte_size(total)
+                                    total = format_byte_size(total),
+                                    percent = format!("{progress_pct:.0}")
                                 ),
-                                _ => t!(
-                                    "updates.download_progress_unknown",
+                                None => t!(
+                                    "updates.download_progress_version",
+                                    version = ver.as_ref(),
                                     received = format_byte_size(snap.received_bytes)
                                 ),
                             }
                         } else if is_ready {
-                            t!("updates.ready_detail")
+                            match size_label.as_deref() {
+                                Some(sz) => t!(
+                                    "updates.ready_verified_size",
+                                    version = ver.as_ref(),
+                                    size = sz
+                                ),
+                                None => t!("updates.ready_verified", version = ver.as_ref()),
+                            }
                         } else if is_installing {
                             t!("updates.installing")
                         } else {
-                            t!("updates.available_detail", version = ver.as_ref())
+                            match (size_label.as_deref(), asset_label.as_deref()) {
+                                (Some(sz), Some(file)) => {
+                                    t!("updates.file_size_with_name", size = sz, file = file)
+                                }
+                                (Some(sz), None) => t!("updates.file_size_label", size = sz),
+                                (None, _) => t!("updates.available_detail", version = ver.as_ref()),
+                            }
+                        };
+                        let download_btn_label = match size_label.as_deref() {
+                            Some(sz) => t!("updates.download_action_size", size = sz),
+                            None => t!("updates.download_action"),
                         };
                         let notes_preview = snap.release_notes.clone();
 
@@ -439,10 +510,35 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                             .test_id("about-update-card")
                             .child(
                                 card_header()
-                                    .child(card_title().child(text(move || {
-                                        t!("updates.available_title", version = ver.as_ref())
-                                    })))
-                                    .child(card_description().child(text(progress_text))),
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(card_title().child(text(move || {
+                                                t!(
+                                                    "updates.available_title",
+                                                    version = ver.as_ref()
+                                                )
+                                            })))
+                                            .children(size_label.clone().map(|sz| {
+                                                ui_badge(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "updates.size_badge",
+                                                            size = sz.as_str()
+                                                        ))
+                                                    },
+                                                    BadgeTone::Neutral,
+                                                    None,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        card_description()
+                                            .child(text(progress_text).tabular_nums()),
+                                    ),
                             )
                             .child(
                                 card_content().child(
@@ -481,12 +577,9 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                         && snap.can_install_in_app
                                                         && snap.download_url.is_some())
                                                     .then(|| {
+                                                        let lbl = download_btn_label.clone();
                                                         ui_button(
-                                                            move || {
-                                                                SharedString::from(t!(
-                                                                    "updates.download_action"
-                                                                ))
-                                                            },
+                                                            move || SharedString::from(lbl.clone()),
                                                             ButtonVariant::Primary,
                                                             ControlSize::Sm,
                                                             Some(UiIcon::Download),
@@ -496,11 +589,24 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                         )
                                                     }),
                                                 )
+                                                .children(is_downloading.then(|| {
+                                                    ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "updates.cancel_download"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Outline,
+                                                        ControlSize::Sm,
+                                                        Some(UiIcon::Close),
+                                                        move || store.cancel_update_download(),
+                                                    )
+                                                }))
                                                 .children(is_ready.then(|| {
                                                     ui_button(
                                                         move || {
                                                             SharedString::from(t!(
-                                                                "updates.install_restart"
+                                                                "updates.install_relaunch"
                                                             ))
                                                         },
                                                         ButtonVariant::Primary,
@@ -509,6 +615,21 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                         move || store.install_ready_update(),
                                                     )
                                                 }))
+                                                .children((is_ready && in_place_staged).then(
+                                                    || {
+                                                        ui_button(
+                                                            move || {
+                                                                SharedString::from(t!(
+                                                                    "updates.install_on_quit"
+                                                                ))
+                                                            },
+                                                            ButtonVariant::Outline,
+                                                            ControlSize::Sm,
+                                                            None,
+                                                            move || store.install_update_on_quit(),
+                                                        )
+                                                    },
+                                                ))
                                                 .child(ui_button(
                                                     move || {
                                                         SharedString::from(t!(
@@ -568,6 +689,494 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                 }
             })
         },
+    )
+}
+
+/// Renders the centered **Software Update** modal dialog displaying version transition, exact
+/// download file size, release notes, cancellable streaming progress, **Install on quit**, and
+/// **Install & relaunch**.
+pub fn update_release_dialog(store: AppStore) -> AnyElement {
+    let close = move || store.close_update_dialog();
+
+    dismissible_dialog(
+        t!("updates.dialog_title"),
+        DialogPlacement::Centered { top: px(56.0) },
+        close,
+        dialog_card(
+            view()
+                .test_id("software-update-dialog")
+                .w(px(520.0))
+                .max_h(px(560.0))
+                .min_h(px(0.0))
+                .p_5()
+                .gap_4()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(move || t!("updates.dialog_title"))
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(ui_icon_button(
+                            UiIcon::Close,
+                            move || Some(SharedString::from(t!("viewport.close"))),
+                            ControlSize::Sm,
+                            || false,
+                            close,
+                        )),
+                )
+                .child(ui_separator())
+                .child(dynamic(move || {
+                    let snap = store.update_state.get();
+                    match snap.phase {
+                        UpdatePhase::Checking => view()
+                            .gap_3()
+                            .py_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui_spinner(ControlSize::Sm))
+                                    .child(
+                                        text(move || t!("updates.checking_github"))
+                                            .text_sm()
+                                            .text_color(move || theme().popover_foreground),
+                                    ),
+                            )
+                            .child(ui_progress(0.0_f32, true, move || {
+                                Some(SharedString::from(t!("updates.checking")))
+                            }))
+                            .into_element(),
+                        UpdatePhase::Available => {
+                            let ver = snap
+                                .available_version
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                            let ver_skip = ver.clone();
+                            let size_opt = snap.total_bytes.filter(|&b| b > 0);
+                            let size_str = size_opt.map(format_byte_size);
+                            let asset_name = snap.asset_name.clone();
+                            let notes = snap
+                                .release_notes
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| t!("updates.notes_fallback"));
+                            let release_url = snap.release_url.to_string();
+                            let fallback_dl_url = snap
+                                .download_url
+                                .as_ref()
+                                .map(|u| u.to_string())
+                                .unwrap_or_else(|| release_url.clone());
+                            let can_install =
+                                snap.can_install_in_app && snap.download_url.is_some();
+                            let dl_label = match size_str.as_deref() {
+                                Some(sz) => t!("updates.download_action_size", size = sz),
+                                None => t!("updates.download_action"),
+                            };
+                            let file_meta = match (size_str.as_deref(), asset_name.as_deref()) {
+                                (Some(sz), Some(file)) => {
+                                    Some(t!("updates.file_size_with_name", size = sz, file = file))
+                                }
+                                (Some(sz), None) => Some(t!("updates.file_size_label", size = sz)),
+                                (None, Some(file)) => Some(file.to_owned()),
+                                (None, None) => None,
+                            };
+
+                            view()
+                                .gap_3()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(move || {
+                                                t!(
+                                                    "updates.version_transition",
+                                                    current = CURRENT_VERSION,
+                                                    next = ver.as_ref()
+                                                )
+                                            })
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(move || theme().primary),
+                                        )
+                                        .children(size_str.clone().map(|sz| {
+                                            ui_badge(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "updates.size_badge",
+                                                        size = sz.as_str()
+                                                    ))
+                                                },
+                                                BadgeTone::Neutral,
+                                                None,
+                                            )
+                                        })),
+                                )
+                                .children(file_meta.map(|meta| {
+                                    text(meta)
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(move || theme().muted_foreground)
+                                }))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .max_h(px(200.0))
+                                        .p_3()
+                                        .rounded(px(8.0))
+                                        .bg(move || theme().muted.opacity(0.55))
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .child(
+                                            scroll().w_full().max_h(px(176.0)).child(
+                                                text(notes)
+                                                    .selectable(true)
+                                                    .text_xs()
+                                                    .text_color(move || theme().popover_foreground),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .pt_1()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("updates.skip_version")),
+                                            ButtonVariant::Ghost,
+                                            ControlSize::Sm,
+                                            None,
+                                            move || store.skip_update_version(ver_skip.as_ref()),
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(ui_button(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "updates.open_release"
+                                                        ))
+                                                    },
+                                                    ButtonVariant::Outline,
+                                                    ControlSize::Sm,
+                                                    Some(UiIcon::ExternalLink),
+                                                    move || {
+                                                        let target = release_url.clone();
+                                                        spawn(async move {
+                                                            let _ = open_url(target).await;
+                                                        });
+                                                    },
+                                                ))
+                                                .child(if can_install {
+                                                    let lbl = dl_label.clone();
+                                                    ui_button(
+                                                        move || SharedString::from(lbl.clone()),
+                                                        ButtonVariant::Primary,
+                                                        ControlSize::Sm,
+                                                        Some(UiIcon::Download),
+                                                        move || store.download_available_update(),
+                                                    )
+                                                    .test_id("update-dialog-download-btn")
+                                                    .into_element()
+                                                } else {
+                                                    ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "updates.download_github"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Primary,
+                                                        ControlSize::Sm,
+                                                        Some(UiIcon::ExternalLink),
+                                                        move || {
+                                                            let target = fallback_dl_url.clone();
+                                                            spawn(async move {
+                                                                let _ = open_url(target).await;
+                                                            });
+                                                        },
+                                                    )
+                                                    .test_id("update-dialog-download-btn")
+                                                    .into_element()
+                                                }),
+                                        ),
+                                )
+                                .into_element()
+                        }
+                        UpdatePhase::Downloading => {
+                            let ver = snap
+                                .available_version
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                            let pct = snap.progress_percent().unwrap_or(0.0);
+                            let total_opt = snap.total_bytes.filter(|&b| b > 0);
+                            let progress_line = match total_opt {
+                                Some(total) => t!(
+                                    "updates.download_progress_pct",
+                                    version = ver.as_ref(),
+                                    received = format_byte_size(snap.received_bytes),
+                                    total = format_byte_size(total),
+                                    percent = format!("{pct:.0}")
+                                ),
+                                None => t!(
+                                    "updates.download_progress_version",
+                                    version = ver.as_ref(),
+                                    received = format_byte_size(snap.received_bytes)
+                                ),
+                            };
+                            let file_name = snap.asset_name.clone();
+
+                            view()
+                                .gap_3()
+                                .child(
+                                    text(progress_line)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .children(file_name.map(|name| {
+                                    text(name)
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground)
+                                }))
+                                .child(ui_progress(pct, total_opt.is_none(), move || {
+                                    Some(SharedString::from(t!("updates.downloading")))
+                                }))
+                                .child(
+                                    view().w_full().flex_row().justify_end().child(
+                                        ui_button(
+                                            move || {
+                                                SharedString::from(t!("updates.cancel_download"))
+                                            },
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Close),
+                                            move || store.cancel_update_download(),
+                                        )
+                                        .test_id("update-dialog-cancel-btn"),
+                                    ),
+                                )
+                                .into_element()
+                        }
+                        UpdatePhase::Ready => {
+                            let ver = snap
+                                .available_version
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                            let ready_line = match snap.total_bytes.filter(|&b| b > 0) {
+                                Some(total) => t!(
+                                    "updates.ready_verified_size",
+                                    version = ver.as_ref(),
+                                    size = format_byte_size(total)
+                                ),
+                                None => t!("updates.ready_verified", version = ver.as_ref()),
+                            };
+                            let staged = snap.in_place_staged;
+
+                            view()
+                                .gap_3()
+                                .child(ui_alert(
+                                    AlertVariant::Success,
+                                    move || SharedString::from(t!("updates.ready_detail")),
+                                    move || SharedString::from(ready_line.clone()),
+                                ))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap_2()
+                                        .children(staged.then(|| {
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "updates.install_on_quit"
+                                                    ))
+                                                },
+                                                ButtonVariant::Outline,
+                                                ControlSize::Sm,
+                                                None,
+                                                move || store.install_update_on_quit(),
+                                            )
+                                            .test_id("update-dialog-install-quit-btn")
+                                        }))
+                                        .child(
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "updates.install_relaunch"
+                                                    ))
+                                                },
+                                                ButtonVariant::Primary,
+                                                ControlSize::Sm,
+                                                Some(UiIcon::Package),
+                                                move || store.install_ready_update(),
+                                            )
+                                            .test_id("update-dialog-install-btn"),
+                                        ),
+                                )
+                                .into_element()
+                        }
+                        UpdatePhase::ScheduledOnQuit => {
+                            let ver = snap
+                                .available_version
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from(CURRENT_VERSION));
+                            view()
+                                .gap_3()
+                                .child(
+                                    text(move || {
+                                        t!(
+                                            "updates.scheduled_on_quit_detail",
+                                            version = ver.as_ref()
+                                        )
+                                    })
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("viewport.close")),
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            None,
+                                            close,
+                                        ))
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "updates.install_relaunch_now"
+                                                ))
+                                            },
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Package),
+                                            move || store.install_ready_update(),
+                                        )),
+                                )
+                                .into_element()
+                        }
+                        UpdatePhase::Installing => view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .py_2()
+                            .child(ui_spinner(ControlSize::Sm))
+                            .child(
+                                text(move || t!("updates.installing"))
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .into_element(),
+                        UpdatePhase::UpToDate => view()
+                            .gap_3()
+                            .child(ui_alert(
+                                AlertVariant::Success,
+                                move || SharedString::from(t!("updates.status_up_to_date")),
+                                move || {
+                                    let when = snap
+                                        .checked_at_label
+                                        .clone()
+                                        .unwrap_or_else(|| SharedString::from(t!("sync.just_now")));
+                                    SharedString::from(t!(
+                                        "updates.up_to_date_detail",
+                                        version = CURRENT_VERSION,
+                                        when = when.as_ref()
+                                    ))
+                                },
+                            ))
+                            .child(view().w_full().flex_row().justify_end().child(ui_button(
+                                move || SharedString::from(t!("viewport.close")),
+                                ButtonVariant::Outline,
+                                ControlSize::Sm,
+                                None,
+                                close,
+                            )))
+                            .into_element(),
+                        UpdatePhase::Error => {
+                            let release_url = snap.release_url.to_string();
+                            let err_msg = snap
+                                .error
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| t!("updates.error_hint"));
+                            view()
+                                .gap_3()
+                                .child(ui_alert(
+                                    AlertVariant::Destructive,
+                                    move || SharedString::from(t!("updates.status_error")),
+                                    move || SharedString::from(err_msg.clone()),
+                                ))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("updates.open_release")),
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::ExternalLink),
+                                            move || {
+                                                let target = release_url.clone();
+                                                spawn(async move {
+                                                    let _ = open_url(target).await;
+                                                });
+                                            },
+                                        ))
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("updates.try_again")),
+                                            ButtonVariant::Primary,
+                                            ControlSize::Sm,
+                                            Some(UiIcon::Refresh),
+                                            move || store.check_for_updates(true),
+                                        )),
+                                )
+                                .into_element()
+                        }
+                        UpdatePhase::Idle => view()
+                            .gap_3()
+                            .child(
+                                text(move || t!("updates.subtitle"))
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .child(view().w_full().flex_row().justify_end().child(ui_button(
+                                move || SharedString::from(t!("updates.check_now")),
+                                ButtonVariant::Primary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Refresh),
+                                move || store.check_for_updates(true),
+                            )))
+                            .into_element(),
+                    }
+                })),
+        ),
     )
 }
 

@@ -93,6 +93,9 @@ pub fn App() -> impl IntoElement {
                     win.set_placement(saved);
                 }
                 crate::app_icon::apply_process_icon(store.app_icon.get_untracked());
+                if data_dir().is_some() {
+                    crate::updater::cleanup_leftovers_on_startup();
+                }
                 store.schedule_startup_update_check();
 
                 effect(move || {
@@ -140,4 +143,9 @@ pub fn root() -> Root {
         .translations(i18n::translations())
         .tokens(theme::default_tokens())
         .appearance(theme::default_appearance())
+}
+
+/// Finishes any staged in-place software update that the user scheduled for "Install on quit".
+pub fn finish_staged_update_on_quit() {
+    updater::finish_staged_on_quit();
 }
