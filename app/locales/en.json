@@ -1183,5 +1183,12 @@
   "about.whats_new_v080_item_2": "Upgraded the desktop runtime and UI stack to Native Shell 0.12.0, nsh-ui 0.3.0, and Kubai Icons 0.41.0 with ResourceBusy updater swap recovery",
   "about.whats_new_v080_item_3": "Added bold Quiet.md-style rounded top-right window controls (Minimize, corner-bracket Maximize/Restore, and Close) across Main, Settings, Add Account, and Pop-out Reader windows",
   "about.whats_new_v080_item_4": "Improved Light Mode icon visibility with thicker strokes and deeper contrast, boosted Kubai Duotone sidebar navigation/chevron/sort/plus icons by 70%, normalized app-wide icon sizes, and fixed dropdown menu shortcut alignment",
-  "about.whats_new_v080_item_5": "Promoted the Add Account onboarding popup to an independent movable and resizable desktop window"
+  "about.whats_new_v080_item_5": "Promoted the Add Account onboarding popup to an independent movable and resizable desktop window",
+  "about.whats_new_v090_title": "Release v0.9.0",
+  "about.whats_new_v090_date": "Dec 31, 2026",
+  "about.whats_new_v090_item_1": "Added a single-click Light and Dark mode switcher right next to the sidebar button in the top-left title bar with instant icon and theme updates",
+  "about.whats_new_v090_item_2": "Fixed IMAP and POP3 mail sync so newest messages arrive first, incremental cursors never skip unfetched or transiently failed mail, and POP3 persists its UIDL ledger",
+  "about.whats_new_v090_item_3": "Eliminated privacy and data-loss bugs: isolated quick inline replies from open composer drafts, stopped protected messages from leaking plaintext HTML, moved CalDAV/CardDAV passwords into the encrypted vault, scoped Empty Trash/Spam strictly to Trash/Spam messages, and blocked Message-ID spoofing overwrites",
+  "about.whats_new_v090_item_4": "Hardened security and sign-in: refused destructive in-place updates in shared folders, expanded phishing detection for multi-label domains and brand lookalikes, warned on 14 additional risky attachment types, hardened OAuth2 callback verification, and restored Gmail App Password support",
+  "about.whats_new_v090_item_5": "Fixed empty Keyboard Shortcuts, Move To, and About dialogs, kept the compact icon sidebar visible on narrow windows (720-1280 px), fixed Arabic RTL titlebar alignment, honored Reply-To headers and real sender display names, and hid unfinished Vacation and .pst UI"
 }
