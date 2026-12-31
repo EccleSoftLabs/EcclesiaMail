@@ -323,7 +323,8 @@ fn audit_batch1_privacy_quick_reply_and_titlebar_theme_switcher() -> Result<(), 
     config.environment.locale_settings.languages = Languages::one(locale);
     let mut app = Headless::start(config).expect("headless starts");
 
-    // Verify titlebar Light/Dark toggle button mounts and reacts immediately to clicks.
+    // Wait for first frame so titlebar controls mount, then verify Light/Dark toggle presses cleanly.
+    app.wait_for("EcclesiaMail")?;
     app.press("id:titlebar-appearance-btn")?;
     app.press("id:titlebar-appearance-btn")?;
     Ok(())
