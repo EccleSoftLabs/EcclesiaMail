@@ -2248,9 +2248,10 @@ fn editable_account_row(
         renaming.set(true);
     };
 
+    let row_test_id = format!("rail-account-row-{}", acc_id.as_str());
     let row_content = with_row_motion(
         view()
-            .test_id(format!("rail-account-row-{}", acc_id.as_str()))
+            .test_id(row_test_id.as_str())
             .w_full()
             .ps(px(6.0))
             .pe_2()
@@ -2428,7 +2429,9 @@ fn editable_account_row(
                                     )
                             },
                         ))
-                        .child(
+                        .child({
+                            let rename_btn_id =
+                                format!("rail-account-rename-btn-{}", acc_id_press.as_str());
                             ui_icon_button_sized(
                                 UiIcon::Compose,
                                 15.0,
@@ -2437,8 +2440,8 @@ fn editable_account_row(
                                 || false,
                                 start_rename,
                             )
-                            .test_id(format!("rail-account-rename-btn-{}", acc_id_press.as_str())),
-                        )
+                            .test_id(rename_btn_id.as_str())
+                        })
                         .into_element()
                 }
             })),

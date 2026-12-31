@@ -1016,7 +1016,7 @@ fn onboarding_body(
         };
 
     let edit_id_save_anyway = editing_account_id.clone();
-    let submit_save_without_testing = move || {
+    let submit_save_without_testing: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         let Some((email, display_name, profile)) = build_submission() else {
             return;
         };
@@ -1027,7 +1027,7 @@ fn onboarding_body(
             store.add_account_with_profile(&email, &display_name, &profile);
         }
         close();
-    };
+    });
 
     let edit_id_verify = editing_account_id.clone();
     let submit_connect = move || {
@@ -2736,54 +2736,60 @@ fn onboarding_body(
                     }))
                     .child(when(
                         move || verify_error.with(Option::is_some),
-                        move || {
-                            let is_proton_direct = move || {
-                                selected_protocol.get() == "proton_direct"
-                                    && bridge_mode.get() == BridgeTransportMode::Direct
-                            };
-                            view()
-                                .gap_2()
-                                .child(ui_alert(
-                                    AlertVariant::Destructive,
-                                    move || SharedString::from(t!("onboarding.verify_failed_title")),
-                                    move || verify_error.get().unwrap_or_default(),
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(when(is_proton_direct, move || {
-                                            ui_button(
+                        {
+                            let submit_save_rc = std::rc::Rc::clone(&submit_save_without_testing);
+                            move || {
+                                let save_now = std::rc::Rc::clone(&submit_save_rc);
+                                let is_proton_direct = move || {
+                                    selected_protocol.get() == "proton_direct"
+                                        && bridge_mode.get() == BridgeTransportMode::Direct
+                                };
+                                view()
+                                    .gap_2()
+                                    .child(ui_alert(
+                                        AlertVariant::Destructive,
+                                        move || {
+                                            SharedString::from(t!("onboarding.verify_failed_title"))
+                                        },
+                                        move || verify_error.get().unwrap_or_default(),
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(when(is_proton_direct, move || {
+                                                ui_button(
+                                                    move || {
+                                                        SharedString::from(t!(
+                                                            "onboarding.switch_to_proton_bridge"
+                                                        ))
+                                                    },
+                                                    ButtonVariant::Secondary,
+                                                    ControlSize::Md,
+                                                    Some(UiIcon::Lock),
+                                                    move || {
+                                                        apply_bridge_defaults(
+                                                            BridgeTransportMode::ProtonBridge,
+                                                        );
+                                                        verify_error.set(None);
+                                                    },
+                                                )
+                                            }))
+                                            .child(ui_button(
                                                 move || {
                                                     SharedString::from(t!(
-                                                        "onboarding.switch_to_proton_bridge"
+                                                        "onboarding.save_without_testing"
                                                     ))
                                                 },
-                                                ButtonVariant::Secondary,
+                                                ButtonVariant::Outline,
                                                 ControlSize::Md,
-                                                Some(UiIcon::Lock),
-                                                move || {
-                                                    apply_bridge_defaults(
-                                                        BridgeTransportMode::ProtonBridge,
-                                                    );
-                                                    verify_error.set(None);
-                                                },
-                                            )
-                                        }))
-                                        .child(ui_button(
-                                            move || {
-                                                SharedString::from(t!(
-                                                    "onboarding.save_without_testing"
-                                                ))
-                                            },
-                                            ButtonVariant::Outline,
-                                            ControlSize::Md,
-                                            Some(UiIcon::Save),
-                                            submit_save_without_testing,
-                                        )),
-                                )
+                                                Some(UiIcon::Save),
+                                                move || save_now(),
+                                            )),
+                                    )
+                            }
                         },
                     ))
                     .child(

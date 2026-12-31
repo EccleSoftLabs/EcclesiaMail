@@ -47,7 +47,7 @@ use crate::theme::{
     vip_foreground,
 };
 use crate::ui::icons::{
-    UiIcon, icon, icon_tinted, monochrome_icon, sized_icon, sized_icon_in_pack, sized_icon_tinted,
+    UiIcon, icon, monochrome_icon, sized_icon, sized_icon_in_pack, sized_icon_tinted,
 };
 use crate::ui::motion::{with_press_motion, with_row_motion};
 use crate::ui::overlays::ui_tooltip;

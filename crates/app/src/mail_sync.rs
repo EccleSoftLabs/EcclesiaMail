@@ -780,16 +780,12 @@ fn plain_proton_error(err: &ProtonError) -> String {
         ProtonError::KeyringLocked(detail) => format!(
             "Proton direct mailbox decryption key is locked ({detail}). Switch this account to Proton Mail Bridge (127.0.0.1:1143) for full decrypted IMAP/SMTP mail."
         ),
-        ProtonError::AuthenticationFailed(detail) | ProtonError::ServerProofMismatch => {
-            let suffix = if matches!(err, ProtonError::AuthenticationFailed(d) if !d.trim().is_empty())
-            {
-                if let ProtonError::AuthenticationFailed(d) = err {
+        ProtonError::AuthenticationFailed(_) | ProtonError::ServerProofMismatch => {
+            let suffix = match err {
+                ProtonError::AuthenticationFailed(d) if !d.trim().is_empty() => {
                     format!(" ({d})")
-                } else {
-                    String::new()
                 }
-            } else {
-                String::new()
+                _ => String::new(),
             };
             format!(
                 "Proton Mail direct sign-in was refused{suffix}. Check your password/2FA code, or switch this account to Proton Mail Bridge (127.0.0.1:1143) with your Bridge password."
