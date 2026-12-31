@@ -112,7 +112,28 @@ const SETTING_OWN_PQC_KEYPAIR_KEY: &str = "crypto.own_pqc_keypair.v1";
 const SETTING_RECIPIENT_PQC_KEYS_KEY: &str = "crypto.recipient_pqc_keys.v1";
 const SETTING_SYNC_CURSORS_KEY: &str = "sync.cursors.v1";
 const SETTING_TRUSTED_OPENPGP_KEYS_KEY: &str = "crypto.trusted_openpgp.v1";
+const SETTING_TRUSTED_SMIME_KEYS_KEY: &str = "crypto.trusted_smime.v1";
 const SETTING_DAV_CONFIGS_KEY: &str = "workspace.dav_configs.v1";
+
+/// Persisted trusted S/MIME signer certificate metadata stored inside encrypted [`VaultPool`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedSmimeCert {
+    /// Lowercase SHA-256 fingerprint (64 hex characters) matching `verify_smime_multipart_signed`.
+    pub fingerprint_hex: String,
+    /// Certificate subject common name (`CN`).
+    pub subject_cn: String,
+    /// Primary email address associated with the certificate (or user-provided email hint).
+    pub email: String,
+}
+
+/// Removes an ephemeral test-only support directory once all SQLite/Tantivy handles drop.
+struct EphemeralSupportDirGuard(PathBuf);
+
+impl Drop for EphemeralSupportDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 const SAMPLE_THREAD_IDS: [&str; 5] = [
     "thread-welcome",
@@ -1084,6 +1105,9 @@ pub struct VaultBackend {
     pub ephemeral_guards: std::cell::RefCell<Vec<EphemeralFileGuard>>,
     /// Lazy background Tokio sync supervisor.
     pub sync_supervisor: SyncSupervisor,
+    /// Last field on purpose: drops AFTER `pool`, `blobs`, and `search` close all OS file handles
+    /// so ephemeral test vault directories are cleanly removed even on Windows.
+    ephemeral_support_dir: Option<EphemeralSupportDirGuard>,
 }
 
 impl std::fmt::Debug for VaultBackend {
@@ -1117,17 +1141,17 @@ impl VaultBackend {
 
     fn open_or_seed_with_report() -> Result<(Self, AppSettings, Option<String>), (PathBuf, String)>
     {
-        let (support_dir, use_os_enclave) = if data_dir().is_some() {
+        let (support_dir, use_os_enclave, auto_cleanup_dir) = if data_dir().is_some() {
             let dir = desktop_support_dir();
             let _ = migrate_legacy_default_dir(&dir);
-            (dir, true)
+            (dir, true, false)
         } else {
             let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp = std::env::temp_dir()
                 .join(format!("ecclesiamail-vault-{}-{seq}", std::process::id()));
-            (tmp, false)
+            (tmp, false, true)
         };
-        Self::open_at_dir_with_report(support_dir.clone(), use_os_enclave)
+        Self::open_at_dir_with_report(support_dir.clone(), use_os_enclave, auto_cleanup_dir)
             .map_err(|err| (support_dir, err))
     }
 
@@ -1142,13 +1166,15 @@ impl VaultBackend {
         support_dir: PathBuf,
         use_os_enclave: bool,
     ) -> Result<(Self, AppSettings), String> {
-        let (backend, settings, _) = Self::open_at_dir_with_report(support_dir, use_os_enclave)?;
+        let (backend, settings, _) =
+            Self::open_at_dir_with_report(support_dir, use_os_enclave, false)?;
         Ok((backend, settings))
     }
 
     fn open_at_dir_with_report(
         support_dir: PathBuf,
         use_os_enclave: bool,
+        auto_cleanup_dir: bool,
     ) -> Result<(Self, AppSettings, Option<String>), String> {
         let vault_dir = support_dir.join("vault");
         let _ = scrub_orphaned_ephemeral_files(&vault_dir);
@@ -1233,6 +1259,9 @@ impl VaultBackend {
 
         let (settings, settings_warning) = AppSettings::load_from_dir_with_report(&support_dir);
 
+        let ephemeral_support_dir =
+            auto_cleanup_dir.then(|| EphemeralSupportDirGuard(support_dir.clone()));
+
         let mut backend = Self {
             support_dir,
             vault_dir,
@@ -1251,6 +1280,7 @@ impl VaultBackend {
             slm_manager: std::cell::RefCell::new(None),
             ephemeral_guards: std::cell::RefCell::new(Vec::new()),
             sync_supervisor: SyncSupervisor::new(),
+            ephemeral_support_dir,
         };
 
         if is_fresh_vault {
@@ -2341,6 +2371,8 @@ pub struct AppStore {
     pub dav_contacts: Signal<Vec<(String, String)>>,
     /// Trusted OpenPGP key fingerprints imported by the user.
     pub trusted_openpgp_fingerprints: Signal<Vec<String>>,
+    /// Trusted S/MIME certificates persisted inside the encrypted vault.
+    pub trusted_smime_certs: Signal<Vec<TrustedSmimeCert>>,
     /// Named visual HTML signatures configured in Settings -> Accounts.
     pub html_signatures: Signal<Vec<HtmlSignature>>,
     /// Quick inline reply box text at the bottom of the reading pane.
@@ -2374,6 +2406,10 @@ pub struct AppStore {
     pub notifications_enabled: Signal<bool>,
     /// Whether quiet hours suppress notifications overnight.
     pub quiet_hours_enabled: Signal<bool>,
+    /// Start hour (`0..=23`) for quiet hours suppression.
+    pub quiet_hours_start_hour: Signal<u8>,
+    /// End hour (`0..=23`) for quiet hours suppression.
+    pub quiet_hours_end_hour: Signal<u8>,
     /// Whether quiet hours still let VIP senders through.
     pub quiet_hours_vip_only: Signal<bool>,
     /// Whether automatic vacation replies are enabled.
@@ -2519,6 +2555,16 @@ impl AppStore {
             })
             .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
             .unwrap_or_default();
+        let persisted_smime_certs: Vec<TrustedSmimeCert> = backend_rc
+            .as_ref()
+            .and_then(|b| {
+                b.pool
+                    .get_setting(SETTING_TRUSTED_SMIME_KEYS_KEY)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|bytes| serde_json::from_slice::<Vec<TrustedSmimeCert>>(&bytes).ok())
+            .unwrap_or_default();
         let mut persisted_dav_configs: Vec<DavAccountConfig> = backend_rc
             .as_ref()
             .and_then(|b| b.pool.get_setting(SETTING_DAV_CONFIGS_KEY).ok().flatten())
@@ -2632,6 +2678,8 @@ impl AppStore {
         let initial_recovery_backed_up = loaded_settings.recovery_key_backed_up;
         let initial_notifications = loaded_settings.notifications_enabled;
         let initial_quiet_hours = loaded_settings.quiet_hours_enabled;
+        let initial_quiet_start = loaded_settings.quiet_hours_start_hour.min(23);
+        let initial_quiet_end = loaded_settings.quiet_hours_end_hour.min(23);
         let initial_quiet_vip = loaded_settings.quiet_hours_vip_only;
         let initial_vacation_enabled = loaded_settings.vacation_responder_enabled;
         let initial_vacation_msg = loaded_settings.vacation_responder_message.clone();
@@ -2816,6 +2864,7 @@ impl AppStore {
             dav_last_status: signal(None),
             dav_contacts: signal(Vec::new()),
             trusted_openpgp_fingerprints: signal(persisted_openpgp_fps),
+            trusted_smime_certs: signal(persisted_smime_certs),
             html_signatures: signal(initial_html_signatures),
             inline_reply_text: signal(String::new()),
             search_filter_has_attachment: signal(false),
@@ -2832,6 +2881,8 @@ impl AppStore {
             last_synced_label: signal(SharedString::from(t!("sync.just_now"))),
             notifications_enabled: signal(initial_notifications),
             quiet_hours_enabled: signal(initial_quiet_hours),
+            quiet_hours_start_hour: signal(initial_quiet_start),
+            quiet_hours_end_hour: signal(initial_quiet_end),
             quiet_hours_vip_only: signal(initial_quiet_vip),
             vacation_responder_enabled: signal(initial_vacation_enabled),
             vacation_responder_message: signal(initial_vacation_msg),
@@ -8864,8 +8915,8 @@ impl AppStore {
                     {
                         let quiet = ecclesiamail_platform::notifications::QuietHours {
                             enabled: self.quiet_hours_enabled.get_untracked(),
-                            start_hour: 22,
-                            end_hour: 7,
+                            start_hour: self.quiet_hours_start_hour.get_untracked().min(23),
+                            end_hour: self.quiet_hours_end_hour.get_untracked().min(23),
                             vip_only: self.quiet_hours_vip_only.get_untracked(),
                         };
                         let payload = ecclesiamail_platform::notifications::NotificationPayload {
@@ -9564,8 +9615,8 @@ impl AppStore {
             if self.notifications_enabled.get_untracked() {
                 let quiet = ecclesiamail_platform::notifications::QuietHours {
                     enabled: self.quiet_hours_enabled.get_untracked(),
-                    start_hour: 22,
-                    end_hour: 7,
+                    start_hour: self.quiet_hours_start_hour.get_untracked().min(23),
+                    end_hour: self.quiet_hours_end_hour.get_untracked().min(23),
                     vip_only: self.quiet_hours_vip_only.get_untracked(),
                 };
                 let hour = u8::try_from(Local::now().hour()).unwrap_or(12);
@@ -10949,6 +11000,20 @@ impl AppStore {
         });
     }
 
+    /// Saves configurable quiet-hours start and end hours (`0..=23`) to `settings.toml`.
+    pub fn save_quiet_hours_schedule(&self, start_hour: u8, end_hour: u8) {
+        let start = start_hour.min(23);
+        let end = end_hour.min(23);
+        batch(|| {
+            self.quiet_hours_start_hour.set(start);
+            self.quiet_hours_end_hour.set(end);
+        });
+        self.update_and_persist_settings(|s| {
+            s.quiet_hours_start_hour = start;
+            s.quiet_hours_end_hour = end;
+        });
+    }
+
     /// Saves automatic vacation responder status and message text to `settings.toml`.
     pub fn save_vacation_responder(&self, enabled: bool, message: &str) {
         let owned = message.to_owned();
@@ -11303,6 +11368,15 @@ impl AppStore {
     #[must_use]
     pub fn crypto_report_for_thread(&self, thread_id: &ThreadId) -> Option<MessageCryptoReport> {
         let trusted_pgp = self.trusted_openpgp_fingerprints.get_untracked();
+        let trusted_smime: Vec<[u8; 32]> = self.trusted_smime_certs.with_untracked(|certs| {
+            certs
+                .iter()
+                .filter_map(|c| {
+                    let bytes = hex::decode(&c.fingerprint_hex).ok()?;
+                    <[u8; 32]>::try_from(bytes).ok()
+                })
+                .collect()
+        });
         self.backend.with(|opt| {
             let b = opt.as_ref()?;
             let raw = b.load_raw_bytes_for_thread(thread_id)?;
@@ -11314,7 +11388,7 @@ impl AppStore {
                 .and_then(|bytes| HybridKemKeypair::from_secret_bytes(&bytes).ok())
                 .map(|kp| kp.secret_key().clone());
             let ctx = CryptoVerificationContext {
-                trusted_smime_fingerprints: Vec::new(),
+                trusted_smime_fingerprints: trusted_smime,
                 revoked_smime_fingerprints: Vec::new(),
                 trusted_openpgp_fingerprints: trusted_pgp,
                 own_pqc_secret_key: own_pqc_secret,
@@ -11370,20 +11444,53 @@ impl AppStore {
             ImportedPublicKey::SmimeCertificate {
                 fingerprint_hex,
                 subject_cn,
+                subject_emails,
                 ..
             } => {
+                let normalized_fp = fingerprint_hex.to_ascii_lowercase();
+                let cert_email = subject_emails
+                    .into_iter()
+                    .find(|e| !e.trim().is_empty())
+                    .unwrap_or_else(|| email_hint.trim().to_ascii_lowercase());
+                let entry = TrustedSmimeCert {
+                    fingerprint_hex: normalized_fp.clone(),
+                    subject_cn: subject_cn.clone(),
+                    email: cert_email,
+                };
+                self.trusted_smime_certs.update(|list| {
+                    if let Some(existing) = list
+                        .iter_mut()
+                        .find(|c| c.fingerprint_hex.eq_ignore_ascii_case(&normalized_fp))
+                    {
+                        *existing = entry;
+                    } else {
+                        list.push(entry);
+                    }
+                });
+                let snapshot = self.trusted_smime_certs.get_untracked();
+                self.persist_json_setting(SETTING_TRUSTED_SMIME_KEYS_KEY, &snapshot);
                 self.cues.play(CueKind::Commit);
                 self.toasts.push(
                     t!("crypto.key_imported_toast", protocol = "S/MIME"),
                     Duration::from_secs(4),
                 );
                 Ok(format!(
-                    "Verified S/MIME certificate for {} ({})",
+                    "Saved trusted S/MIME certificate for {} ({})",
                     subject_cn,
-                    &fingerprint_hex[..fingerprint_hex.len().min(16)]
+                    &normalized_fp[..normalized_fp.len().min(16)]
                 ))
             }
         }
+    }
+
+    /// Removes a persisted trusted S/MIME certificate fingerprint from encrypted [`VaultPool`].
+    pub fn remove_trusted_smime_cert(&self, fingerprint_hex: &str) {
+        self.trusted_smime_certs.update(|list| {
+            list.retain(|c| !c.fingerprint_hex.eq_ignore_ascii_case(fingerprint_hex));
+        });
+        let snapshot = self.trusted_smime_certs.get_untracked();
+        self.persist_json_setting(SETTING_TRUSTED_SMIME_KEYS_KEY, &snapshot);
+        self.cues.play(CueKind::Commit);
     }
 
     /// Saves a CalDAV / CardDAV account configuration (including local Aster Bridge `:1081`)

@@ -2028,7 +2028,7 @@ fn privacy_tab(store: AppStore) -> View {
                 .child(ui_separator())
                 .child(setting_row(
                     move || SharedString::from(t!("settings.quiet_hours_enabled")),
-                    move || SharedString::from(t!("settings.notifications_title")),
+                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
                     ui_switch(
                         move || store.quiet_hours_enabled.get(),
                         move || Some(SharedString::from(t!("settings.quiet_hours_enabled"))),
@@ -2040,6 +2040,97 @@ fn privacy_tab(store: AppStore) -> View {
                             );
                         },
                     ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_schedule")),
+                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
+                    {
+                        let hour_label = |h: u8| -> String {
+                            let h = h % 24;
+                            let suffix = if h < 12 { "AM" } else { "PM" };
+                            let h12 = match h % 12 {
+                                0 => 12,
+                                v => v,
+                            };
+                            format!("{h12}:00 {suffix}")
+                        };
+                        let start_items: Vec<SelectItem> = (0u8..24)
+                            .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
+                            .collect();
+                        let end_items: Vec<SelectItem> = (0u8..24)
+                            .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
+                            .collect();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                view().w(px(116.0)).child(
+                                    ui_select(
+                                        start_items,
+                                        move || {
+                                            Some(SharedString::from(
+                                                store.quiet_hours_start_hour.get().to_string(),
+                                            ))
+                                        },
+                                        move || {
+                                            SharedString::from(hour_label(
+                                                store.quiet_hours_start_hour.get(),
+                                            ))
+                                        },
+                                        move || {
+                                            Some(SharedString::from(t!(
+                                                "settings.quiet_hours_start"
+                                            )))
+                                        },
+                                        move |next: &Option<SharedString>| {
+                                            if let Some(id) = next
+                                                && let Ok(h) = id.as_ref().parse::<u8>()
+                                            {
+                                                store.save_quiet_hours_schedule(
+                                                    h,
+                                                    store.quiet_hours_end_hour.get_untracked(),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .w_full(),
+                                ),
+                            )
+                            .child(ui_inline_arrow(14.0, move || theme().muted_foreground))
+                            .child(
+                                view().w(px(116.0)).child(
+                                    ui_select(
+                                        end_items,
+                                        move || {
+                                            Some(SharedString::from(
+                                                store.quiet_hours_end_hour.get().to_string(),
+                                            ))
+                                        },
+                                        move || {
+                                            SharedString::from(hour_label(
+                                                store.quiet_hours_end_hour.get(),
+                                            ))
+                                        },
+                                        move || {
+                                            Some(SharedString::from(t!("settings.quiet_hours_end")))
+                                        },
+                                        move |next: &Option<SharedString>| {
+                                            if let Some(id) = next
+                                                && let Ok(h) = id.as_ref().parse::<u8>()
+                                            {
+                                                store.save_quiet_hours_schedule(
+                                                    store.quiet_hours_start_hour.get_untracked(),
+                                                    h,
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .w_full(),
+                                ),
+                            )
+                    },
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -2238,7 +2329,8 @@ fn privacy_tab(store: AppStore) -> View {
                     let entries: Vec<String> = store
                         .recipient_pqc_keys
                         .with(|m| m.keys().cloned().collect());
-                    if entries.is_empty() {
+                    let smime_entries = store.trusted_smime_certs.get();
+                    if entries.is_empty() && smime_entries.is_empty() {
                         return view().into_element();
                     }
                     let mut list = view().gap_1p5();
@@ -2263,6 +2355,43 @@ fn privacy_tab(store: AppStore) -> View {
                                     move || store.remove_recipient_pqc_key(&rm_addr),
                                 )),
                         );
+                    }
+                    if !smime_entries.is_empty() {
+                        list = list.child(
+                            text(move || t!("settings.smime_trusted_heading"))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        );
+                        for cert in smime_entries {
+                            let rm_fp = cert.fingerprint_hex.clone();
+                            let short_fp =
+                                &cert.fingerprint_hex[..cert.fingerprint_hex.len().min(12)];
+                            let label = if cert.email.is_empty() {
+                                format!("{} ({short_fp})", cert.subject_cn)
+                            } else {
+                                format!("{} <{}> ({short_fp})", cert.subject_cn, cert.email)
+                            };
+                            list = list.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(label)
+                                            .text_xs()
+                                            .text_color(move || theme().card_foreground),
+                                    )
+                                    .child(ui_button(
+                                        move || SharedString::from(t!("settings.account_remove")),
+                                        ButtonVariant::Ghost,
+                                        ControlSize::Md,
+                                        Some(UiIcon::Trash),
+                                        move || store.remove_trusted_smime_cert(&rm_fp),
+                                    )),
+                            );
+                        }
                     }
                     list.into_element()
                 })),

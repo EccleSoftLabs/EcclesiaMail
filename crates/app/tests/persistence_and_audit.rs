@@ -405,7 +405,55 @@ fn AuditBatch1Probe() -> impl IntoElement {
         "exported MBOX must use real message timestamps instead of a hardcoded date"
     );
 
-    // 7. Single-click Light/Dark appearance toggle flips polarity immediately.
+    // 7. Audit #32: Quiet hours start & end schedule is configurable and persisted cleanly.
+    store.save_quiet_hours_schedule(21, 8);
+    assert_eq!(store.quiet_hours_start_hour.get_untracked(), 21);
+    assert_eq!(store.quiet_hours_end_hour.get_untracked(), 8);
+
+    // 8. Audit #37: S/MIME certificate import persists in VaultPool and can be removed cleanly.
+    let now_unix = chrono::Utc::now().timestamp();
+    let smime_signer = ecclesiamail_crypto::pgp_smime::SmimeSignerInfo {
+        subject_cn: "Alice Example".to_owned(),
+        subject_emails: vec!["alice@example.org".to_owned()],
+        issuer_cn: "EcclesiaMail Test CA".to_owned(),
+        not_before_unix: now_unix - 3_600,
+        not_after_unix: now_unix + 86_400,
+        signing_time_unix: now_unix,
+    };
+    let cms_der = ecclesiamail_crypto::pgp_smime::sign_cms_detached_ed25519(
+        b"hello smime",
+        &[0x33u8; 32],
+        &smime_signer,
+    )
+    .expect("sign test cms");
+    let smime_pem = format!(
+        "-----BEGIN CMS-----\n{}\n-----END CMS-----\n",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &cms_der)
+    );
+    let smime_msg = store
+        .import_public_key_text("alice@example.org", &smime_pem)
+        .expect("import smime cert");
+    assert!(smime_msg.contains("Alice Example"));
+    let saved_smime = store.trusted_smime_certs.get_untracked();
+    assert_eq!(saved_smime.len(), 1);
+    let saved_fp = saved_smime[0].fingerprint_hex.clone();
+    store.remove_trusted_smime_cert(&saved_fp);
+    assert!(store.trusted_smime_certs.get_untracked().is_empty());
+
+    // 9. Audit #43: Ephemeral test vaults clean up their temporary directory automatically on drop.
+    {
+        let (ephemeral, _) =
+            ecclesiamail_app::state::VaultBackend::open_or_seed().expect("open ephemeral vault");
+        let ephemeral_dir = ephemeral.support_dir.clone();
+        assert!(ephemeral_dir.exists(), "ephemeral dir created");
+        drop(ephemeral);
+        assert!(
+            !ephemeral_dir.exists(),
+            "ephemeral test vault directory must be removed automatically on drop"
+        );
+    }
+
+    // 10. Single-click Light/Dark appearance toggle flips polarity immediately.
     let initial_dark = store.is_dark_mode();
     store.toggle_light_dark();
     let after_first = store.is_dark_mode();

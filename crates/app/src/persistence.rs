@@ -180,6 +180,10 @@ pub struct AppSettings {
     pub notifications_enabled: bool,
     /// Whether quiet hours suppress non-urgent notifications.
     pub quiet_hours_enabled: bool,
+    /// Start hour (`0..=23`) for quiet hours suppression (`22` = 10:00 PM by default).
+    pub quiet_hours_start_hour: u8,
+    /// End hour (`0..=23`) for quiet hours suppression (`7` = 7:00 AM by default).
+    pub quiet_hours_end_hour: u8,
     /// Whether quiet hours still allow VIP sender notifications.
     pub quiet_hours_vip_only: bool,
     /// Selected v4 bird application icon (Carrier Dove by default).
@@ -286,6 +290,8 @@ impl Default for AppSettings {
             recovery_key_backed_up: false,
             notifications_enabled: true,
             quiet_hours_enabled: false,
+            quiet_hours_start_hour: 22,
+            quiet_hours_end_hour: 7,
             quiet_hours_vip_only: false,
             app_icon: AppIconStyle::CarrierDove,
             ui_icon_pack: UiIconPack::KubaiLine,
@@ -912,6 +918,8 @@ mod tests {
             recovery_key_backed_up: true,
             notifications_enabled: false,
             quiet_hours_enabled: true,
+            quiet_hours_start_hour: 21,
+            quiet_hours_end_hour: 8,
             quiet_hours_vip_only: true,
             app_icon: AppIconStyle::BarnSwallow,
             ui_icon_pack: UiIconPack::Classic,
@@ -966,6 +974,8 @@ mod tests {
         assert!(loaded.recovery_key_backed_up);
         assert!(!loaded.notifications_enabled);
         assert!(loaded.quiet_hours_enabled);
+        assert_eq!(loaded.quiet_hours_start_hour, 21);
+        assert_eq!(loaded.quiet_hours_end_hour, 8);
         assert!(loaded.quiet_hours_vip_only);
         assert_eq!(loaded.app_icon, AppIconStyle::BarnSwallow);
         assert_eq!(loaded.ui_icon_pack, UiIconPack::Classic);

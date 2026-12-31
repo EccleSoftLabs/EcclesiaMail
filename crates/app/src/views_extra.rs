@@ -1244,7 +1244,12 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
                                     text(move || t!("triage.snooze_custom_invalid"))
                                         .text_xs()
                                         .text_color(move || theme().destructive)
-                                })),
+                                }))
+                                .child(
+                                    text(move || t!("triage.snooze_local_note"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
                         ),
                 ),
         ),
