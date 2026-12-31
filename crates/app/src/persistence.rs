@@ -17,9 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides, AppIconStyle,
-    DecimalNumber, FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor,
-    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor, SidebarLabel,
+    UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -898,6 +897,7 @@ mod tests {
 
     #[test]
     fn settings_toml_roundtrips_cleanly() {
+        use ecclesiamail_core::DecimalNumber;
         let dir = tempfile::tempdir().expect("temp dir");
         let mut settings = AppSettings {
             theme_id: "warm_linen".to_owned(),

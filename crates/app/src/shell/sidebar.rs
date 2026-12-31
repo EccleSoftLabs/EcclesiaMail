@@ -25,7 +25,7 @@ use crate::ui::{
     ui_context_menu, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu, ui_menu_item,
     ui_menu_separator, ui_nav_icon_row, ui_nav_row, ui_nav_row_custom_icon, ui_separator,
     ui_submenu, ui_tinted_icon_button_reactive, ui_tooltip, unified_inbox_logo_clipped,
-    with_press_motion, with_row_motion,
+    with_press_motion,
 };
 use crate::updater::UpdatePhase;
 
@@ -2343,6 +2343,7 @@ fn unified_inbox_logo_tile(
                 ACCOUNT_TILE_INNER_RADIUS,
             ))
             .child(account_unread_badge_pill(move || total_unread.get(), store)),
+        true,
     );
 
     hover_card()
@@ -2518,6 +2519,7 @@ fn add_account_logo_tile(
                     .outline_color(move || theme().sidebar_ring)
             })
             .child(icon(UiIcon::Plus, 20.0, move || theme().muted_foreground)),
+        true,
     )
 }
 
@@ -2674,6 +2676,7 @@ fn account_logo_tile(
                     .border_color(move || theme().sidebar)
                     .accessibility_elements_hidden(true),
             ),
+        true,
     );
 
     let tile_with_context_menu = ui_context_menu(tile_button)
