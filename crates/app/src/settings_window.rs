@@ -19,9 +19,7 @@ use ecclesiamail_core::{
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
 use nsh_base::{SelectItem, theme};
-use nsh_core::desktop::{
-    TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition,
-};
+use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
     OpenChange, current_window, title_bar as desktop_title_bar_insets,
@@ -160,9 +158,7 @@ pub fn settings_window_host(store: AppStore) -> impl IntoElement {
             .default_position(WindowPosition::Center)
             .attributes(move || {
                 let mut attrs = WindowAttributes::default();
-                let mut title_bar = TitleBarOptions::default();
-                title_bar.style = TitleBarStyle::Hidden;
-                attrs.title_bar = Some(title_bar);
+                attrs.title_bar = Some(crate::ui::app_title_bar_options());
                 attrs.resizable = Some(true);
                 attrs.movable = Some(true);
                 attrs.minimizable = Some(true);
@@ -224,31 +220,41 @@ fn settings_custom_title_bar(store: AppStore) -> impl IntoElement {
             px(if h > 34.0 { h } else { 38.0 })
         })
         .ps(move || px(10.0 + insets().left.0))
-        .pe(move || px(12.0 + insets().right.0))
+        .pe(move || px(6.0 + insets().right.0))
         .py_1()
         .flex_row()
         .items_center()
+        .justify_between()
         .gap_2()
         .bg(move || theme().sidebar)
         .window_drag(true)
         .child(
-            image(move || {
-                ImageSrc::from(SharedString::from(preview_data_uri(store.app_icon.get())))
-            })
-            .w(px(18.0))
-            .h(px(18.0))
-            .rounded_sm()
-            .flex_shrink(0.0)
-            .object_fit(ResizeMode::Contain)
-            .accessibility_elements_hidden(true),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    image(move || {
+                        ImageSrc::from(SharedString::from(preview_data_uri(store.app_icon.get())))
+                    })
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(move || theme().border.opacity(0.65))
+                    .flex_shrink(0.0)
+                    .object_fit(ResizeMode::Contain)
+                    .accessibility_elements_hidden(true),
+                )
+                .child(
+                    text(move || t!("settings.title"))
+                        .role(AccessibilityRole::Header)
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().sidebar_foreground),
+                ),
         )
-        .child(
-            text(move || t!("settings.title"))
-                .role(AccessibilityRole::Header)
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().sidebar_foreground),
-        )
+        .child(crate::ui::ui_window_controls(false))
 }
 
 fn settings_content(

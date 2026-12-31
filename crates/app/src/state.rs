@@ -2125,6 +2125,8 @@ pub struct AppStore {
     /// Live handle to the independent desktop Settings window when open (used to re-focus it
     /// cleanly when clicked from the main window).
     settings_window_ref: Stored<Option<nsh_core::element::desktop::WindowRef>>,
+    /// Live handle to the independent movable/resizable Add Account window when open.
+    onboarding_window_ref: Stored<Option<nsh_core::element::desktop::WindowRef>>,
     /// True while Settings shortcut recorder captures a keystroke (pauses app menu shortcuts).
     pub shortcut_recording: Signal<bool>,
     /// Command currently being rebound inside Settings Shortcuts tab.
@@ -2639,6 +2641,7 @@ impl AppStore {
             onboarding_open: signal(false),
             settings_open: signal(false),
             settings_window_ref: stored(None),
+            onboarding_window_ref: stored(None),
             shortcut_recording: signal(false),
             recording_command_id: signal(None),
             custom_shortcuts: signal(initial_shortcuts),
@@ -2837,10 +2840,12 @@ impl AppStore {
     pub fn any_modal_open(&self) -> bool {
         let settings_is_in_window_modal = self.settings_open.get_untracked()
             && self.settings_window_ref.with(|slot| slot.is_none());
+        let onboarding_is_in_window_modal = self.onboarding_open.get_untracked()
+            && self.onboarding_window_ref.with(|slot| slot.is_none());
         (self.composer_open.get_untracked() && !self.composer_minimized.get_untracked())
             || self.palette_open.get_untracked()
             || self.theme_picker_open.get_untracked()
-            || self.onboarding_open.get_untracked()
+            || onboarding_is_in_window_modal
             || settings_is_in_window_modal
             || self.update_dialog_open.get_untracked()
             || self.raw_source_open.get_untracked()
@@ -2863,6 +2868,7 @@ impl AppStore {
             }
             self.palette_open.set(false);
             self.theme_picker_open.set(false);
+            self.onboarding_window_ref.with(|slot| *slot = None);
             self.onboarding_open.set(false);
             self.settings_window_ref.with(|slot| *slot = None);
             self.settings_open.set(false);
@@ -2925,6 +2931,7 @@ impl AppStore {
             return true;
         }
         if self.onboarding_open.get_untracked() {
+            self.onboarding_window_ref.with(|slot| *slot = None);
             self.onboarding_open.set(false);
             return true;
         }
@@ -2997,8 +3004,25 @@ impl AppStore {
         self.update_dialog_open.set(false);
     }
 
-    /// Opens Account Onboarding after closing any other floating modal.
+    /// Stores the live desktop Add Account [`nsh_core::element::desktop::WindowRef`] so
+    /// subsequent [`Self::open_onboarding`] calls bring the existing window cleanly to front.
+    pub fn register_onboarding_window(&self, win: nsh_core::element::desktop::WindowRef) {
+        self.onboarding_window_ref.with(|slot| *slot = Some(win));
+    }
+
+    /// Clears the cached Add Account window handle when the window closes.
+    pub fn clear_onboarding_window(&self) {
+        self.onboarding_window_ref.with(|slot| *slot = None);
+    }
+
+    /// Opens Account Onboarding (or focuses the already-open movable/resizable desktop window).
     pub fn open_onboarding(&self) {
+        if self.onboarding_open.get_untracked()
+            && let Some(win) = self.onboarding_window_ref.with(|slot| slot.clone())
+        {
+            win.focus();
+            return;
+        }
         self.close_all_modals();
         self.onboarding_open.set(true);
     }
@@ -10745,7 +10769,7 @@ impl AppStore {
             "EcclesiaMail Diagnostics\n\
              Version: v{CURRENT_VERSION}\n\
              Platform: {}\n\
-             UI Engine: Native Shell 0.11.1 + nsh-ui 0.2.0\n\
+             UI Engine: Native Shell 0.12.0 + nsh-ui 0.3.0\n\
              Theme: {} ({:?})\n\
              UI Look: {} / radius={} / density={} / menu={} ({})\n\
              App Icon: {}\n\

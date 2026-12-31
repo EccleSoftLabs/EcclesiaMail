@@ -46,7 +46,7 @@
 
 use ecclesiamail_core::{MailboxRole, ThreadId};
 use nsh_base::theme;
-use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::next_frame;
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
@@ -428,7 +428,7 @@ pub fn find_in_message_bar(
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(icon(UiIcon::Search, 14.0, move || theme().muted_foreground))
+                    .child(icon(UiIcon::Search, 17.0, move || theme().muted_foreground))
                     .child(
                         ui_input(
                             query_input,
@@ -582,9 +582,7 @@ impl PopoutReaderSpec {
     #[must_use]
     pub fn window_attributes(&self, find_bar_open: bool) -> WindowAttributes {
         let mut attrs = WindowAttributes::default();
-        let mut title_bar = TitleBarOptions::default();
-        title_bar.style = TitleBarStyle::Hidden;
-        attrs.title_bar = Some(title_bar);
+        attrs.title_bar = Some(crate::ui::app_title_bar_options());
         attrs.resizable = Some(true);
         attrs.movable = Some(true);
         attrs.minimizable = Some(true);

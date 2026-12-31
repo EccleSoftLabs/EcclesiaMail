@@ -274,7 +274,7 @@ pub fn url_hover_pill(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 )
-                .child(icon(UiIcon::Link, 12.0, move || theme().muted_foreground))
+                .child(icon(UiIcon::Link, 15.0, move || theme().muted_foreground))
         },
     )
 }
@@ -300,7 +300,7 @@ pub fn phishing_confirm_modal(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::ShieldAlert, 18.0, move || theme().destructive))
+                                .child(icon(UiIcon::ShieldAlert, 20.0, move || theme().destructive))
                                 .child(
                                     text(move || t!("url_hover.phish_confirm_title"))
                                         .role(AccessibilityRole::Header)

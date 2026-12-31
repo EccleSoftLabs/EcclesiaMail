@@ -731,12 +731,12 @@ fn thread_row_line1(
                 // Pinned badge (Outlook-style Pin to Top).
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.is_pinned)),
-                    move || icon(UiIcon::Pin, 15.0, move || theme().primary),
+                    move || icon(UiIcon::Pin, 18.0, move || theme().primary),
                 ))
                 // Important badge (Gmail-style Important marker).
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)),
-                    move || icon(UiIcon::Bookmark, 15.0, vip),
+                    move || icon(UiIcon::Bookmark, 18.0, vip),
                 ))
                 // Gold star inline right next to sender name when starred.
                 .child(when(

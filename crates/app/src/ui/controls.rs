@@ -124,13 +124,13 @@ impl ControlSize {
         }
     }
 
-    /// Icon glyph size in logical points (`nsh-ui` icon scale).
+    /// Icon glyph size in logical points (`nsh-ui` icon scale, normalized for clear legibility).
     #[must_use]
     pub const fn icon_pt(self) -> f32 {
         match self {
-            Self::Sm => 14.0,
-            Self::Md => 16.0,
-            Self::Lg => 16.0,
+            Self::Sm => 16.0,
+            Self::Md => 19.0,
+            Self::Lg => 20.0,
         }
     }
 }
@@ -465,7 +465,7 @@ pub fn ui_badge_reactive(
     let icon_fg = move || badge_icon_tint(tone());
     let base = nsh_ui_badge()
         .variant(move || badge_variant_for(tone()))
-        .children(leading_icon.map(|k| monochrome_icon(k, 12.0, icon_fg)))
+        .children(leading_icon.map(|k| monochrome_icon(k, 15.0, icon_fg)))
         .child(text(label));
     // Preserve distinctive encrypted/VIP semantic colors when requested while keeping nsh-ui
     // pill geometry, typography, and truncation intact.
@@ -659,7 +659,7 @@ pub fn ui_theme_chip(
                     .text_color(move || theme().foreground),
             )
             .child(when(selected, move || {
-                icon(UiIcon::Check, 13.0, move || theme().primary)
+                icon(UiIcon::Check, 16.0, move || theme().primary)
             })),
         false,
     )

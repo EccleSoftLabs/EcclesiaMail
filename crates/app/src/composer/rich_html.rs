@@ -728,7 +728,7 @@ pub fn rich_formatting_toolbar(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().foreground),
         )
-        .child(icon(UiIcon::ChevronDown, 11.0, move || {
+        .child(icon(UiIcon::ChevronDown, 15.0, move || {
             theme().muted_foreground
         }));
 
@@ -753,7 +753,7 @@ pub fn rich_formatting_toolbar(
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().primary),
         )
-        .child(icon(UiIcon::ChevronDown, 10.0, move || {
+        .child(icon(UiIcon::ChevronDown, 15.0, move || {
             theme().muted_foreground
         }));
 

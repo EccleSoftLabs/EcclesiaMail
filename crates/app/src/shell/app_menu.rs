@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use crate::app_icon::preview_data_uri;
 use crate::state::{AppStore, ComposerOpenMode, WorkspaceSection};
 use crate::triage::keymap::{CommandAction, execute_command};
-use crate::ui::{UiIcon, icon, ui_menu, ui_menu_item, ui_menu_separator, ui_submenu};
+use crate::ui::{UiIcon, icon, ui_menu, ui_menu_item, ui_menu_separator, ui_submenu_with_icon};
 
 /// Installs and reactively keeps the native OS desktop application menu synchronized with active
 /// language and shortcut-recording state.
@@ -173,6 +173,14 @@ pub fn titlebar_app_menu(store: AppStore) -> impl IntoElement {
                 .w(move || px(store.ui_icon_size.get()))
                 .h(move || px(store.ui_icon_size.get()))
                 .rounded_sm()
+                .border_1()
+                .border_color(move || {
+                    if !dark() {
+                        theme().border
+                    } else {
+                        theme().border.opacity(0.0)
+                    }
+                })
                 .flex_shrink(0.0)
                 .object_fit(ResizeMode::Contain)
                 .accessibility_elements_hidden(true),
@@ -207,62 +215,65 @@ pub fn titlebar_app_menu(store: AppStore) -> impl IntoElement {
     ))
     .child(ui_menu_separator())
     .child(
-        ui_submenu(move || SharedString::from(t!("nav.workspace")))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.today")),
-                Some(UiIcon::Sun),
-                None,
-                move || store.active_section.set(WorkspaceSection::Today),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.reading_list")),
-                Some(UiIcon::BookOpen),
-                None,
-                move || store.active_section.set(WorkspaceSection::ReadingList),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.attachments")),
-                Some(UiIcon::Paperclip),
-                None,
-                move || store.active_section.set(WorkspaceSection::Attachments),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.unsubscribe")),
-                Some(UiIcon::MailOpen),
-                None,
-                move || store.active_section.set(WorkspaceSection::Unsubscribe),
-            ))
-            .child(ui_menu_separator())
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.sender_gate")),
-                Some(UiIcon::Shield),
-                None,
-                move || execute_command(store, CommandAction::OpenSenderGate),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.calendar")),
-                Some(UiIcon::Calendar),
-                None,
-                move || execute_command(store, CommandAction::OpenCalendar),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.contacts")),
-                Some(UiIcon::Users),
-                None,
-                move || execute_command(store, CommandAction::OpenContacts),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.rules")),
-                Some(UiIcon::Sliders),
-                None,
-                move || execute_command(store, CommandAction::OpenRules),
-            ))
-            .child(ui_menu_item(
-                move || SharedString::from(t!("nav.team_notes")),
-                Some(UiIcon::MessageSquare),
-                None,
-                move || execute_command(store, CommandAction::OpenCollab),
-            )),
+        ui_submenu_with_icon(
+            move || SharedString::from(t!("nav.workspace")),
+            Some(UiIcon::Layers),
+        )
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.today")),
+            Some(UiIcon::Sun),
+            None,
+            move || store.active_section.set(WorkspaceSection::Today),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.reading_list")),
+            Some(UiIcon::BookOpen),
+            None,
+            move || store.active_section.set(WorkspaceSection::ReadingList),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.attachments")),
+            Some(UiIcon::Paperclip),
+            None,
+            move || store.active_section.set(WorkspaceSection::Attachments),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.unsubscribe")),
+            Some(UiIcon::MailOpen),
+            None,
+            move || store.active_section.set(WorkspaceSection::Unsubscribe),
+        ))
+        .child(ui_menu_separator())
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.sender_gate")),
+            Some(UiIcon::Shield),
+            None,
+            move || execute_command(store, CommandAction::OpenSenderGate),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.calendar")),
+            Some(UiIcon::Calendar),
+            None,
+            move || execute_command(store, CommandAction::OpenCalendar),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.contacts")),
+            Some(UiIcon::Users),
+            None,
+            move || execute_command(store, CommandAction::OpenContacts),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.rules")),
+            Some(UiIcon::Sliders),
+            None,
+            move || execute_command(store, CommandAction::OpenRules),
+        ))
+        .child(ui_menu_item(
+            move || SharedString::from(t!("nav.team_notes")),
+            Some(UiIcon::MessageSquare),
+            None,
+            move || execute_command(store, CommandAction::OpenCollab),
+        )),
     )
     .child(ui_menu_separator())
     .child(ui_menu_item(

@@ -1,5 +1,5 @@
 //! Pure-Rust in-app release detection, streaming download with cancellation and SHA-256
-//! verification, in-place staging, and installer fallback built on `nsh-updater` (`0.11.1`) and
+//! verification, in-place staging, and installer fallback built on `nsh-updater` (`0.12.0`) and
 //! GitHub Releases (`EccleSoftLabs/EcclesiaMail`).
 //!
 //! Primary checks read NSH's canonical `latest.json` manifest from GitHub Releases
@@ -253,10 +253,21 @@ pub fn apply_staged_install_and_relaunch() -> Result<(), String> {
         // Record the installed executable path before swapping entries so `desktop::restart()`
         // always launches the new executable at the canonical path across Windows, macOS, and Linux.
         nsh_core::restart::remember_program();
-        staged
-            .finish()
-            .map_err(|e| format!("Could not install update: {e}"))?;
-        Ok(())
+        match staged.finish() {
+            Ok(_) => Ok(()),
+            Err(nsh_updater::Error::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::ResourceBusy =>
+            {
+                // `nsh-updater 0.12.0` rolled back cleanly while keeping the staged directory
+                // intact; defer final swap to `on_app_quit` as windows close before restart.
+                if let Ok(mut guard) = rt().staged.lock() {
+                    *guard = Some(staged);
+                }
+                rt().install_on_quit.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => Err(format!("Could not install update: {e}")),
+        }
     }
     #[cfg(not(any(
         all(target_os = "linux", not(target_env = "ohos")),

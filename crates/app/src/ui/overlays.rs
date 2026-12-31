@@ -73,6 +73,7 @@ pub fn ui_menu_item(
     with_row_motion(
         menu_item()
             .on_select(on_select)
+            .w_full()
             .px(move || t.length(MENU_ITEM_PADDING_X))
             .py_1p5()
             .flex_row()
@@ -89,12 +90,18 @@ pub fn ui_menu_item(
                     .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
             })
             .child(
-                view().w(px(16.0)).items_center().justify_center().children(
-                    leading_icon.map(|k| icon(k, 14.0, move || t.color(POPOVER_FOREGROUND))),
-                ),
+                view()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .children(
+                        leading_icon.map(|k| icon(k, 20.0, move || t.color(POPOVER_FOREGROUND))),
+                    ),
             )
-            .child(text(label).flex_1().text_sm())
-            .children(shortcut.map(ui_kbd)),
+            .child(text(label).flex_1().min_w(px(0.0)).text_sm())
+            .children(shortcut.map(|s| view().flex_shrink(0.0).child(ui_kbd(s)))),
     )
 }
 
@@ -110,6 +117,7 @@ pub fn ui_color_menu_item(
     with_row_motion(
         menu_item()
             .on_select(on_select)
+            .w_full()
             .px(move || t.length(MENU_ITEM_PADDING_X))
             .py_1p5()
             .flex_row()
@@ -126,32 +134,41 @@ pub fn ui_color_menu_item(
                     .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
             })
             .child(
-                view().w(px(16.0)).items_center().justify_center().child(
-                    view()
-                        .w(px(10.0))
-                        .h(px(10.0))
-                        .rounded_full()
-                        .bg(move || sidebar_color_adaptive(color))
-                        .accessibility_elements_hidden(true),
-                ),
+                view()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(move || sidebar_color_adaptive(color))
+                            .accessibility_elements_hidden(true),
+                    ),
             )
-            .child(text(label).flex_1().text_sm())
+            .child(text(label).flex_1().min_w(px(0.0)).text_sm())
             .child(when(selected, move || {
-                icon(UiIcon::Check, 13.0, move || t.color(POPOVER_FOREGROUND))
+                icon(UiIcon::Check, 16.0, move || t.color(POPOVER_FOREGROUND))
             })),
     )
 }
 
-/// Styled cascading submenu row driven by `nsh-ui`'s `menu-*` tokens.
-pub fn ui_submenu(label: impl IntoReactive<SharedString>) -> SubmenuElement {
+/// Styled cascading submenu row with an optional leading icon aligned with [`ui_menu_item`].
+pub fn ui_submenu_with_icon(
+    label: impl IntoReactive<SharedString>,
+    leading_icon: Option<UiIcon>,
+) -> SubmenuElement {
     let t = nsh_ui_theme();
     submenu().trigger(
         view()
+            .w_full()
             .px(move || t.length(MENU_ITEM_PADDING_X))
             .py_1p5()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap(move || t.length(MENU_ITEM_GAP))
             .rounded(move || t.length(MENU_ITEM_RADIUS).max(px(0.0)))
             .text_color(move || t.color(POPOVER_FOREGROUND))
@@ -159,11 +176,27 @@ pub fn ui_submenu(label: impl IntoReactive<SharedString>) -> SubmenuElement {
                 s.bg(move || t.color(MENU_ITEM_FOCUS))
                     .text_color(move || t.color(MENU_ITEM_FOCUS_FOREGROUND))
             })
-            .child(text(label).text_sm())
-            .child(icon(UiIcon::ChevronRight, 22.0, move || {
+            .child(
+                view()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .children(
+                        leading_icon.map(|k| icon(k, 20.0, move || t.color(POPOVER_FOREGROUND))),
+                    ),
+            )
+            .child(text(label).flex_1().min_w(px(0.0)).text_sm())
+            .child(icon(UiIcon::ChevronRight, 18.0, move || {
                 t.color(MENU_ITEM_ICON_FOREGROUND)
             })),
     )
+}
+
+/// Styled cascading submenu row driven by `nsh-ui`'s `menu-*` tokens.
+pub fn ui_submenu(label: impl IntoReactive<SharedString>) -> SubmenuElement {
+    ui_submenu_with_icon(label, None)
 }
 
 /// Styled menu hairline separator driven by `nsh-ui`'s `menu-separator` token.

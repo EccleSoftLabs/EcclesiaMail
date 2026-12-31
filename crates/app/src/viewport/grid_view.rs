@@ -456,7 +456,7 @@ fn render_blob_image(
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(icon(UiIcon::Shield, 15.0, move || theme().muted_foreground))
+                    .child(icon(UiIcon::Shield, 18.0, move || theme().muted_foreground))
                     .child(
                         text(if alt.is_empty() {
                             t!("shield.title")

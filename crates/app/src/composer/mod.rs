@@ -77,7 +77,7 @@ pub fn composer_modal(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::Compose, 15.0, move || theme().primary))
+                        .child(icon(UiIcon::Compose, 18.0, move || theme().primary))
                         .child(
                             text(move || {
                                 let subj = store.draft_subject.get();
@@ -407,7 +407,7 @@ fn composer_surface(
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(icon(UiIcon::Compose, 16.0, move || theme().primary))
+                    .child(icon(UiIcon::Compose, 19.0, move || theme().primary))
                     .child(
                         text(move || t!("composer.title"))
                             .text_base()
@@ -863,7 +863,7 @@ fn composer_surface(
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(icon(UiIcon::AlertTriangle, 14.0, warning))
+                            .child(icon(UiIcon::AlertTriangle, 18.0, warning))
                             .child(
                                 text(move || t!("composer.lint_missing_attachment"))
                                     .flex_1()
@@ -1203,7 +1203,7 @@ fn attachment_chips_row(store: AppStore) -> impl IntoElement {
                     .bg(move || theme().card)
                     .border_1()
                     .border_color(move || theme().border)
-                    .child(icon(UiIcon::Paperclip, 12.0, move || {
+                    .child(icon(UiIcon::Paperclip, 16.0, move || {
                         theme().muted_foreground
                     }))
                     .child(
@@ -1318,7 +1318,7 @@ fn domain_typo_warning_bar(store: AppStore) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(icon(UiIcon::AlertTriangle, 14.0, warning))
+                    .child(icon(UiIcon::AlertTriangle, 18.0, warning))
                     .child(
                         text(msg)
                             .flex_1()
@@ -1362,14 +1362,14 @@ fn send_later_menu(store: AppStore) -> impl IntoElement {
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().muted))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-            .child(icon(UiIcon::Clock, 14.0, move || theme().foreground))
+            .child(icon(UiIcon::Clock, 18.0, move || theme().foreground))
             .child(
                 text(move || t!("composer.send_later"))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().foreground),
             )
-            .child(icon(UiIcon::ChevronDown, 12.0, move || {
+            .child(icon(UiIcon::ChevronDown, 16.0, move || {
                 theme().muted_foreground
             })),
     )
@@ -1456,7 +1456,7 @@ pub fn undo_send_live_banner(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::Clock, 15.0, move || theme().primary))
+                        .child(icon(UiIcon::Clock, 18.0, move || theme().primary))
                         .child(
                             text(move || {
                                 let secs =

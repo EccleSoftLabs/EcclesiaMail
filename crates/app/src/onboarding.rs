@@ -18,7 +18,11 @@ use ecclesiamail_protocols::discovery::{
     probe_local_bridge_ports,
 };
 use nsh_base::{SelectItem, button, collapsible, theme};
+use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::StyleRefinement;
+use nsh_core::element::desktop::{
+    OpenChange, current_window, title_bar as desktop_title_bar_insets,
+};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 use nsh_ui::theme::{
@@ -27,6 +31,8 @@ use nsh_ui::theme::{
 };
 use nsh_ui::{SelectEntry, SelectValue};
 
+use crate::app_icon::refresh_open_window_icons;
+use crate::i18n::current_direction;
 use crate::mail_sync::{AccountConnectionProfile, ManualServerOverrides, OtpDeliveryMode};
 use crate::oauth_flow::{
     DEFAULT_OAUTH_CALLBACK_TIMEOUT, OAuthProviderPreset, OAuthTokenSet, prepare_browser_oauth,
@@ -35,9 +41,9 @@ use crate::state::AppStore;
 use crate::theme::success;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DIALOG_BODY_PAD_X, DIALOG_BODY_PAD_Y, DialogPlacement,
-    UiIcon, dialog_card, dialog_close_button, dialog_header, dismissible_dialog, icon,
-    provider_logo, ui_badge, ui_button, ui_card, ui_input, ui_select, ui_separator, ui_spinner,
-    ui_step_tick,
+    UiIcon, app_title_bar_options, dialog_card, dialog_close_button, dialog_header,
+    dismissible_dialog, icon, provider_logo, ui_badge, ui_button, ui_card, ui_input, ui_select,
+    ui_separator, ui_spinner, ui_step_tick, ui_window_controls,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -53,15 +59,104 @@ struct DiscoveryPreview {
     discovered_config: Option<DiscoveredAccountConfig>,
 }
 
-/// Renders the lazy-mounted Onboarding / Add Account wizard modal.
+/// Renders the lazy-mounted Onboarding / Add Account window.
+///
+/// On desktop (Windows, macOS, Linux), mounts as an independent movable, resizable peer OS window
+/// with draggable custom titlebar and Quiet.md-style window controls so users can reposition and
+/// resize it freely alongside the main window. On mobile/headless hosts, falls back to a centered
+/// modal card.
 pub fn onboarding_modal(store: AppStore) -> impl IntoElement {
-    let close = move || store.onboarding_open.set(false);
-    dismissible_dialog(
-        t!("onboarding.add_account"),
-        DialogPlacement::Centered { top: px(32.0) },
-        close,
-        dialog_card(onboarding_body(store, close)),
-    )
+    let close = move || {
+        store.clear_onboarding_window();
+        store.onboarding_open.set(false);
+    };
+
+    if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
+        nsh_core::element::desktop::window()
+            .id("onboarding")
+            .kind(WindowKind::Normal)
+            .modal(false)
+            .title(t!("onboarding.add_account"))
+            .default_size(size(px(640.0), px(680.0)))
+            .default_position(WindowPosition::Center)
+            .attributes(move || {
+                let mut attrs = WindowAttributes::default();
+                attrs.title_bar = Some(app_title_bar_options());
+                attrs.resizable = Some(true);
+                attrs.movable = Some(true);
+                attrs.minimizable = Some(true);
+                attrs.maximizable = Some(true);
+                attrs.taskbar = Some(true);
+                attrs.min_size = Some(Some(size(px(500.0), px(460.0))));
+                attrs.close_on_escape = Some(true);
+                attrs
+            })
+            .on_open_change(move |ev: &OpenChange| {
+                if !ev.open {
+                    close();
+                }
+            })
+            .content(move || {
+                provide_context(store);
+                store.register_onboarding_window(current_window());
+                refresh_open_window_icons();
+                effect(move || {
+                    if current_window().state().is_some() {
+                        refresh_open_window_icons();
+                    }
+                });
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(move || theme().card)
+                    .direction(current_direction)
+                    .child(onboarding_body(store, close, true))
+            })
+            .into_element()
+    } else {
+        dismissible_dialog(
+            t!("onboarding.add_account"),
+            DialogPlacement::Centered { top: px(32.0) },
+            close,
+            dialog_card(onboarding_body(store, close, false)),
+        )
+    }
+}
+
+fn onboarding_window_title_bar() -> impl IntoElement {
+    let insets = move || desktop_title_bar_insets();
+
+    view()
+        .test_id("onboarding-title-bar")
+        .w_full()
+        .min_h(move || {
+            let h = insets().top.0;
+            px(if h > 36.0 { h } else { 42.0 })
+        })
+        .ps(move || px(12.0 + insets().left.0))
+        .pe(move || px(6.0 + insets().right.0))
+        .py_1()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .bg(move || theme().sidebar)
+        .window_drag(true)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon(UiIcon::ShieldCheck, 20.0, move || theme().primary))
+                .child(
+                    text(move || t!("onboarding.welcome"))
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().sidebar_foreground),
+                ),
+        )
+        .child(ui_window_controls(false))
 }
 
 fn step_pill(
@@ -329,7 +424,11 @@ fn otp_mode_hint(mode: OtpDeliveryMode, is_proton: bool) -> String {
     }
 }
 
-fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
+fn onboarding_body(
+    store: AppStore,
+    close: impl Fn() + Copy + 'static,
+    standalone_window: bool,
+) -> View {
     let t_ui = nsh_ui_theme();
     let email_input = signal(String::new());
     let email_error = signal(None::<String>);
@@ -814,30 +913,41 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
     let clear_chevron_style =
         |s: StyleRefinement| s.text_color(move || theme().foreground.opacity(0.82));
 
-    // Concrete height guarantees the inner `scroll().w_full().flex_1().min_h(px(0.0))` never
-    // collapses to 0px while placing the scrollbar flush against the dialog's right edge.
-    view()
-        .test_id("onboarding-modal")
-        .w(px(600.0))
-        .max_w(relative(1.0))
-        .h(px(620.0))
-        .max_h(px(680.0))
-        .min_h(px(460.0))
-        .child(dialog_close_button(close))
-        .child(dialog_header(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(icon(UiIcon::ShieldCheck, 18.0, move || theme().primary))
-                .child(
-                    text(move || t!("onboarding.welcome"))
-                        .role(AccessibilityRole::Header)
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                ),
-        ))
+    // Standalone desktop window fills its resizable OS frame fluidly; modal fallback uses a
+    // concrete height so the inner edge-flush `scroll().flex_1().min_h(0)` never collapses.
+    let container = if standalone_window {
+        view()
+            .test_id("onboarding-modal")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(onboarding_window_title_bar())
+    } else {
+        view()
+            .test_id("onboarding-modal")
+            .w(px(600.0))
+            .max_w(relative(1.0))
+            .h(px(620.0))
+            .max_h(px(680.0))
+            .min_h(px(460.0))
+            .child(dialog_close_button(close))
+            .child(dialog_header(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(UiIcon::ShieldCheck, 20.0, move || theme().primary))
+                    .child(
+                        text(move || t!("onboarding.welcome"))
+                            .role(AccessibilityRole::Header)
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    ),
+            ))
+    };
+
+    container
         .child(ui_separator())
         // Anchored intro + 3-step progress bar (stays fixed above the flush scroll region).
         .child(
@@ -1192,7 +1302,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                 s.outline(px(2.0))
                                                     .outline_color(move || theme().ring)
                                             })
-                                            .child(icon(UiIcon::Lock, 13.0, move || {
+                                            .child(icon(UiIcon::Lock, 16.0, move || {
                                                 theme().primary
                                             }))
                                             .child(
@@ -1217,8 +1327,8 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                             ))
                                             .child(
                                                 view()
-                                                    .w(px(18.0))
-                                                    .h(px(18.0))
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
                                                     .rounded_full()
                                                     .items_center()
                                                     .justify_center()
@@ -1229,7 +1339,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                         } else {
                                                             UiIcon::ChevronDown
                                                         };
-                                                        icon(ic, 12.0, move || theme().primary)
+                                                        icon(ic, 13.5, move || theme().primary)
                                                             .into_element()
                                                     })),
                                             ),
@@ -2018,7 +2128,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                     .gap_2()
                                                     .child(icon(
                                                         UiIcon::ExternalLink,
-                                                        14.0,
+                                                        17.0,
                                                         move || theme().primary,
                                                     ))
                                                     .child(
@@ -2032,8 +2142,8 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                             )
                                             .child(
                                                 view()
-                                                    .w(px(20.0))
-                                                    .h(px(20.0))
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
                                                     .rounded_full()
                                                     .items_center()
                                                     .justify_center()
@@ -2044,7 +2154,7 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
                                                         } else {
                                                             UiIcon::ChevronDown
                                                         };
-                                                        icon(ic, 12.0, move || theme().foreground)
+                                                        icon(ic, 13.5, move || theme().foreground)
                                                             .into_element()
                                                     })),
                                             ),

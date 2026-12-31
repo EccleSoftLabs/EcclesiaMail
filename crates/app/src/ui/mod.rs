@@ -12,6 +12,7 @@ pub mod list_dialog;
 pub mod motion;
 pub mod overlays;
 pub mod provider_icons;
+pub mod window_controls;
 
 pub use controls::{
     BadgeTone, ButtonVariant, ControlSize, ui_alert, ui_app_icon_tile, ui_avatar, ui_avatar_tinted,
@@ -42,6 +43,8 @@ pub use motion::{
 pub use nsh_ui;
 pub use overlays::{
     ToastController, ToastItem, ui_color_menu_item, ui_context_menu, ui_hover_card, ui_menu,
-    ui_menu_item, ui_menu_separator, ui_popover, ui_sheet, ui_submenu, ui_tooltip,
+    ui_menu_item, ui_menu_separator, ui_popover, ui_sheet, ui_submenu, ui_submenu_with_icon,
+    ui_tooltip,
 };
 pub use provider_icons::{provider_logo, provider_logo_source};
+pub use window_controls::{app_title_bar_options, ui_window_controls};

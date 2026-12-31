@@ -34,7 +34,7 @@ pub mod views_extra;
 
 use std::cell::Cell;
 
-use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::desktop::{QuitMode, WindowAttributes};
 use nsh_core::element::Root;
 use nsh_core::element::desktop::{
     OpenChange, current_window, on_app_quit, on_last_window_closed, quit, set_quit_mode,
@@ -92,9 +92,7 @@ pub fn App() -> impl IntoElement {
             .restore_bounds(true)
             .attributes(move || {
                 let mut attrs = WindowAttributes::default();
-                let mut title_bar = TitleBarOptions::default();
-                title_bar.style = TitleBarStyle::Hidden;
-                attrs.title_bar = Some(title_bar);
+                attrs.title_bar = Some(crate::ui::app_title_bar_options());
                 attrs.close_on_press = Some(!store.close_to_tray.get());
                 attrs
             })

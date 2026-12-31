@@ -34,7 +34,7 @@ use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{purge_confirm_dialog, sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, ui_alert, ui_button,
-    ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator,
+    ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator, ui_window_controls,
 };
 use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
@@ -361,8 +361,9 @@ fn popout_reader_windows_host(store: AppStore) -> impl IntoElement {
                                 .child(
                                     view()
                                         .w_full()
-                                        .min_h(px(36.0))
-                                        .px_3()
+                                        .min_h(px(38.0))
+                                        .ps_3()
+                                        .pe_2()
                                         .py_1()
                                         .flex_row()
                                         .items_center()
@@ -377,7 +378,8 @@ fn popout_reader_windows_host(store: AppStore) -> impl IntoElement {
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().sidebar_foreground),
-                                        ),
+                                        )
+                                        .child(ui_window_controls(false)),
                                 )
                                 .child(ui_separator())
                                 .child(view().w_full().px_4().pt_1p5().items_end().child(
@@ -570,7 +572,7 @@ fn mail_workspace(
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(icon(UiIcon::EyeOff, 14.0, move || {
+                                    .child(icon(UiIcon::EyeOff, 18.0, move || {
                                         theme().muted_foreground
                                     }))
                                     .child(
@@ -867,7 +869,7 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(icon(UiIcon::Mail, 15.0, move || theme().primary))
+                .child(icon(UiIcon::Mail, 18.0, move || theme().primary))
                 .child(
                     text(move || t!("onboarding.connect_banner"))
                         .text_xs()
@@ -923,7 +925,7 @@ fn backup_reminder_strip(store: AppStore, dismissed: Signal<bool>) -> impl IntoE
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(icon(UiIcon::Key, 14.0, warning))
+                .child(icon(UiIcon::Key, 18.0, warning))
                 .child(
                     text(move || t!("settings.backup_reminder"))
                         .text_xs()
@@ -969,7 +971,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
             px(if h > 36.0 { h } else { 42.0 })
         })
         .ps(move || px(2.0 + insets().left.0))
-        .pe(move || px(12.0 + insets().right.0))
+        .pe(move || px(6.0 + insets().right.0))
         .py_1p5()
         .flex_row()
         .items_center()
@@ -1055,7 +1057,8 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                         move || store.open_settings(),
                     )
                     .test_id("titlebar-settings-btn"),
-                ),
+                )
+                .child(ui_window_controls(true)),
         )
 }
 
@@ -1098,7 +1101,7 @@ fn titlebar_update_pill(store: AppStore) -> impl IntoElement {
             .rounded_full()
             .bg(move || theme().primary.opacity(0.14))
             .border_color(move || theme().primary.opacity(0.45))
-            .child(icon(pill_icon, 13.0, move || theme().primary))
+            .child(icon(pill_icon, 16.0, move || theme().primary))
             .child(
                 text(label)
                     .text_xs()

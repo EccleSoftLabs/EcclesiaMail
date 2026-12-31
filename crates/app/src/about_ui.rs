@@ -1445,7 +1445,7 @@ fn project_link_card(
                             .justify_center()
                             .rounded(px(10.0))
                             .bg(move || theme().muted)
-                            .child(icon(card_icon, 18.0, move || theme().primary)),
+                            .child(icon(card_icon, 21.0, move || theme().primary)),
                     )
                     .child(
                         view()
@@ -1468,7 +1468,7 @@ fn project_link_card(
                             ),
                     ),
             )
-            .child(icon(UiIcon::ExternalLink, 14.0, move || {
+            .child(icon(UiIcon::ExternalLink, 17.0, move || {
                 theme().muted_foreground
             })),
     )
@@ -1499,8 +1499,8 @@ fn runtime_details_card(store: AppStore, narrow: Memo<bool>) -> impl IntoElement
     let data_dir_display = store.support_dir_path().display().to_string();
     const STACK_BADGES: [&str; 6] = [
         "Rust 2024",
-        "Native Shell 0.11.1",
-        "nsh-ui 0.2.0",
+        "Native Shell 0.12.0",
+        "nsh-ui 0.3.0",
         "Kubai Icons",
         "SQLCipher",
         "Tantivy",
@@ -1780,7 +1780,7 @@ fn support_row(
                         .justify_center()
                         .rounded(px(8.0))
                         .bg(move || theme().muted)
-                        .child(icon(row_icon, 16.0, move || theme().muted_foreground)),
+                        .child(icon(row_icon, 19.0, move || theme().muted_foreground)),
                 )
                 .child(
                     view()

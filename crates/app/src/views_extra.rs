@@ -113,7 +113,7 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Sun, 18.0, move || theme().primary))
+                                .child(icon(UiIcon::Sun, 20.0, move || theme().primary))
                                 .child(
                                     text(move || t!("today.title"))
                                         .role(AccessibilityRole::Header)
@@ -500,7 +500,7 @@ pub fn reading_list_view(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::BookOpen, 18.0, move || theme().primary))
+                        .child(icon(UiIcon::BookOpen, 20.0, move || theme().primary))
                         .child(
                             text(move || t!("reading_list.title"))
                                 .role(AccessibilityRole::Header)
@@ -640,7 +640,7 @@ pub fn attachments_view(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Paperclip, 18.0, move || theme().primary))
+                                .child(icon(UiIcon::Paperclip, 20.0, move || theme().primary))
                                 .child(
                                     text(move || t!("attachments.title"))
                                         .role(AccessibilityRole::Header)
@@ -788,7 +788,7 @@ pub fn unsubscribe_view(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::MailOpen, 18.0, move || theme().primary))
+                        .child(icon(UiIcon::MailOpen, 20.0, move || theme().primary))
                         .child(
                             text(move || t!("unsubscribe.title"))
                                 .role(AccessibilityRole::Header)
@@ -936,7 +936,7 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::HelpCircle, 17.0, move || theme().primary))
+                                .child(icon(UiIcon::HelpCircle, 20.0, move || theme().primary))
                                 .child(
                                     text(move || t!("shortcuts.title"))
                                         .role(AccessibilityRole::Header)
@@ -1028,7 +1028,7 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::Folder, 16.0, move || theme().primary))
+                        .child(icon(UiIcon::Folder, 20.0, move || theme().primary))
                         .child(
                             text(move || t!("triage.move_to_title"))
                                 .role(AccessibilityRole::Header)
@@ -1143,7 +1143,7 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon(UiIcon::Clock, 16.0, move || theme().primary))
+                        .child(icon(UiIcon::Clock, 20.0, move || theme().primary))
                         .child(
                             text(move || t!("triage.snooze"))
                                 .role(AccessibilityRole::Header)

@@ -1513,7 +1513,7 @@ fn conversational_earlier_bubble(msg: &ConversationMessage, show_header: bool) -
                                                 .text_color(move || theme().muted_foreground),
                                         )
                                         .children(is_outbound.then(|| {
-                                            icon(UiIcon::Check, 12.0, move || theme().primary)
+                                            icon(UiIcon::Check, 15.0, move || theme().primary)
                                         }))
                                 },
                             ))
@@ -1586,7 +1586,7 @@ fn conversational_earlier_bubble(msg: &ConversationMessage, show_header: bool) -
                             )
                             .children(
                                 is_outbound
-                                    .then(|| icon(UiIcon::Check, 12.0, move || theme().primary)),
+                                    .then(|| icon(UiIcon::Check, 15.0, move || theme().primary)),
                             )
                             .children((!show_header).then(|| {
                                 ui_icon_button(
@@ -1765,7 +1765,7 @@ fn conversational_latest_bubble(
                                 .text_color(move || theme().muted_foreground),
                         )
                         .children(
-                            is_outbound.then(|| icon(UiIcon::Check, 12.0, move || theme().primary)),
+                            is_outbound.then(|| icon(UiIcon::Check, 15.0, move || theme().primary)),
                         )
                         .children((!show_header).then(|| {
                             ui_button(
@@ -1831,7 +1831,7 @@ fn raw_source_modal(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Code, 16.0, move || theme().primary))
+                                .child(icon(UiIcon::Code, 19.0, move || theme().primary))
                                 .child(
                                     text(move || t!("viewport.source_title"))
                                         .role(AccessibilityRole::Header)

@@ -449,7 +449,7 @@ fn collapsible_section_toggle(
                     UiIcon::ChevronRight
                 }
             },
-            14.0,
+            15.0,
             move || theme().muted_foreground,
         ))
         .child(
@@ -496,7 +496,7 @@ fn folders_section(
                 .child(
                     ui_tinted_icon_button(
                         UiIcon::Sort,
-                        16.0,
+                        17.0,
                         || sidebar_color_adaptive(SidebarColor::Blue),
                         move || {
                             Some(SharedString::from(t!(store
@@ -504,7 +504,7 @@ fn folders_section(
                                 .get()
                                 .label_key())))
                         },
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || store.sidebar_folder_sort.get() != FolderSortOrder::Manual,
                         move || store.cycle_folder_sort(),
                     )
@@ -513,10 +513,10 @@ fn folders_section(
                 .child(
                     ui_tinted_icon_button(
                         UiIcon::Plus,
-                        16.0,
+                        17.0,
                         || sidebar_color_adaptive(SidebarColor::Cyan),
                         move || Some(SharedString::from(t!("nav.new_folder"))),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         move || show_new_folder.get(),
                         move || {
                             if !store.sidebar_folders_expanded.get_untracked() {
@@ -811,7 +811,7 @@ fn folders_section(
                             .gap_1p5()
                             .rounded(px(6.0))
                             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.45)))
-                            .child(icon(UiIcon::Eye, 13.0, move || theme().muted_foreground))
+                            .child(icon(UiIcon::Eye, 17.0, move || theme().muted_foreground))
                             .child(
                                 text(move || {
                                     t!(
@@ -868,10 +868,10 @@ fn labels_section(
         .child(
             ui_tinted_icon_button(
                 UiIcon::Plus,
-                16.0,
+                17.0,
                 || sidebar_color_adaptive(SidebarColor::Violet),
                 move || Some(SharedString::from(t!("nav.new_label"))),
-                ControlSize::Sm,
+                ControlSize::Md,
                 move || show_new_label.get(),
                 move || {
                     if !store.sidebar_labels_expanded.get_untracked() {
@@ -1094,7 +1094,7 @@ fn labels_section(
                             .gap_1p5()
                             .rounded(px(6.0))
                             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.45)))
-                            .child(icon(UiIcon::Eye, 13.0, move || theme().muted_foreground))
+                            .child(icon(UiIcon::Eye, 17.0, move || theme().muted_foreground))
                             .child(
                                 text(move || {
                                     t!(
@@ -1150,10 +1150,10 @@ fn aliases_section(
         .child(
             ui_tinted_icon_button(
                 UiIcon::Plus,
-                16.0,
+                17.0,
                 || sidebar_color_adaptive(SidebarColor::Emerald),
                 move || Some(SharedString::from(t!("nav.new_alias"))),
-                ControlSize::Sm,
+                ControlSize::Md,
                 move || show_new_alias.get(),
                 move || {
                     if !store.sidebar_aliases_expanded.get_untracked() {
@@ -1331,7 +1331,7 @@ fn aliases_section(
                             .gap_1p5()
                             .rounded(px(6.0))
                             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.45)))
-                            .child(icon(UiIcon::Eye, 13.0, move || theme().muted_foreground))
+                            .child(icon(UiIcon::Eye, 17.0, move || theme().muted_foreground))
                             .child(
                                 text(move || {
                                     t!(
@@ -1358,7 +1358,7 @@ fn hidden_sections_restore_menu(store: AppStore) -> impl IntoElement {
         .gap_1p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.55)))
-        .child(icon(UiIcon::Eye, 14.0, move || theme().muted_foreground))
+        .child(icon(UiIcon::Eye, 17.0, move || theme().muted_foreground))
         .child(
             text(move || t!("nav.show_hidden_sections"))
                 .text_xs()

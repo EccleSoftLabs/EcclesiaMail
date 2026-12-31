@@ -566,7 +566,7 @@
   "about.meta_version": "Version",
   "about.meta_platform": "Platform",
   "about.meta_engine": "UI Engine",
-  "about.meta_engine_value": "Native Shell 0.11.1 + nsh-ui 0.2.0",
+  "about.meta_engine_value": "Native Shell 0.12.0 + nsh-ui 0.3.0",
   "about.meta_icons": "Interface icons",
   "about.meta_channel": "Update channel",
   "about.meta_license": "License",

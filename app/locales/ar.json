@@ -566,7 +566,7 @@
   "about.meta_version": "الإصدار",
   "about.meta_platform": "المنصة",
   "about.meta_engine": "محرك الواجهة",
-  "about.meta_engine_value": "Native Shell 0.11.1 + nsh-ui 0.2.0",
+  "about.meta_engine_value": "Native Shell 0.12.0 + nsh-ui 0.3.0",
   "about.meta_icons": "أيقونات الواجهة",
   "about.meta_channel": "قناة التحديثات",
   "about.meta_license": "الترخيص",

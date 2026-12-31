@@ -126,7 +126,7 @@ pub fn attachment_strip(store: AppStore, attachments: &[AttachmentPart]) -> View
                 .bg(move || theme().card)
                 .border_1()
                 .border_color(move || theme().border)
-                .child(icon(UiIcon::Paperclip, 14.0, move || {
+                .child(icon(UiIcon::Paperclip, 17.0, move || {
                     theme().muted_foreground
                 }))
                 .child(
@@ -215,7 +215,7 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(UiIcon::Paperclip, 16.0, move || theme().primary))
+                                .child(icon(UiIcon::Paperclip, 19.0, move || theme().primary))
                                 .child(
                                     text(move || {
                                         store

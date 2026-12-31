@@ -78,7 +78,7 @@ pub fn shield_banner_view(
                 .gap_2p5()
                 .rounded(px(8.0))
                 .bg(move || theme().destructive)
-                .child(icon(UiIcon::AlertTriangle, 16.0, destructive_foreground))
+                .child(icon(UiIcon::AlertTriangle, 19.0, destructive_foreground))
                 .child(
                     view()
                         .flex_1()
