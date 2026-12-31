@@ -2919,7 +2919,8 @@ impl AppStore {
         let vault_dir = support_dir.join("vault");
         let _restored =
             VaultKeyMaterial::restore_from_recovery_key(&vault_dir, recovery_key.trim(), true)?;
-        let (backend, settings, _) = VaultBackend::open_at_dir_with_report(support_dir, true)?;
+        let (backend, settings, _) =
+            VaultBackend::open_at_dir_with_report(support_dir, true, false)?;
 
         let accounts = backend.pool.list_accounts().unwrap_or_default();
         let restored_outbox = load_pending_outbox_from_pool(&backend.pool);
