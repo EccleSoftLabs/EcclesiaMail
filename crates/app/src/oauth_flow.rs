@@ -93,7 +93,7 @@ impl OAuthProviderPreset {
 
 /// Sealed OAuth2 token bundle persisted inside `AccountConnectionProfile` (zeroized on drop and
 /// redacted from `Debug` output).
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OAuthTokenSet {
     /// Active OAuth2 bearer access token.
     pub access_token: String,

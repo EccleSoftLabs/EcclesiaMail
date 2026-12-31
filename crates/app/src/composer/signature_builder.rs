@@ -507,7 +507,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                                     .accessibility_label(Some(SharedString::from(t!(
                                         "signature.builder_title"
                                     ))))
-                                    .bubble_menu(Some(slot(rich_bubble_menu(bubble_ed, rev))))
+                                    .bubble_menu(rich_bubble_menu(bubble_ed, rev))
                                     .on_change(move |_| {
                                         let html = on_chg_ed.to_html();
                                         html_source_input.set(html.clone());

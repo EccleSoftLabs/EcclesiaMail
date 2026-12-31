@@ -672,7 +672,7 @@ async fn ensure_fresh_oauth_token(
     let now_ms = Utc::now().timestamp_millis();
     if !tok.is_expired_or_soon(now_ms) {
         if profile.secret.is_empty() && !tok.access_token.is_empty() {
-            profile.secret = tok.access_token;
+            profile.secret = tok.access_token.clone();
         }
         return Ok(None);
     }

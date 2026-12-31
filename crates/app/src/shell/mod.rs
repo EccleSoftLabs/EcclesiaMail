@@ -346,9 +346,9 @@ fn popout_reader_windows_host(store: AppStore) -> impl IntoElement {
                             let tid_render = tid_body.clone();
                             let conv = store.conversation_messages(&tid_render);
                             let title_text = spec.title.clone();
-                            let always = nsh_core::keymap::KeyOptions {
+                            let always = KeyOptions {
                                 when: nsh_core::keymap::When::Always,
-                                ..nsh_core::keymap::KeyOptions::default()
+                                ..KeyOptions::default()
                             };
                             on_key_with("mod+f", always, move |_| {
                                 find_state.update(FindInMessageState::open);

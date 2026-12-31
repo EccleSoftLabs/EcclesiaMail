@@ -329,7 +329,7 @@ impl DavProviderPreset {
 /// Authentication credentials for a CalDAV/CardDAV endpoint.
 ///
 /// Secrets are redacted from [`fmt::Debug`] and zeroized in memory on drop.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DavAuth {
     /// HTTP Basic authentication (`Authorization: Basic ...`).
@@ -387,7 +387,7 @@ impl Drop for DavAuth {
 }
 
 /// Complete configuration for synchronizing one CalDAV/CardDAV account.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DavAccountConfig {
     /// Selected provider preset controlling URL templates and defaults.
     pub preset: DavProviderPreset,

@@ -67,7 +67,8 @@ pub fn App() -> impl IntoElement {
     if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
         set_quit_mode(QuitMode::LastWindowClosed);
         on_last_window_closed(quit);
-        let main_closed = Cell::new(false);
+        let main_closed = std::rc::Rc::new(Cell::new(false));
+        let main_closed_press = std::rc::Rc::clone(&main_closed);
         let saved_placement = store.saved_window_placement();
         let initial_size = saved_placement
             .as_ref()
@@ -93,7 +94,7 @@ pub fn App() -> impl IntoElement {
             .on_close_press(move |_| {
                 if store.close_to_tray.get_untracked()
                     && !ecclesiamail_platform::notifications::hide_main_window_to_tray()
-                    && !main_closed.replace(true)
+                    && !main_closed_press.replace(true)
                 {
                     quit();
                 }

@@ -942,9 +942,7 @@ fn composer_surface(
                                         "composer.title"
                                     ))))
                                     .auto_correct(true)
-                                    .bubble_menu(Some(slot(rich_bubble_menu(
-                                        bubble_ed, rich_rev,
-                                    ))))
+                                    .bubble_menu(rich_bubble_menu(bubble_ed, rich_rev))
                                     .on_change(move |_| {
                                         store.draft_html.set(chg_ed.to_html());
                                         store.draft_body.set(chg_ed.to_plain_text());
