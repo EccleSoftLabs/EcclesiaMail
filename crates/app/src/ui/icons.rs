@@ -1033,7 +1033,7 @@ pub fn icon_in_pack_custom(
             line_icon()
                 .icon(kind.kubai_line())
                 .size(size_pt)
-                .stroke_width(move || if !dark() { 2.3 } else { 1.85 })
+                .stroke_width(move || if !dark() { 2.3_f32 } else { 1.85_f32 })
                 .variant(variant)
                 .semantic_badge(true)
                 .color(move || Some(color(resolved())))

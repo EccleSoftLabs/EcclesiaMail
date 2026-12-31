@@ -136,7 +136,7 @@ pub fn ui_window_controls(show_divider: bool) -> View {
                     .items_center()
                     .justify_center()
                     .window_control(WindowControl::Minimize)
-                    .accessibility_label(SharedString::from("Minimize"))
+                    .label(SharedString::from("Minimize"))
                     .tooltip(ui_tooltip(SharedString::from("Minimize")))
                     .hover(|s| s.bg(move || theme().accent))
                     .active(|s| s.bg(move || theme().accent.opacity(0.8)))
@@ -152,7 +152,7 @@ pub fn ui_window_controls(show_divider: bool) -> View {
                     .items_center()
                     .justify_center()
                     .window_control(WindowControl::Maximize)
-                    .accessibility_label(move || {
+                    .label(move || {
                         SharedString::from(if is_maximized.get() {
                             "Restore"
                         } else {
@@ -186,7 +186,7 @@ pub fn ui_window_controls(show_divider: bool) -> View {
                     .items_center()
                     .justify_center()
                     .window_control(WindowControl::Close)
-                    .accessibility_label(SharedString::from("Close"))
+                    .label(SharedString::from("Close"))
                     .tooltip(ui_tooltip(SharedString::from("Close")))
                     .hover(|s| s.bg(move || theme().destructive.opacity(0.18)))
                     .active(|s| s.bg(move || theme().destructive.opacity(0.28)))
