@@ -1,8 +1,8 @@
 {
   "name": "EcclesiaMail",
   "id": "com.ecclesiamail.app",
-  "version": "0.7.0",
-  "build": 9,
+  "version": "0.8.0",
+  "build": 10,
   "appearance": "system",
   "rust": "../crates/app",
   "root": "App",
