@@ -838,6 +838,31 @@ impl VaultPool {
         Ok(deleted > 0)
     }
 
+    /// Removes only the single `(message_id, mailbox_id)` link without deleting the message or
+    /// its links in other mailboxes (used when purging Trash/Spam on multi-label threads).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn ui_unlink_message_from_mailbox(
+        &self,
+        message_id: &MessageId,
+        mailbox_id: &MailboxId,
+    ) -> Result<bool, StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM message_mailboxes WHERE message_id = ?1 AND mailbox_id = ?2",
+            params![message_id.as_str(), mailbox_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     /// Fetches and decrypts a single [`MessageRecord`] by its local [`MessageId`].
     ///
     /// # Errors
@@ -2432,17 +2457,47 @@ fn upsert_message_tx(
         ],
     )?;
 
-    // Deduplicate by (account_id, canonical_msg_id): reuse existing row ID when a multi-label
-    // message (for example Gmail / JMAP) is observed in another folder or label.
-    let existing_id: Option<String> = tx
+    // Deduplicate by (account_id, canonical_msg_id) ONLY when content matches (for example a
+    // multi-label Gmail/JMAP message appearing in Inbox and All Mail). If a different message
+    // arrives claiming the same sender-supplied Message-ID with a distinct raw blob hash, NEVER
+    // overwrite the original message: store it under a hash-disambiguated canonical key instead.
+    let existing_row: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
+            "SELECT id, raw_blob_hash FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
             params![msg.account_id.as_str(), msg.canonical_msg_id.as_str()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
 
-    let effective_id = existing_id.unwrap_or_else(|| msg.id.as_str().to_owned());
+    let (effective_id, effective_canonical_msg_id) =
+        match (existing_row, msg.raw_blob_hash.as_ref()) {
+            (Some((existing_id, Some(existing_hash))), Some(new_hash))
+                if existing_hash != new_hash.as_str() =>
+            {
+                let suffix = &new_hash.as_str()[..new_hash.as_str().len().min(16)];
+                let disambiguated = format!("{}#sha256:{suffix}", msg.canonical_msg_id.as_str());
+                let disamb_existing: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
+                        params![msg.account_id.as_str(), &disambiguated],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let id = disamb_existing.unwrap_or_else(|| {
+                    if msg.id.as_str() == existing_id {
+                        format!("{}-{}", msg.id.as_str(), suffix)
+                    } else {
+                        msg.id.as_str().to_owned()
+                    }
+                });
+                (id, disambiguated)
+            }
+            (Some((existing_id, _)), _) => (existing_id, msg.canonical_msg_id.as_str().to_owned()),
+            (None, _) => (
+                msg.id.as_str().to_owned(),
+                msg.canonical_msg_id.as_str().to_owned(),
+            ),
+        };
 
     let subject_enc = seal_string(
         vault_key,
@@ -2524,13 +2579,10 @@ fn upsert_message_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                  ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(account_id, canonical_msg_id) DO UPDATE SET
-            thread_id = excluded.thread_id,
-            subject_enc = excluded.subject_enc,
-            snippet_enc = excluded.snippet_enc,
-            body_plain_enc = COALESCE(excluded.body_plain_enc, messages.body_plain_enc),
-            body_html_enc = COALESCE(excluded.body_html_enc, messages.body_html_enc),
-            raw_blob_hash = COALESCE(excluded.raw_blob_hash, messages.raw_blob_hash),
-            size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE messages.size_bytes END,
+            body_plain_enc = COALESCE(messages.body_plain_enc, excluded.body_plain_enc),
+            body_html_enc = COALESCE(messages.body_html_enc, excluded.body_html_enc),
+            raw_blob_hash = COALESCE(messages.raw_blob_hash, excluded.raw_blob_hash),
+            size_bytes = CASE WHEN messages.size_bytes > 0 THEN messages.size_bytes ELSE excluded.size_bytes END,
             flags = excluded.flags,
             stream_category = excluded.stream_category,
             sender_decision = excluded.sender_decision",
@@ -2538,7 +2590,7 @@ fn upsert_message_tx(
             &effective_id,
             msg.account_id.as_str(),
             msg.thread_id.as_str(),
-            msg.canonical_msg_id.as_str(),
+            &effective_canonical_msg_id,
             subject_enc,
             from_enc,
             to_enc,
@@ -3121,5 +3173,108 @@ mod tests {
                 "gate must return to idle after all overlapping UI writers exit"
             );
         }
+    }
+
+    #[test]
+    fn forged_duplicate_message_id_never_overwrites_original_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vault.db");
+        let key = SecretKeyBytes::from_bytes([0x42u8; 32]);
+        let pool = VaultPool::open(&db_path, key).expect("open vault");
+
+        let acct = AccountRecord {
+            id: AccountId::new("acc-1"),
+            display_name: "Alice".to_owned(),
+            email: "alice@example.org".to_owned(),
+            provider: ProviderKind::Imap,
+            is_default: true,
+            created_at_ms: 1,
+        };
+        pool.upsert_account(&acct, None).expect("upsert account");
+        let inbox = MailboxRecord {
+            id: MailboxId::new("mb-inbox"),
+            account_id: acct.id.clone(),
+            name: "Inbox".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            role: MailboxRole::Inbox,
+            uid_validity: Some(1),
+            highest_mod_seq: Some(1),
+            total_count: 0,
+            unread_count: 0,
+        };
+        pool.upsert_mailbox(&inbox).expect("upsert mailbox");
+
+        let orig = MessageRecord {
+            id: MessageId::new("msg-orig"),
+            account_id: acct.id.clone(),
+            thread_id: ThreadId::new("thread-inv"),
+            canonical_msg_id: CanonicalMessageId::new("invoice-42@vendor.example"),
+            subject: "Invoice #42".to_owned(),
+            from: EmailAddress::bare("billing@vendor.example"),
+            to: vec![EmailAddress::bare("alice@example.org")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
+            date_ms: 1_700_000_000_000,
+            received_ms: 1_700_000_000_000,
+            snippet: "ORIGINAL".to_owned(),
+            body_plain: Some("ORIGINAL AMOUNT $100".to_owned()),
+            body_html: None,
+            raw_blob_hash: Some(BlobHash::new("a".repeat(64))),
+            size_bytes: 120,
+            flags: MessageFlags::empty(),
+            stream_category: StreamCategory::All,
+            sender_decision: SenderDecision::Allowed,
+            attachments: Vec::new(),
+        };
+        let id1 = pool
+            .upsert_message_with_labels(
+                &orig,
+                &[MailboxLink {
+                    message_id: orig.id.clone(),
+                    mailbox_id: inbox.id.clone(),
+                    remote_uid: Some(1),
+                    mod_seq: None,
+                }],
+            )
+            .expect("insert original");
+
+        let mut forged = orig.clone();
+        forged.id = MessageId::new("msg-forged");
+        forged.snippet = "REPLACED".to_owned();
+        forged.body_plain = Some("REPLACED AMOUNT $99999".to_owned());
+        forged.raw_blob_hash = Some(BlobHash::new("b".repeat(64)));
+        let id2 = pool
+            .upsert_message_with_labels(
+                &forged,
+                &[MailboxLink {
+                    message_id: forged.id.clone(),
+                    mailbox_id: inbox.id.clone(),
+                    remote_uid: Some(2),
+                    mod_seq: None,
+                }],
+            )
+            .expect("insert forged");
+
+        assert_ne!(id1, id2, "forged message must get a distinct local ID");
+        let stored_orig = pool
+            .get_message(&id1)
+            .expect("load orig")
+            .expect("orig exists");
+        assert_eq!(
+            stored_orig.body_plain.as_deref(),
+            Some("ORIGINAL AMOUNT $100"),
+            "original message content must never be overwritten"
+        );
+        let stored_forged = pool
+            .get_message(&id2)
+            .expect("load forged")
+            .expect("forged exists");
+        assert_eq!(
+            stored_forged.body_plain.as_deref(),
+            Some("REPLACED AMOUNT $99999")
+        );
     }
 }

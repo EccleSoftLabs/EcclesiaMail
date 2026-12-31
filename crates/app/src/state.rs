@@ -112,6 +112,7 @@ const SETTING_OWN_PQC_KEYPAIR_KEY: &str = "crypto.own_pqc_keypair.v1";
 const SETTING_RECIPIENT_PQC_KEYS_KEY: &str = "crypto.recipient_pqc_keys.v1";
 const SETTING_SYNC_CURSORS_KEY: &str = "sync.cursors.v1";
 const SETTING_TRUSTED_OPENPGP_KEYS_KEY: &str = "crypto.trusted_openpgp.v1";
+const SETTING_DAV_CONFIGS_KEY: &str = "workspace.dav_configs.v1";
 
 const SAMPLE_THREAD_IDS: [&str; 5] = [
     "thread-welcome",
@@ -2469,6 +2470,11 @@ impl AppStore {
             })
             .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
             .unwrap_or_default();
+        let mut persisted_dav_configs: Vec<DavAccountConfig> = backend_rc
+            .as_ref()
+            .and_then(|b| b.pool.get_setting(SETTING_DAV_CONFIGS_KEY).ok().flatten())
+            .and_then(|bytes| serde_json::from_slice::<Vec<DavAccountConfig>>(&bytes).ok())
+            .unwrap_or_default();
 
         let cues = StudioCues::new();
         cues.set_enabled(loaded_settings.cues_enabled);
@@ -2532,7 +2538,28 @@ impl AppStore {
             .map(|(k, &v)| (ThreadId::new(k.clone()), v))
             .collect();
         let initial_html_signatures = loaded_settings.html_signatures.clone();
-        let initial_dav_configs = loaded_settings.dav_configs.clone();
+        let mut loaded_settings = loaded_settings;
+        // One-time migration: move any legacy plaintext DAV credentials out of `settings.toml`
+        // into AEAD-encrypted `VaultPool` and immediately scrub `settings.toml` on disk.
+        if !loaded_settings.dav_configs.is_empty() {
+            for legacy in loaded_settings.dav_configs.drain(..) {
+                if !persisted_dav_configs.iter().any(|existing| {
+                    existing.preset == legacy.preset
+                        && existing.username.eq_ignore_ascii_case(&legacy.username)
+                }) {
+                    persisted_dav_configs.push(legacy);
+                }
+            }
+            if let Some(b) = backend_rc.as_ref() {
+                if let Ok(bytes) = serde_json::to_vec(&persisted_dav_configs) {
+                    let _ = b.pool.set_setting(SETTING_DAV_CONFIGS_KEY, &bytes);
+                }
+                if data_dir().is_some() {
+                    let _ = loaded_settings.save_to_dir(&b.support_dir);
+                }
+            }
+        }
+        let initial_dav_configs = persisted_dav_configs;
         let initial_close_to_tray = loaded_settings.close_to_tray;
         let initial_pinned_threads: BTreeSet<ThreadId> = loaded_settings
             .pinned_threads
@@ -2559,7 +2586,6 @@ impl AppStore {
         let initial_app_icon = loaded_settings.app_icon;
         let initial_ui_icon_pack = loaded_settings.ui_icon_pack;
         let initial_sync_shell_icon_shortcuts = loaded_settings.sync_shell_icon_shortcuts;
-        let mut loaded_settings = loaded_settings;
         if data_dir().is_some()
             && backend_rc
                 .as_ref()
@@ -2575,6 +2601,13 @@ impl AppStore {
         let initial_window_width = loaded_settings
             .window_placement
             .map_or(1280.0_f32, |p| p.bounds.size.width.0.clamp(360.0, 3840.0));
+
+        let initial_draft_from = accounts
+            .iter()
+            .find(|a| a.provider != ProviderKind::LocalOnly)
+            .or_else(|| accounts.first())
+            .map(|a| a.email.clone())
+            .unwrap_or_else(|| "me@ecclesiamail.local".to_owned());
 
         let store = Self {
             root_owner,
@@ -2614,7 +2647,7 @@ impl AppStore {
             raw_source_open: signal(false),
             dossier_open: signal(false),
             composer_open: signal(false),
-            draft_from: signal("me@ecclesiamail.local".to_owned()),
+            draft_from: signal(initial_draft_from),
             draft_to: signal(String::new()),
             draft_cc: signal(String::new()),
             draft_bcc: signal(String::new()),
@@ -3292,13 +3325,38 @@ impl AppStore {
             return;
         };
 
-        // Resolve the target account: match sender email first, then explicit account_id, then
-        // first connected external account if any.
+        // Resolve the target account strictly: when external accounts exist, the From address
+        // must belong to a connected external account (or one of its configured aliases), never
+        // silently falling through to a local-only fake "Message sent" confirmation.
+        let has_external = self.has_connected_external_account();
+        let alias_matches = self.sidebar_aliases.with_untracked(|aliases| {
+            aliases
+                .iter()
+                .any(|al| al.address.eq_ignore_ascii_case(item.from.as_ref()))
+        });
         let resolved_account = self.accounts.with_untracked(|accs| {
             accs.iter()
                 .find(|a| a.email.eq_ignore_ascii_case(item.from.as_ref()))
-                .or_else(|| accs.iter().find(|a| a.id == item.account_id))
-                .or_else(|| accs.iter().find(|a| a.provider != ProviderKind::LocalOnly))
+                .or_else(|| {
+                    if alias_matches {
+                        accs.iter()
+                            .find(|a| {
+                                a.id == item.account_id && a.provider != ProviderKind::LocalOnly
+                            })
+                            .or_else(|| accs.iter().find(|a| a.provider != ProviderKind::LocalOnly))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if !item.from.ends_with("@ecclesiamail.local") {
+                        accs.iter().find(|a| {
+                            a.id == item.account_id && a.provider != ProviderKind::LocalOnly
+                        })
+                    } else {
+                        None
+                    }
+                })
                 .cloned()
         });
 
@@ -3316,6 +3374,17 @@ impl AppStore {
                 );
                 (acct, profile)
             });
+
+        if has_external && external_dispatch.is_none() {
+            self.mark_outbox_item_failed(
+                mutation_id,
+                format!(
+                    "No connected mail account matches From address '{}'. Pick one of your connected accounts and retry.",
+                    item.from
+                ),
+            );
+            return;
+        }
 
         if let Some((acct, profile)) = external_dispatch {
             // Mark item as actively transmitting before launching background network I/O.
@@ -3337,11 +3406,9 @@ impl AppStore {
             let mut recipients = parse_proto_addrs(&item.to);
             recipients.extend(parse_proto_addrs(&item.cc));
             recipients.extend(parse_proto_addrs(&item.bcc));
+            let sender_name = derive_sender_display_name(Some(&acct), &acct.email);
             let outbound = OutboundMessage {
-                from: ecclesiamail_protocols::EmailAddress::new(
-                    acct.email.clone(),
-                    Some(acct.display_name.clone()),
-                ),
+                from: ecclesiamail_protocols::EmailAddress::new(acct.email.clone(), sender_name),
                 recipients,
                 message_id: format!("<{}@ecclesiamail.org>", item.mutation_id.as_str()),
                 subject: item.subject.to_string(),
@@ -3383,9 +3450,14 @@ impl AppStore {
                 });
                 return;
             }
+            self.mark_outbox_item_failed(
+                mutation_id,
+                "Could not start background mail transport. Message kept in Outbox.".to_owned(),
+            );
+            return;
         }
 
-        // Local-only vault fallback (no external mail account connected).
+        // Local-only vault fallback (only reachable when zero external accounts are connected).
         self.finalize_sent_outbox_item(mutation_id, false);
     }
 
@@ -3451,6 +3523,13 @@ impl AppStore {
                 .map(EmailAddress::bare)
                 .collect()
         };
+        let sender_display = self.accounts.with_untracked(|accs| {
+            let matched = accs
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(item.from.as_ref()))
+                .or_else(|| accs.iter().find(|a| a.id == item.account_id));
+            derive_sender_display_name(matched, item.from.as_ref())
+        });
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return;
@@ -3467,7 +3546,7 @@ impl AppStore {
                     msg_id.as_str()
                 )),
                 subject: item.subject.to_string(),
-                from: EmailAddress::new(Some(t!("seed.account_name")), item.from.to_string()),
+                from: EmailAddress::new(sender_display.clone(), item.from.to_string()),
                 to: parse_addrs(&item.to),
                 cc: parse_addrs(&item.cc),
                 bcc: parse_addrs(&item.bcc),
@@ -3510,14 +3589,10 @@ impl AppStore {
             .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
         self.sync_active_undo_banner();
         self.reload_threads();
-        let toast_msg = if delivered_remotely || !self.has_connected_external_account() {
-            if delivered_remotely {
-                t!("composer.sent_toast")
-            } else {
-                t!("composer.local_sent_toast")
-            }
-        } else {
+        let toast_msg = if delivered_remotely {
             t!("composer.sent_toast")
+        } else {
+            t!("composer.local_sent_toast")
         };
         self.toasts.push(toast_msg, Duration::from_secs(3));
     }
@@ -3687,13 +3762,7 @@ impl AppStore {
                                 if let Some(new_oauth) = &outcome.updated_oauth_tokens {
                                     store.persist_oauth_tokens(&outcome.account_id, new_oauth);
                                 }
-                                if !outcome.updated_cursors.is_empty() {
-                                    store.sync_cursors.with(|cur_store| {
-                                        for cur in &outcome.updated_cursors {
-                                            cur_store.put_cursor(&outcome.account_id, cur.clone());
-                                        }
-                                    });
-                                }
+                                store.apply_sync_outcome_to_cursors(&outcome);
                                 for folder in &outcome.discovered_folders {
                                     store.ensure_custom_folder_exists(folder);
                                 }
@@ -3751,6 +3820,23 @@ impl AppStore {
         });
         self.persist_sync_cursors();
         self.check_mail();
+    }
+
+    fn apply_sync_outcome_to_cursors(&self, outcome: &SyncAccountOutcome) {
+        self.sync_cursors.with(|cur_store| {
+            for (mb_id, remote_id) in &outcome.fetched_remote_ids {
+                cur_store.record_fetched_remote_id(&outcome.account_id, mb_id, remote_id.clone());
+            }
+            for cur in &outcome.updated_cursors {
+                cur_store.put_cursor(&outcome.account_id, cur.clone());
+            }
+            for mb_id in &outcome.completed_mailboxes {
+                cur_store.clear_fetched_remote_ids(&outcome.account_id, mb_id);
+            }
+            if let Some(ledger) = &outcome.updated_pop3_ledger {
+                cur_store.put_pop3_ledger(&outcome.account_id, ledger.clone());
+            }
+        });
     }
 
     fn persist_sync_cursors(&self) {
@@ -5632,7 +5718,6 @@ impl AppStore {
             self.threads
                 .with_untracked(|rows| rows.iter().find(|r| r.thread_id == id).cloned())
         });
-        let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
         let latest_msg_and_mime = selected_row.as_ref().and_then(|row| {
             self.backend.with(|opt| {
                 let b = opt.as_ref()?;
@@ -5652,6 +5737,17 @@ impl AppStore {
                 Some((latest, rendered))
             })
         });
+        let preferred_acct_id = match mode {
+            ComposerOpenMode::Reply | ComposerOpenMode::ReplyAll | ComposerOpenMode::Forward => {
+                latest_msg_and_mime
+                    .as_ref()
+                    .map(|(latest, _)| latest.account_id.clone())
+            }
+            ComposerOpenMode::New => None,
+        };
+        let (_, resolved_from_email, _) =
+            self.resolve_sender_for_account(preferred_acct_id.as_ref());
+        let self_email = resolved_from_email.to_ascii_lowercase();
 
         let full_original_body = latest_msg_and_mime
             .as_ref()
@@ -5672,6 +5768,7 @@ impl AppStore {
             .unwrap_or_default();
 
         batch(|| {
+            self.draft_from.set(resolved_from_email.clone());
             self.draft_in_reply_to.set(None);
             self.draft_references.set(Vec::new());
             self.draft_attachments.set(Vec::new());
@@ -5687,6 +5784,39 @@ impl AppStore {
                 }
                 ComposerOpenMode::Reply | ComposerOpenMode::ReplyAll => {
                     if let Some(row) = selected_row {
+                        // Honor RFC 5322 `Reply-To` header when present before falling back to `From`.
+                        let reply_targets: Vec<String> = latest_msg_and_mime
+                            .as_ref()
+                            .and_then(|(latest, rendered)| {
+                                if !latest.reply_to.is_empty() {
+                                    Some(
+                                        latest
+                                            .reply_to
+                                            .iter()
+                                            .map(|a| a.address.trim().to_owned())
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>(),
+                                    )
+                                } else {
+                                    rendered.as_ref().and_then(|r| {
+                                        (!r.mime.reply_to.is_empty()).then(|| {
+                                            r.mime
+                                                .reply_to
+                                                .iter()
+                                                .map(|a| a.address.trim().to_owned())
+                                                .filter(|s| !s.is_empty())
+                                                .collect::<Vec<_>>()
+                                        })
+                                    })
+                                }
+                            })
+                            .filter(|list| !list.is_empty())
+                            .unwrap_or_else(|| vec![row.sender_email.to_string()]);
+                        let reply_targets_lower: BTreeSet<String> = reply_targets
+                            .iter()
+                            .map(|a| a.to_ascii_lowercase())
+                            .collect();
+
                         let mut cc_list = Vec::new();
                         if mode == ComposerOpenMode::ReplyAll
                             && let Some((latest, _)) = &latest_msg_and_mime
@@ -5695,6 +5825,7 @@ impl AppStore {
                                 let lower = addr.address.to_ascii_lowercase();
                                 if lower != self_email
                                     && lower != row.sender_email.to_ascii_lowercase()
+                                    && !reply_targets_lower.contains(&lower)
                                     && !cc_list.contains(&addr.address)
                                 {
                                     cc_list.push(addr.address.clone());
@@ -5739,7 +5870,7 @@ impl AppStore {
                                 row.sender_name
                             )
                         };
-                        self.draft_to.set(row.sender_email.to_string());
+                        self.draft_to.set(reply_targets.join(", "));
                         self.draft_cc.set(cc_list.join(", "));
                         self.draft_bcc.set(String::new());
                         self.draft_subject.set(subj);
@@ -6138,15 +6269,21 @@ impl AppStore {
     /// Returns a human-readable error if the draft is already sealed or encryption fails.
     pub fn seal_draft_with_passphrase(&self) -> Result<String, String> {
         let body = self.draft_body.get_untracked();
+        let html = self.draft_html.get_untracked();
         if body.contains("-----BEGIN ECCLESIAMAIL PROTECTED MESSAGE-----")
             && let Some(existing) = self.draft_protected_passphrase.get_untracked()
         {
+            if !html.is_empty() {
+                self.draft_html.set(String::new());
+            }
             return Ok(existing.to_string());
         }
-        let plaintext = if body.trim().is_empty() {
-            "Protected message".to_owned()
-        } else {
+        let plaintext = if !body.trim().is_empty() {
             body
+        } else if !html.trim().is_empty() {
+            html_to_clean_plain_text(&html)
+        } else {
+            "Protected message".to_owned()
         };
         let passphrase = generate_message_passphrase();
         let armored = seal_passphrase_message(plaintext.as_bytes(), passphrase.as_str())
@@ -6159,6 +6296,8 @@ impl AppStore {
         let pass_str = passphrase.as_str().to_owned();
         batch(|| {
             self.draft_body.set(sealed_body);
+            // Clear the rich HTML mirror so zero unencrypted plaintext can ever leak into `text/html`.
+            self.draft_html.set(String::new());
             self.draft_protected_passphrase
                 .set(Some(SharedString::from(pass_str.clone())));
         });
@@ -6246,8 +6385,16 @@ impl AppStore {
         } else {
             raw_plain
         };
-        let body = format!("{base_plain}{sig_plain}");
-        let body_html = if !raw_html.trim().is_empty() || sig_html_opt.is_some() {
+        let is_armored_protected = base_plain.contains("-----BEGIN ECCLESIAMAIL ");
+        let body = if is_armored_protected {
+            base_plain.clone()
+        } else {
+            format!("{base_plain}{sig_plain}")
+        };
+        let body_html = if is_armored_protected {
+            // Never emit a parallel HTML body for passphrase-protected or PQC-armored messages.
+            None
+        } else if !raw_html.trim().is_empty() || sig_html_opt.is_some() {
             let frag = if raw_html.trim().is_empty() {
                 plain_text_to_html_fragment(&base_plain)
             } else {
@@ -6257,13 +6404,15 @@ impl AppStore {
         } else {
             None
         };
-        let mut extra_headers = Vec::new();
-        if let Some(sched) = self.draft_send_later.get_untracked() {
-            extra_headers.push(("X-EcclesiaMail-Schedule".to_owned(), sched.to_string()));
-        }
+        let sender_display = self.accounts.with_untracked(|accs| {
+            let matched = accs
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&from_addr));
+            derive_sender_display_name(matched, &from_addr)
+        });
 
         ComposedDraft {
-            from: EmailAddress::new(Some(t!("seed.account_name")), from_addr),
+            from: EmailAddress::new(sender_display, from_addr),
             to: to_list,
             cc: cc_list,
             bcc: bcc_list,
@@ -6275,7 +6424,7 @@ impl AppStore {
             references: self.draft_references.get_untracked(),
             attachments: self.draft_attachments.get_untracked(),
             timestamp_utc: Some(Utc::now()),
-            extra_headers,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -6286,7 +6435,18 @@ impl AppStore {
     /// Returns [`LintError`] if sender/recipient addresses are missing or malformed, or if header
     /// fields contain disallowed line breaks or control characters.
     pub fn queue_current_draft_with_undo(&self) -> Result<(), LintError> {
-        let mut draft = self.current_composed_draft();
+        let draft = self.current_composed_draft();
+        let scheduled_label = self.draft_send_later.get_untracked();
+        self.queue_composed_draft_with_undo(draft, None, scheduled_label, true)
+    }
+
+    fn queue_composed_draft_with_undo(
+        &self,
+        mut draft: ComposedDraft,
+        target_account_id: Option<AccountId>,
+        scheduled_label: Option<SharedString>,
+        clear_composer_after: bool,
+    ) -> Result<(), LintError> {
         // If every recipient has a verified stored ML-KEM-1024 + X25519 public key and the body
         // is not already armored, seal the outbound body end-to-end before RFC 5322 serialization.
         let all_recipients: Vec<String> = draft
@@ -6353,7 +6513,9 @@ impl AppStore {
             }
         }
         let linted = build_and_lint_rfc5322_with_inline(&draft, &inline_parts)?;
-        if let Some(old_draft_mid) = self.draft_editing_message_id.get_untracked() {
+        if clear_composer_after
+            && let Some(old_draft_mid) = self.draft_editing_message_id.get_untracked()
+        {
             self.backend.with(|opt| {
                 if let Some(b) = opt.as_ref() {
                     let _ = b.pool.ui_delete_message_permanently(&old_draft_mid);
@@ -6383,7 +6545,6 @@ impl AppStore {
             save_to_sent_mailbox: Some("mb-sent".to_owned()),
         };
 
-        let scheduled_label = self.draft_send_later.get_untracked();
         let scheduled_at_ms = scheduled_label
             .as_deref()
             .and_then(compute_scheduled_timestamp_ms);
@@ -6418,10 +6579,17 @@ impl AppStore {
         let now_ms = Utc::now().timestamp_millis();
         let full_body = draft.body_plain.clone().unwrap_or_default();
         let from_str = draft.from.address.clone();
-        let to_str = self.draft_to.get_untracked();
-        let cc_str = self.draft_cc.get_untracked();
-        let bcc_str = self.draft_bcc.get_untracked();
-        let subj_str = self.draft_subject.get_untracked();
+        let join_addrs = |addrs: &[EmailAddress]| -> String {
+            addrs
+                .iter()
+                .map(|a| a.address.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let to_str = join_addrs(&draft.to);
+        let cc_str = join_addrs(&draft.cc);
+        let bcc_str = join_addrs(&draft.bcc);
+        let subj_str = draft.subject.clone();
 
         let envelope = PersistedOutboxEnvelope {
             from: from_str.clone(),
@@ -6437,11 +6605,21 @@ impl AppStore {
         };
         let payload_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| raw_bytes.clone());
         let lease_target_ms = scheduled_at_ms.unwrap_or(now_ms + (hold_secs as i64 * 1000));
-        let account_id = self.backend.with(|opt| {
-            opt.as_ref()
-                .map(|b| b.primary_account_id.clone())
-                .unwrap_or_else(|| AccountId::new("acc-local-sovereign"))
-        });
+        let account_id = target_account_id
+            .or_else(|| {
+                self.accounts.with_untracked(|accs| {
+                    accs.iter()
+                        .find(|a| a.email.eq_ignore_ascii_case(&from_str))
+                        .map(|a| a.id.clone())
+                })
+            })
+            .unwrap_or_else(|| {
+                self.backend.with(|opt| {
+                    opt.as_ref()
+                        .map(|b| b.primary_account_id.clone())
+                        .unwrap_or_else(|| AccountId::new("acc-local-sovereign"))
+                })
+            });
 
         self.backend.with(|opt| {
             if let Some(b) = opt.as_ref() {
@@ -6487,19 +6665,21 @@ impl AppStore {
             .with(|s| s.push(UndoAction::RecallOutbox { outbox_id }));
         batch(|| {
             self.pending_outbox.update(|items| items.push(item));
-            self.draft_to.set(String::new());
-            self.draft_cc.set(String::new());
-            self.draft_bcc.set(String::new());
-            self.draft_subject.set(String::new());
-            self.draft_body.set(String::new());
-            self.draft_html.set(String::new());
-            self.draft_editing_message_id.set(None);
-            self.draft_in_reply_to.set(None);
-            self.draft_references.set(Vec::new());
-            self.draft_attachments.set(Vec::new());
-            self.draft_send_later.set(None);
-            self.draft_protected_passphrase.set(None);
-            self.composer_open.set(false);
+            if clear_composer_after {
+                self.draft_to.set(String::new());
+                self.draft_cc.set(String::new());
+                self.draft_bcc.set(String::new());
+                self.draft_subject.set(String::new());
+                self.draft_body.set(String::new());
+                self.draft_html.set(String::new());
+                self.draft_editing_message_id.set(None);
+                self.draft_in_reply_to.set(None);
+                self.draft_references.set(Vec::new());
+                self.draft_attachments.set(Vec::new());
+                self.draft_send_later.set(None);
+                self.draft_protected_passphrase.set(None);
+                self.composer_open.set(false);
+            }
         });
         self.sync_active_undo_banner();
         self.ensure_undo_ticker_running();
@@ -6710,6 +6890,36 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.apply_theme_choice(choice));
     }
 
+    /// Returns `true` when the active appearance resolves to Dark mode (honoring explicit
+    /// `Appearance::Light` / `Appearance::Dark` or the live OS polarity for `Appearance::System`).
+    #[must_use]
+    pub fn is_dark_mode(&self) -> bool {
+        match self.theme_choice.get().appearance {
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::System => dark(),
+        }
+    }
+
+    /// Single-click Light / Dark appearance switcher that flips immediately between Light and
+    /// Dark mode, updates reactive UI icons and theme tokens on the same frame, and persists to
+    /// `settings.toml`.
+    pub fn toggle_light_dark(&self) {
+        let mut choice = self.theme_choice.get_untracked();
+        let currently_dark = match choice.appearance {
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::System => dark(),
+        };
+        choice.appearance = if currently_dark {
+            Appearance::Light
+        } else {
+            Appearance::Dark
+        };
+        self.set_theme_choice(choice);
+        self.cues.play(CueKind::Toggle);
+    }
+
     /// Switches the active interface language (`en` LTR or `ar` RTL) live and persists to disk.
     pub fn set_language(&self, lang: AppLanguage) {
         self.language.set(lang);
@@ -6912,13 +7122,7 @@ impl AppStore {
                             if let Some(new_oauth) = &outcome.updated_oauth_tokens {
                                 store.persist_oauth_tokens(&outcome.account_id, new_oauth);
                             }
-                            if !outcome.updated_cursors.is_empty() {
-                                store.sync_cursors.with(|cur_store| {
-                                    for cur in &outcome.updated_cursors {
-                                        cur_store.put_cursor(&outcome.account_id, cur.clone());
-                                    }
-                                });
-                            }
+                            store.apply_sync_outcome_to_cursors(&outcome);
                             for folder in &outcome.discovered_folders {
                                 store.ensure_custom_folder_exists(folder);
                             }
@@ -7411,7 +7615,10 @@ impl AppStore {
                 let blob_hash = b.blobs.put(raw, BlobRetention::Pinned).ok();
                 let now_ms = Utc::now().timestamp_millis();
 
-                // Deterministic canonical Message-ID prevents duplicate rows on re-import/re-sync.
+                // Scope local MessageId to (account, mailbox, server ID) or (account, raw SHA-256)
+                // so a sender-forged Message-ID can never overwrite an earlier message or collide
+                // across accounts.
+                let raw_digest_hex = hex::encode(Sha256::digest(raw));
                 let canonical_str = if !item.canonical_msg_id.trim().is_empty() {
                     item.canonical_msg_id
                         .trim()
@@ -7426,11 +7633,21 @@ impl AppStore {
                 {
                     mid_hdr.to_owned()
                 } else {
-                    let digest = Sha256::digest(raw);
-                    format!("synth:{}", hex::encode(&digest[..16]))
+                    format!("synth:{}", &raw_digest_hex[..32])
                 };
                 let canonical_id = CanonicalMessageId::new(canonical_str.clone());
-                let stable_hash = hex::encode(&Sha256::digest(canonical_str.as_bytes())[..12]);
+                let scoped_identity = if !item.remote_id.trim().is_empty() {
+                    format!(
+                        "{}::{}::{}::{}",
+                        account_id.as_str(),
+                        item.remote_mailbox_id.trim(),
+                        item.remote_id.trim(),
+                        &raw_digest_hex[..16]
+                    )
+                } else {
+                    format!("{}::raw::{raw_digest_hex}", account_id.as_str())
+                };
+                let stable_hash = hex::encode(&Sha256::digest(scoped_identity.as_bytes())[..16]);
                 let mid = MessageId::new(format!("msg-{stable_hash}"));
 
                 let parsed_date_ms = rendered
@@ -7521,6 +7738,13 @@ impl AppStore {
                     .flatten()
                     .unwrap_or(SenderDecision::Allowed);
 
+                let reply_to_addrs: Vec<EmailAddress> = rendered
+                    .mime
+                    .reply_to
+                    .iter()
+                    .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
+                    .collect();
+
                 let mut msg = MessageRecord {
                     id: mid.clone(),
                     account_id: account_id.clone(),
@@ -7535,7 +7759,7 @@ impl AppStore {
                     to: to_addrs,
                     cc: cc_addrs,
                     bcc: Vec::new(),
-                    reply_to: Vec::new(),
+                    reply_to: reply_to_addrs,
                     in_reply_to,
                     references,
                     date_ms: parsed_date_ms,
@@ -7895,9 +8119,9 @@ impl AppStore {
         })
     }
 
-    /// Sends a quick inline reply appended directly to the currently selected conversation,
-    /// persists it to `VaultPool` (`Sent` + current thread), clears `inline_reply_text`, and
-    /// triggers an Undo-Send confirmation toast.
+    /// Sends a quick inline reply appended directly to the currently selected conversation using
+    /// isolated draft state (never touching open composer signals or leaking `draft_html`),
+    /// honoring `Reply-To`, owning account identity, and real RFC 5322 `In-Reply-To`/`References`.
     pub fn send_inline_reply(&self, body: &str) {
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -7912,33 +8136,71 @@ impl AppStore {
         let Some(row) = row_opt else {
             return;
         };
-        let from_addr = self.draft_from.get_untracked();
-        let from_name = t!("seed.account_name");
+        let latest_msg = self.backend.with(|opt| {
+            let b = opt.as_ref()?;
+            let mut msgs = b.pool.get_thread_messages(&tid).ok()?;
+            msgs.sort_by_key(|m| m.date_ms);
+            msgs.pop()
+        });
+        let preferred_acct = latest_msg.as_ref().map(|m| m.account_id.clone());
+        let (owning_account_id, from_addr, from_display_opt) =
+            self.resolve_sender_for_account(preferred_acct.as_ref());
+        let from_name = from_display_opt
+            .clone()
+            .unwrap_or_else(|| t!("seed.account_name"));
         let now_ms = Utc::now().timestamp_millis();
-        let reply_subject = if row.subject.starts_with("Re:") || row.subject.starts_with("re:") {
+        let reply_subject = if row.subject.to_ascii_lowercase().starts_with("re:") {
             row.subject.to_string()
         } else {
             format!("Re: {}", row.subject)
         };
-
-        // When an external mail account is connected, route the quick inline reply through the
-        // real Undo-Send Outbox & protocol transport with proper `In-Reply-To` / `References`
-        // headers so it is actually delivered instead of only saved locally.
-        if self.has_connected_external_account() {
-            let reply_id = format!("<{}@ecclesiamail.local>", row.latest_message_id.as_str());
-            batch(|| {
-                self.draft_to.set(row.sender_email.to_string());
-                self.draft_cc.set(String::new());
-                self.draft_bcc.set(String::new());
-                self.draft_subject.set(reply_subject.clone());
-                self.draft_body.set(trimmed.to_owned());
-                self.draft_in_reply_to.set(Some(reply_id.clone()));
-                self.draft_references.set(vec![reply_id]);
-                self.draft_attachments.set(Vec::new());
-                self.draft_send_later.set(None);
-                self.inline_reply_text.set(String::new());
+        let reply_to_addrs: Vec<EmailAddress> = latest_msg
+            .as_ref()
+            .filter(|m| !m.reply_to.is_empty())
+            .map(|m| m.reply_to.clone())
+            .unwrap_or_else(|| {
+                vec![EmailAddress::new(
+                    Some(row.sender_name.to_string()),
+                    row.sender_email.to_string(),
+                )]
             });
-            let _ = self.queue_current_draft_with_undo();
+        let (in_reply_to, references) = if let Some(latest) = &latest_msg {
+            let canonical = latest.canonical_msg_id.as_str().trim_matches(['<', '>']);
+            let reply_id = format!("<{canonical}>");
+            let mut refs = latest.references.clone();
+            if !refs.iter().any(|r| r == &reply_id) {
+                refs.push(reply_id.clone());
+            }
+            (Some(reply_id), refs)
+        } else {
+            (None, Vec::new())
+        };
+
+        // When an external mail account is connected, build a completely standalone ComposedDraft
+        // and queue it without mutating any shared composer `draft_*` signals.
+        if self.has_connected_external_account() {
+            let reply_draft = ComposedDraft {
+                from: EmailAddress::new(from_display_opt, from_addr),
+                to: reply_to_addrs,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: None,
+                subject: reply_subject,
+                body_plain: Some(trimmed.to_owned()),
+                body_html: None,
+                in_reply_to,
+                references,
+                attachments: Vec::new(),
+                timestamp_utc: Some(Utc::now()),
+                extra_headers: Vec::new(),
+            };
+            self.inline_reply_text.set(String::new());
+            let _ = self.queue_composed_draft_with_undo(
+                reply_draft,
+                Some(owning_account_id),
+                None,
+                false,
+            );
             return;
         }
 
@@ -7949,9 +8211,13 @@ impl AppStore {
             .replace('\n', "<br>");
         let html = format!("<!DOCTYPE html><html><body><p>{safe_html_body}</p></body></html>");
         let from_header = format!("{from_name} <{from_addr}>");
+        let primary_to = reply_to_addrs
+            .first()
+            .map(|a| a.address.as_str())
+            .unwrap_or(row.sender_email.as_ref());
         let raw = build_multipart_seed_eml(
             &from_header,
-            row.sender_email.as_ref(),
+            primary_to,
             &reply_subject,
             "pass",
             trimmed,
@@ -7968,7 +8234,7 @@ impl AppStore {
             let blob_hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
             let msg = MessageRecord {
                 id: mid.clone(),
-                account_id: b.primary_account_id.clone(),
+                account_id: owning_account_id.clone(),
                 thread_id: tid.clone(),
                 canonical_msg_id: CanonicalMessageId::new(format!(
                     "{}@ecclesiamail.local",
@@ -7976,18 +8242,12 @@ impl AppStore {
                 )),
                 subject: reply_subject.clone(),
                 from: EmailAddress::new(Some(from_name.clone()), from_addr.clone()),
-                to: vec![EmailAddress::new(
-                    Some(row.sender_name.to_string()),
-                    row.sender_email.to_string(),
-                )],
+                to: reply_to_addrs.clone(),
                 cc: Vec::new(),
                 bcc: Vec::new(),
                 reply_to: Vec::new(),
-                in_reply_to: Some(format!(
-                    "{}@ecclesiamail.local",
-                    row.latest_message_id.as_str()
-                )),
-                references: Vec::new(),
+                in_reply_to: in_reply_to.clone(),
+                references: references.clone(),
                 date_ms: now_ms,
                 received_ms: now_ms,
                 snippet: trimmed.chars().take(120).collect(),
@@ -9925,6 +10185,21 @@ impl AppStore {
                         .get_thread_messages(&th.thread_id)
                         .unwrap_or_default()
                     {
+                        let links = b.pool.get_message_mailboxes(&msg.id).unwrap_or_default();
+                        if !links.iter().any(|l| l.mailbox_id == mb) {
+                            // Never delete Inbox, Sent, or Archive messages that merely share a
+                            // conversation thread with a trashed reply.
+                            continue;
+                        }
+                        if links.iter().any(|l| l.mailbox_id != mb) {
+                            if b.pool
+                                .ui_unlink_message_from_mailbox(&msg.id, &mb)
+                                .unwrap_or(false)
+                            {
+                                purged_count += 1;
+                            }
+                            continue;
+                        }
                         let _ = b.pool.record_tombstone(
                             &msg.account_id,
                             &msg.canonical_msg_id,
@@ -10106,8 +10381,8 @@ impl AppStore {
         }
     }
 
-    /// Saves a CalDAV / CardDAV account configuration (including local Aster Bridge `:1081`) and
-    /// persists to `settings.toml`.
+    /// Saves a CalDAV / CardDAV account configuration (including local Aster Bridge `:1081`)
+    /// inside AEAD-encrypted [`VaultPool`] (never writing passwords to plaintext `settings.toml`).
     pub fn save_dav_config(&self, cfg: DavAccountConfig) {
         self.dav_configs.update(|list| {
             if let Some(existing) = list
@@ -10120,13 +10395,14 @@ impl AppStore {
             }
         });
         let snapshot = self.dav_configs.get_untracked();
-        self.update_and_persist_settings(|s| s.dav_configs = snapshot);
+        self.persist_json_setting(SETTING_DAV_CONFIGS_KEY, &snapshot);
+        self.update_and_persist_settings(|s| s.dav_configs.clear());
         self.cues.play(CueKind::Commit);
         self.toasts
             .push(t!("dav.saved_toast"), Duration::from_secs(3));
     }
 
-    /// Removes a configured CalDAV / CardDAV account by index.
+    /// Removes a configured CalDAV / CardDAV account by index from encrypted [`VaultPool`].
     pub fn remove_dav_config(&self, index: usize) {
         self.dav_configs.update(|list| {
             if index < list.len() {
@@ -10134,7 +10410,49 @@ impl AppStore {
             }
         });
         let snapshot = self.dav_configs.get_untracked();
-        self.update_and_persist_settings(|s| s.dav_configs = snapshot);
+        self.persist_json_setting(SETTING_DAV_CONFIGS_KEY, &snapshot);
+        self.update_and_persist_settings(|s| s.dav_configs.clear());
+    }
+
+    /// Resolves the best sending account `(AccountId, email, Option<display_name>)` for composing
+    /// or replying, preferring `preferred_account_id` (when real), then the active account, then
+    /// the first connected external account before falling back to local-only mode.
+    fn resolve_sender_for_account(
+        &self,
+        preferred_account_id: Option<&AccountId>,
+    ) -> (AccountId, String, Option<String>) {
+        let active_id = self.active_account_id.get_untracked();
+        let chosen = self.accounts.with_untracked(|accs| {
+            let has_external = accs.iter().any(|a| a.provider != ProviderKind::LocalOnly);
+            if let Some(pref) = preferred_account_id
+                && let Some(acct) = accs.iter().find(|a| &a.id == pref)
+                && (!has_external || acct.provider != ProviderKind::LocalOnly)
+            {
+                return Some(acct.clone());
+            }
+            if let Some(act) = active_id.as_ref()
+                && let Some(acct) = accs.iter().find(|a| &a.id == act)
+                && (!has_external || acct.provider != ProviderKind::LocalOnly)
+            {
+                return Some(acct.clone());
+            }
+            accs.iter()
+                .find(|a| a.provider != ProviderKind::LocalOnly)
+                .or_else(|| accs.first())
+                .cloned()
+        });
+        if let Some(acct) = chosen {
+            let display = derive_sender_display_name(Some(&acct), &acct.email);
+            return (acct.id, acct.email, display);
+        }
+        let fallback_id = self.backend.with(|opt| {
+            opt.as_ref()
+                .map(|b| b.primary_account_id.clone())
+                .unwrap_or_else(|| AccountId::new("acc-local-sovereign"))
+        });
+        let email = self.draft_from.get_untracked();
+        let display = derive_sender_display_name(None, &email);
+        (fallback_id, email, display)
     }
 
     /// Runs live CalDAV + CardDAV synchronization across all configured DAV accounts on the
@@ -10805,6 +11123,55 @@ impl Default for AppStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Derives an honest outbound sender display name, never stamping `"Local Inbox"` or generic
+/// provider names onto messages sent from real external accounts.
+fn derive_sender_display_name(acct: Option<&AccountRecord>, email: &str) -> Option<String> {
+    const PROVIDER_PLACEHOLDERS: &[&str] = &[
+        "Local Inbox",
+        "Gmail",
+        "Outlook",
+        "Hotmail",
+        "Yahoo Mail",
+        "iCloud Mail",
+        "Fastmail",
+        "Proton Mail",
+        "Aster Mail",
+        "Tuta",
+        "Zoho Mail",
+        "AOL Mail",
+        "IMAP / SMTP",
+    ];
+    if let Some(a) = acct {
+        let name = a.display_name.trim();
+        if a.provider == ProviderKind::LocalOnly {
+            return (!name.is_empty()).then(|| name.to_owned());
+        }
+        if !name.is_empty()
+            && !PROVIDER_PLACEHOLDERS
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(name))
+        {
+            return Some(name.to_owned());
+        }
+    }
+    let local = email.trim().split('@').next().unwrap_or("").trim();
+    if local.is_empty() || local.eq_ignore_ascii_case("me") {
+        return None;
+    }
+    let words: Vec<String> = local
+        .split(['.', '_', '-', '+'])
+        .filter(|part| !part.is_empty() && part.chars().any(char::is_alphabetic))
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// How the composer opens relative to the active thread.
@@ -11655,5 +12022,47 @@ mod tests {
             false,
             &overrides,
         ));
+    }
+
+    #[test]
+    fn derive_sender_display_name_never_stamps_local_inbox_or_provider_name() {
+        let gmail = AccountRecord {
+            id: AccountId::new("acc-g"),
+            display_name: "Gmail".to_owned(),
+            email: "alice.smith@gmail.com".to_owned(),
+            provider: ProviderKind::Gmail,
+            is_default: true,
+            created_at_ms: 0,
+        };
+        assert_eq!(
+            derive_sender_display_name(Some(&gmail), &gmail.email).as_deref(),
+            Some("Alice Smith")
+        );
+
+        let local_named = AccountRecord {
+            id: AccountId::new("acc-i"),
+            display_name: "Local Inbox".to_owned(),
+            email: "bob_jones@example.org".to_owned(),
+            provider: ProviderKind::Imap,
+            is_default: false,
+            created_at_ms: 0,
+        };
+        assert_eq!(
+            derive_sender_display_name(Some(&local_named), &local_named.email).as_deref(),
+            Some("Bob Jones")
+        );
+
+        let custom = AccountRecord {
+            id: AccountId::new("acc-c"),
+            display_name: "Dr. Grace Hopper".to_owned(),
+            email: "grace@navy.mil".to_owned(),
+            provider: ProviderKind::Imap,
+            is_default: false,
+            created_at_ms: 0,
+        };
+        assert_eq!(
+            derive_sender_display_name(Some(&custom), &custom.email).as_deref(),
+            Some("Dr. Grace Hopper")
+        );
     }
 }

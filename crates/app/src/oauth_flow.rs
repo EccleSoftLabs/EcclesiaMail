@@ -232,9 +232,10 @@ pub async fn prepare_browser_oauth(
 }
 
 impl PendingBrowserOAuth {
-    /// Awaits the browser loopback redirect on `127.0.0.1:<port>/callback`, validates CSRF
-    /// `state`, sends a friendly HTML completion page to the browser tab, and exchanges the
-    /// authorization code with the PKCE verifier for an [`OAuthTokenSet`].
+    /// Awaits the browser loopback redirect on `127.0.0.1:<port>/callback` (ignoring stray
+    /// browser probes such as `/favicon.ico` or non-`/callback` requests), validates CSRF `state`,
+    /// exchanges the authorization code with the PKCE verifier for an [`OAuthTokenSet`], and ONLY
+    /// sends the `"Signed in"` browser confirmation page after token exchange succeeds.
     ///
     /// # Errors
     /// Returns a plain-language error on timeout, user denial, CSRF mismatch, or token exchange
@@ -243,58 +244,114 @@ impl PendingBrowserOAuth {
         self,
         callback_timeout: Duration,
     ) -> Result<OAuthTokenSet, String> {
-        let (mut socket, _) = timeout(callback_timeout, self.listener.accept())
-            .await
-            .map_err(|_| {
-                format!(
+        let deadline = tokio::time::Instant::now() + callback_timeout;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
                     "Timed out waiting for {} sign-in in your browser. Please try again.",
                     self.provider_name
-                )
-            })?
-            .map_err(|err| format!("Sign-in callback connection error: {err}"))?;
-
-        let mut buf = vec![0u8; 8192];
-        let n = timeout(Duration::from_secs(10), socket.read(&mut buf))
-            .await
-            .map_err(|_| "Timed out reading sign-in callback request.".to_owned())?
-            .map_err(|err| format!("Failed reading sign-in callback: {err}"))?;
-        let req_text = String::from_utf8_lossy(&buf[..n]);
-
-        match parse_oauth_callback_request(&req_text, &self.expected_state) {
-            Ok(code) => {
-                let html = build_callback_html(
-                    true,
-                    &format!("Signed in to {} via EcclesiaMail", self.provider_name),
-                    "You can close this browser tab and return to EcclesiaMail.",
-                );
-                let _ = write_http_html_response(&mut socket, 200, "OK", &html).await;
-                exchange_authorization_code(
-                    self.token_url,
-                    self.client_id,
-                    self.redirect_uri,
-                    code,
-                    self.pkce.verifier.clone(),
-                )
-                .await
+                ));
             }
-            Err(err) => {
-                let html = build_callback_html(
-                    false,
-                    "Sign-in was not completed",
-                    "Return to EcclesiaMail to review the error or try again.",
-                );
-                let _ = write_http_html_response(&mut socket, 400, "Bad Request", &html).await;
-                Err(err)
+
+            let (mut socket, _) = timeout(remaining, self.listener.accept())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "Timed out waiting for {} sign-in in your browser. Please try again.",
+                        self.provider_name
+                    )
+                })?
+                .map_err(|err| format!("Sign-in callback connection error: {err}"))?;
+
+            let mut buf = vec![0u8; 8192];
+            let n = match timeout(Duration::from_secs(10), socket.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue,
+            };
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+
+            if !is_oauth_callback_path(&req_text) {
+                let _ = write_http_html_response(
+                    &mut socket,
+                    404,
+                    "Not Found",
+                    "<!DOCTYPE html><html><body>Not found</body></html>",
+                )
+                .await;
+                continue;
+            }
+
+            match parse_oauth_callback_request(&req_text, &self.expected_state) {
+                Ok(code) => {
+                    let exchange = exchange_authorization_code(
+                        self.token_url,
+                        self.client_id,
+                        self.redirect_uri,
+                        code,
+                        self.pkce.verifier.clone(),
+                    )
+                    .await;
+                    match exchange {
+                        Ok(tokens) => {
+                            let html = build_callback_html(
+                                true,
+                                &format!("Signed in to {} via EcclesiaMail", self.provider_name),
+                                "You can close this browser tab and return to EcclesiaMail.",
+                            );
+                            let _ = write_http_html_response(&mut socket, 200, "OK", &html).await;
+                            return Ok(tokens);
+                        }
+                        Err(err) => {
+                            let html = build_callback_html(
+                                false,
+                                "Sign-in could not be completed",
+                                "Token exchange failed. Return to EcclesiaMail to see details and try again.",
+                            );
+                            let _ =
+                                write_http_html_response(&mut socket, 502, "Bad Gateway", &html)
+                                    .await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let html = build_callback_html(
+                        false,
+                        "Sign-in was not completed",
+                        "Return to EcclesiaMail to review the error or try again.",
+                    );
+                    let _ = write_http_html_response(&mut socket, 400, "Bad Request", &html).await;
+                    return Err(err);
+                }
             }
         }
     }
 }
 
-/// Parses an HTTP `GET /callback?code=...&state=...` request line and validates the CSRF `state`.
+/// Returns `true` only when the HTTP request targets the OAuth2 `/callback` endpoint.
+#[must_use]
+fn is_oauth_callback_path(http_request: &str) -> bool {
+    let Some(first_line) = http_request.lines().next() else {
+        return false;
+    };
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_and_query = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let path = path_and_query.split('?').next().unwrap_or("");
+    path == "/callback"
+}
+
+/// Parses an HTTP `GET /callback?code=...&state=...` request line and validates the CSRF `state`
+/// strictly BEFORE inspecting `error` or `code` parameters.
 ///
 /// # Errors
-/// Returns a plain-language error if the provider returned an `error` parameter, `state` does not
-/// match, or `code` is missing.
+/// Returns a plain-language error if `state` does not match, the provider returned an `error`
+/// parameter, or `code` is missing.
 pub fn parse_oauth_callback_request(
     http_request: &str,
     expected_state: &str,
@@ -326,16 +383,18 @@ pub fn parse_oauth_callback_request(
         }
     }
 
-    if let Some(err) = oauth_error {
-        let detail = oauth_error_desc.unwrap_or(err);
-        return Err(format!("Sign-in cancelled or refused: {detail}"));
-    }
-
+    // Verify CSRF `state` BEFORE honoring any `error` query parameter so a forged or unrelated
+    // loopback request cannot spoof or cancel an active sign-in attempt.
     let got_state = state.unwrap_or_default();
     if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
         return Err(
             "Sign-in security check (state) failed. Please retry from EcclesiaMail.".to_owned(),
         );
+    }
+
+    if let Some(err) = oauth_error {
+        let detail = oauth_error_desc.unwrap_or(err);
+        return Err(format!("Sign-in cancelled or refused: {detail}"));
     }
 
     code.filter(|c| !c.trim().is_empty())
@@ -527,11 +586,25 @@ mod tests {
         );
         assert!(parse_oauth_callback_request(req, "wrong_state").is_err());
 
-        let denied =
-            "GET /callback?error=access_denied&error_description=User+cancelled HTTP/1.1\r\n\r\n";
+        let denied = "GET /callback?error=access_denied&error_description=User+cancelled&state=expected_csrf_state HTTP/1.1\r\n\r\n";
         let err = parse_oauth_callback_request(denied, "expected_csrf_state")
-            .expect_err("denied callback must fail");
+            .expect_err("denied callback with valid state must fail with provider detail");
         assert!(err.contains("User cancelled"));
+
+        let forged_denied =
+            "GET /callback?error=access_denied&error_description=Spoofed HTTP/1.1\r\n\r\n";
+        let forged_err = parse_oauth_callback_request(forged_denied, "expected_csrf_state")
+            .expect_err("error without valid state must fail CSRF check first");
+        assert!(forged_err.contains("state"));
+        assert!(!forged_err.contains("Spoofed"));
+
+        assert!(is_oauth_callback_path(req));
+        assert!(!is_oauth_callback_path(
+            "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        ));
+        assert!(!is_oauth_callback_path(
+            "OPTIONS /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        ));
     }
 
     #[test]

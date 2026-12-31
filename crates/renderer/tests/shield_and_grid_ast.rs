@@ -404,6 +404,38 @@ fn detects_uts39_punycode_and_mixed_script_homographs() {
     );
 }
 
+#[test]
+fn detects_multi_label_public_suffix_and_brand_impersonation_links() {
+    use ecclesiamail_renderer::analyze_link_phishing;
+
+    for (text, href) in [
+        ("www.barclays.co.uk", "https://evil.co.uk/login"),
+        ("mybank.com.au", "https://evil.com.au/verify"),
+        ("Open PayPal", "https://paypal.com.evil.com/signin"),
+        ("Sign in to PayPal", "https://paypa1.com/auth"),
+        ("PayPal", "https://secure-paypal-login.com/verify"),
+        ("Click here", "https://paypal.com.evil.com/steal"),
+    ] {
+        let alert = analyze_link_phishing(href, Some(text));
+        assert!(
+            alert.is_some(),
+            "expected phishing alert for text={text:?} -> href={href:?}"
+        );
+    }
+
+    for (text, href) in [
+        ("Open PayPal", "https://www.paypal.com/signin"),
+        ("www.barclays.co.uk", "https://online.barclays.co.uk/login"),
+        ("Sign in to Google", "https://accounts.google.com/"),
+    ] {
+        let alert = analyze_link_phishing(href, Some(text));
+        assert!(
+            alert.is_none(),
+            "legitimate link text={text:?} -> href={href:?} must not trigger alert, got {alert:?}"
+        );
+    }
+}
+
 // ============================================================================
 // 3. IETF RFC 9458 Oblivious HTTP + RFC 9292 Binary HTTP Roundtrip
 // ============================================================================

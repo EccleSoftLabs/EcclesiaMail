@@ -104,8 +104,135 @@ fn rt() -> &'static UpdaterRuntime {
     RUNTIME.get_or_init(UpdaterRuntime::new)
 }
 
+/// Returns `true` strictly when `root` is a dedicated EcclesiaMail installation directory
+/// containing only expected EcclesiaMail files/folders (never a shared user folder such as
+/// Desktop, Downloads, Documents, Home, or a folder holding unrelated user files).
+#[must_use]
+pub fn is_safe_in_place_install_dir(root: &Path, exe: &Path) -> bool {
+    if root.parent().is_none() || !root.is_dir() {
+        return false;
+    }
+
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Some(dir_name) = canon_root.file_name().and_then(|n| n.to_str()) {
+        let lower_name = dir_name.to_ascii_lowercase();
+        const FORBIDDEN_SHARED_NAMES: &[&str] = &[
+            "desktop",
+            "downloads",
+            "documents",
+            "my documents",
+            "pictures",
+            "music",
+            "videos",
+            "onedrive",
+            "dropbox",
+            "tmp",
+            "temp",
+            "users",
+            "home",
+            "applications",
+            "program files",
+            "program files (x86)",
+            "windows",
+            "system32",
+            "bin",
+            "local",
+            "roaming",
+        ];
+        if FORBIDDEN_SHARED_NAMES.contains(&lower_name.as_str()) {
+            return false;
+        }
+    }
+
+    // Reject if `root` equals any well-known shared user or system environment folder directly.
+    for env_key in [
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PUBLIC",
+    ] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let env_path = PathBuf::from(val);
+            let canon_env = fs::canonicalize(&env_path).unwrap_or(env_path);
+            if canon_env == canon_root {
+                return false;
+            }
+        }
+    }
+
+    let exe_name_lower = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let Ok(entries) = fs::read_dir(&canon_root) else {
+        return false;
+    };
+
+    const ALLOWED_FILES: &[&str] = &[
+        "ecclesiamail.exe",
+        "ecclesiamail",
+        "ecclesiamail-cli.exe",
+        "ecclesiamail-cli",
+        "ecclesiamail.pdb",
+        "ecclesiamail.exe.bak",
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "webview2loader.dll",
+        "d3dcompiler_47.dll",
+        "license",
+        "license.txt",
+        "license.md",
+        "readme.md",
+        "third_party_notices.md",
+        "changelog.md",
+        "nsh.json",
+        "unins000.exe",
+        "unins000.dat",
+        "unins000.msg",
+    ];
+    const ALLOWED_DIRS: &[&str] = &["assets", "locales", "resources", "contents"];
+
+    let mut saw_exe = false;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            return false;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if lower.starts_with(".nsh-updater-") {
+            continue;
+        }
+        if exe_name_lower.as_deref() == Some(lower.as_str()) {
+            saw_exe = true;
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_dir() {
+            if !ALLOWED_DIRS.contains(&lower.as_str()) {
+                return false;
+            }
+        } else if !ALLOWED_FILES.contains(&lower.as_str()) {
+            return false;
+        }
+    }
+
+    saw_exe
+}
+
 /// Resolves the running desktop [`Installation`] directory (Windows install folder, macOS `.app`,
-/// or Linux install folder) using `nsh-updater`'s directory replacement mode.
+/// or Linux install folder) using `nsh-updater`'s directory replacement mode, refusing any shared
+/// or mixed user directory so in-place updates can never delete unrelated user files.
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos")),
     target_os = "macos",
@@ -125,6 +252,9 @@ pub fn current_installation() -> Option<Installation> {
     } else {
         parent
     };
+    if !is_safe_in_place_install_dir(root, &exe) {
+        return None;
+    }
     Installation::directory(root, &exe)
 }
 
@@ -1963,5 +2093,53 @@ mod tests {
             follow_about_check(asked, UpdatePhase::ScheduledOnQuit, 3),
             (AboutUpdateCheck::Idle, None)
         );
+    }
+
+    #[test]
+    fn refuses_in_place_update_inside_shared_or_mixed_user_folders() {
+        let base = tempfile::tempdir().expect("tempdir");
+
+        // 1. Clean dedicated EcclesiaMail install folder matching real MSI/ZIP layout -> allowed.
+        let clean_dir = base.path().join("EcclesiaMail");
+        fs::create_dir_all(&clean_dir).expect("mkdir clean");
+        let exe = clean_dir.join("ecclesiamail.exe");
+        fs::write(&exe, b"bin").expect("write exe");
+        fs::write(clean_dir.join("ecclesiamail-cli.exe"), b"cli").expect("write cli");
+        fs::write(clean_dir.join("vcruntime140.dll"), b"crt").expect("write crt");
+        fs::write(clean_dir.join("msvcp140.dll"), b"crt").expect("write msvcp");
+        fs::write(clean_dir.join("README.md"), b"readme").expect("write readme");
+        fs::write(clean_dir.join("LICENSE"), b"mit").expect("write license");
+        fs::write(clean_dir.join("THIRD_PARTY_NOTICES.md"), b"notices").expect("write notices");
+        assert!(
+            is_safe_in_place_install_dir(&clean_dir, &exe),
+            "dedicated install dir with only app files must be allowed"
+        );
+
+        // 2. Same folder with an unrelated user document -> REFUSED.
+        fs::write(clean_dir.join("my-thesis.docx"), b"important").expect("write thesis");
+        assert!(
+            !is_safe_in_place_install_dir(&clean_dir, &exe),
+            "folder containing unrelated user file must refuse in-place directory swap"
+        );
+        fs::remove_file(clean_dir.join("my-thesis.docx")).expect("rm thesis");
+
+        // 3. Same folder with an unrelated subdirectory (`Photos/`) -> REFUSED.
+        fs::create_dir_all(clean_dir.join("Photos")).expect("mkdir Photos");
+        assert!(
+            !is_safe_in_place_install_dir(&clean_dir, &exe),
+            "folder containing unrelated subdirectory must refuse in-place directory swap"
+        );
+
+        // 4. Shared user folder name (`Desktop` / `Downloads`) even with only the exe -> REFUSED.
+        for shared_name in ["Desktop", "Downloads", "Documents"] {
+            let shared = base.path().join(shared_name);
+            fs::create_dir_all(&shared).expect("mkdir shared");
+            let shared_exe = shared.join("ecclesiamail.exe");
+            fs::write(&shared_exe, b"bin").expect("write shared exe");
+            assert!(
+                !is_safe_in_place_install_dir(&shared, &shared_exe),
+                "{shared_name} must never allow destructive in-place directory swap"
+            );
+        }
     }
 }

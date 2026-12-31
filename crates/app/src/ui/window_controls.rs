@@ -113,6 +113,7 @@ pub fn ui_window_controls(show_divider: bool) -> View {
             computed(move || win.state().is_some_and(|s| s.mode == WindowMode::Maximized));
 
         view()
+            .direction(Direction::Ltr)
             .flex_row()
             .items_center()
             .gap(px(8.0))

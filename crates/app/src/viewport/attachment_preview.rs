@@ -19,9 +19,70 @@ use crate::ui::{
 };
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
-    "exe", "msi", "msp", "bat", "cmd", "com", "pif", "scr", "ps1", "psm1", "vbs", "vbe", "js",
-    "jse", "wsf", "wsh", "hta", "lnk", "jar", "reg", "dll", "cpl", "msc", "inf", "sh", "command",
-    "app", "dmg", "pkg", "deb", "rpm", "iso", "img", "vhd", "vhdx", "chm", "xlsm", "docm", "pptm",
+    "exe",
+    "msi",
+    "msp",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appinstaller",
+    "bat",
+    "cmd",
+    "com",
+    "pif",
+    "scr",
+    "ps1",
+    "psm1",
+    "py",
+    "pyw",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "wsc",
+    "sct",
+    "hta",
+    "html",
+    "htm",
+    "mht",
+    "mhtml",
+    "svg",
+    "url",
+    "lnk",
+    "library-ms",
+    "search-ms",
+    "settingcontent-ms",
+    "jar",
+    "jnlp",
+    "reg",
+    "dll",
+    "cpl",
+    "msc",
+    "inf",
+    "sh",
+    "command",
+    "app",
+    "dmg",
+    "pkg",
+    "deb",
+    "rpm",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "cab",
+    "ace",
+    "chm",
+    "xll",
+    "xlsb",
+    "xlsm",
+    "docm",
+    "pptm",
+    "one",
+    "iqy",
+    "slk",
 ];
 
 /// Returns `true` if `filename` has an executable, script, macro, or disk-image extension that
@@ -358,10 +419,27 @@ mod tests {
 
     #[test]
     fn flags_dangerous_executable_and_script_attachment_extensions() {
-        assert!(is_dangerous_attachment_name("invoice.pdf.exe"));
-        assert!(is_dangerous_attachment_name("Install.MSI"));
-        assert!(is_dangerous_attachment_name("script.ps1 "));
-        assert!(is_dangerous_attachment_name("macro.xlsm"));
+        for risky in [
+            "invoice.pdf.exe",
+            "Install.MSI",
+            "script.ps1 ",
+            "macro.xlsm",
+            "login.html",
+            "vector.svg",
+            "shortcut.url",
+            "addin.xll",
+            "notebook.one",
+            "runner.py",
+            "bundle.msix",
+            "update.appinstaller",
+            "sheet.xlsb",
+            "folder.library-ms",
+        ] {
+            assert!(
+                is_dangerous_attachment_name(risky),
+                "{risky} should be flagged as dangerous"
+            );
+        }
         assert!(!is_dangerous_attachment_name("security-summary.md"));
         assert!(!is_dangerous_attachment_name("statement.pdf"));
         assert!(!is_dangerous_attachment_name("photo.png"));

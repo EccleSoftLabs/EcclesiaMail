@@ -133,8 +133,8 @@ fn onboarding_window_title_bar() -> impl IntoElement {
             let h = insets().top.0;
             px(if h > 36.0 { h } else { 42.0 })
         })
-        .ps(move || px(12.0 + insets().left.0))
-        .pe(move || px(6.0 + insets().right.0))
+        .pl(move || px(12.0 + insets().left.0))
+        .pr(move || px(6.0 + insets().right.0))
         .py_1()
         .flex_row()
         .items_center()
@@ -885,10 +885,7 @@ fn onboarding_body(
             smtp_port: smtp_port_input.get_untracked().trim().parse::<u16>().ok(),
             oauth_client_id: Some(byo_client_id.get_untracked()),
             oauth_tokens: oauth_tokens_signal.get_untracked(),
-            use_xoauth2: matches!(
-                chosen_kind,
-                ProviderKind::Gmail | ProviderKind::MicrosoftGraph
-            ) || oauth_tokens_signal.with_untracked(Option::is_some),
+            use_xoauth2: oauth_tokens_signal.with_untracked(Option::is_some),
             bridge_mode: bridge_mode.get_untracked(),
             bridge_tls_sha256: Some(bridge_tls_sha256_input.get_untracked()),
             two_factor_code: Some(otp_code_input.get_untracked()),

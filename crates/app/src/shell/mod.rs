@@ -33,8 +33,9 @@ use crate::triage::keymap::bind_workspace_shortcuts;
 use crate::triage::palette::{command_palette_modal, theme_picker_modal};
 use crate::triage::{purge_confirm_dialog, sender_gate_view, triage_column};
 use crate::ui::{
-    ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, ui_alert, ui_button,
-    ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator, ui_window_controls,
+    ButtonVariant, ControlSize, UiIcon, animate_structural_layout, dynamic_icon, icon, ui_alert,
+    ui_button, ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator, ui_tooltip,
+    ui_window_controls,
 };
 use crate::updater::{UpdatePhase, format_byte_size};
 use crate::viewport::email_viewport;
@@ -170,9 +171,11 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
                             ))
                             .child(when(
                                 move || {
-                                    !is_compact()
-                                        && !store.focus_mode.get()
-                                        && store.sidebar_mode.get() == SidebarMode::Compact
+                                    !store.focus_mode.get()
+                                        && store.sidebar_mode.get() != SidebarMode::Hidden
+                                        && ((!is_compact()
+                                            && store.sidebar_mode.get() == SidebarMode::Compact)
+                                            || (is_compact() && store.window_width.get() >= 720.0))
                                 },
                                 move || compact_navigation_rail(store),
                             ))
@@ -362,8 +365,8 @@ fn popout_reader_windows_host(store: AppStore) -> impl IntoElement {
                                     view()
                                         .w_full()
                                         .min_h(px(38.0))
-                                        .ps_3()
-                                        .pe_2()
+                                        .pl_3()
+                                        .pr_2()
                                         .py_1()
                                         .flex_row()
                                         .items_center()
@@ -961,6 +964,36 @@ fn backup_reminder_strip(store: AppStore, dismissed: Signal<bool>) -> impl IntoE
         )
 }
 
+fn appearance_toggle_button(store: AppStore) -> impl IntoElement {
+    let tip_text = move || {
+        SharedString::from(if store.is_dark_mode() {
+            t!("theme.switch_to_light")
+        } else {
+            t!("theme.switch_to_dark")
+        })
+    };
+
+    nsh_ui::button()
+        .test_id("titlebar-appearance-btn")
+        .variant(nsh_ui::ButtonVariant::Ghost)
+        .size(ControlSize::Md.to_nsh_ui())
+        .icon_only(true)
+        .accessibility_label(move || Some(tip_text()))
+        .tooltip(ui_tooltip(tip_text))
+        .on_press(move |_: &nsh_ui::PressEvent| store.toggle_light_dark())
+        .child(dynamic_icon(
+            move || {
+                if store.is_dark_mode() {
+                    UiIcon::Sun
+                } else {
+                    UiIcon::Moon
+                }
+            },
+            22.0,
+            move || theme().foreground,
+        ))
+}
+
 fn custom_title_bar(store: AppStore) -> impl IntoElement {
     let insets = move || desktop_title_bar_insets();
 
@@ -970,8 +1003,8 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
             let h = insets().top.0;
             px(if h > 36.0 { h } else { 42.0 })
         })
-        .ps(move || px(2.0 + insets().left.0))
-        .pe(move || px(6.0 + insets().right.0))
+        .pl(move || px(2.0 + insets().left.0))
+        .pr(move || px(6.0 + insets().right.0))
         .py_1p5()
         .flex_row()
         .items_center()
@@ -989,7 +1022,8 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                 .child(when(
                     move || !store.focus_mode.get(),
                     move || sidebar_toggle_button(store),
-                )),
+                ))
+                .child(appearance_toggle_button(store)),
         )
         .child(
             view()

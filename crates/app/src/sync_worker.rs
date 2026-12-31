@@ -6,10 +6,11 @@
 //! deltas and pushes Read/Unread, Star/Unstar, Archive, Spam, Trash, and Folder moves cleanly back
 //! to the remote mail server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ecclesiamail_core::{AccountId, MailboxRole};
+use ecclesiamail_protocols::pop3::Pop3UidlLedger;
 use ecclesiamail_protocols::{
     EmailProvider, FlagMutation, FlagSet, IdleEvent, Mailbox, MailboxRole as ProtoMailboxRole,
     MessageFlag, SyncCursor,
@@ -25,6 +26,14 @@ pub struct PersistedSyncCursors {
     /// actions (Read, Star, Archive, Trash, Spam, Move) can push directly to the remote server.
     #[serde(default)]
     pub remote_refs: BTreeMap<String, RemoteMessageRef>,
+    /// Server-native `remote_id`s already fetched for a mailbox while catching up across multiple
+    /// sync passes before advancing the mailbox's incremental cursor (`"{account_id}::{mailbox_id}"`).
+    #[serde(default)]
+    pub fetched_remote_ids: BTreeMap<String, BTreeSet<String>>,
+    /// Persisted POP3 `UIDL` ledgers keyed by `account_id` so POP3 never re-downloads already
+    /// collected messages and always advances to newer unseen mail.
+    #[serde(default)]
+    pub pop3_ledgers: BTreeMap<String, Pop3UidlLedger>,
 }
 
 /// Remote server identity for a locally stored message so bidirectional flag/move pushback can
@@ -108,6 +117,59 @@ impl PersistedSyncCursors {
     ) -> Option<&RemoteMessageRef> {
         self.remote_refs
             .get(&Self::ref_key(account_id, canonical_msg_id))
+    }
+
+    /// Returns `true` if `remote_id` has already been fetched for `(account_id, remote_mailbox_id)`
+    /// during an in-progress multi-pass sync catch-up.
+    #[must_use]
+    pub fn is_remote_id_fetched(
+        &self,
+        account_id: &AccountId,
+        remote_mailbox_id: &str,
+        remote_id: &str,
+    ) -> bool {
+        self.fetched_remote_ids
+            .get(&Self::cursor_key(account_id, remote_mailbox_id))
+            .is_some_and(|set| set.contains(remote_id))
+    }
+
+    /// Records a successfully fetched `remote_id` for `(account_id, remote_mailbox_id)` so a
+    /// subsequent sync pass does not re-download it while catching up.
+    pub fn record_fetched_remote_id(
+        &mut self,
+        account_id: &AccountId,
+        remote_mailbox_id: &str,
+        remote_id: String,
+    ) {
+        if remote_id.trim().is_empty() {
+            return;
+        }
+        let key = Self::cursor_key(account_id, remote_mailbox_id);
+        let set = self.fetched_remote_ids.entry(key).or_default();
+        if set.len() < 50_000 {
+            set.insert(remote_id);
+        }
+    }
+
+    /// Clears temporary catch-up IDs once a mailbox cursor has caught up cleanly past all items.
+    pub fn clear_fetched_remote_ids(&mut self, account_id: &AccountId, remote_mailbox_id: &str) {
+        self.fetched_remote_ids
+            .remove(&Self::cursor_key(account_id, remote_mailbox_id));
+    }
+
+    /// Returns the persisted [`Pop3UidlLedger`] for `account_id` (or an empty ledger on first sync).
+    #[must_use]
+    pub fn pop3_ledger(&self, account_id: &AccountId) -> Pop3UidlLedger {
+        self.pop3_ledgers
+            .get(account_id.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Saves the updated [`Pop3UidlLedger`] for `account_id`.
+    pub fn put_pop3_ledger(&mut self, account_id: &AccountId, ledger: Pop3UidlLedger) {
+        self.pop3_ledgers
+            .insert(account_id.as_str().to_owned(), ledger);
     }
 }
 
@@ -341,9 +403,19 @@ mod tests {
         assert_eq!(found.remote_mailbox_id, "INBOX");
         assert_eq!(found.remote_id, "999");
 
+        store.record_fetched_remote_id(&acc, "INBOX", "999".to_owned());
+        assert!(store.is_remote_id_fetched(&acc, "INBOX", "999"));
+        let mut ledger = Pop3UidlLedger::new();
+        ledger.record_downloaded("uidl-01", chrono::Utc::now());
+        store.put_pop3_ledger(&acc, ledger.clone());
+        assert_eq!(store.pop3_ledger(&acc), ledger);
+
         let json = serde_json::to_vec(&store).expect("serialize");
         let back: PersistedSyncCursors = serde_json::from_slice(&json).expect("deserialize");
         assert_eq!(back, store);
+
+        store.clear_fetched_remote_ids(&acc, "INBOX");
+        assert!(!store.is_remote_id_fetched(&acc, "INBOX", "999"));
     }
 
     #[test]

@@ -994,54 +994,48 @@ fn composer_surface(
         )
         .child(attachment_chips_row(store))
         .child(slash_command_bar(store, slash_open))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    text(move || t!("composer.smart_send_hint", window = "09:30 - 11:00"))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(when(
-                            move || !store.draft_attachments.with(Vec::is_empty),
-                            move || {
-                                ui_badge(
-                                    move || {
-                                        SharedString::from(t!(
-                                            "composer.attached_count",
-                                            count =
-                                                store.draft_attachments.with(Vec::len).to_string()
-                                        ))
-                                    },
-                                    BadgeTone::Neutral,
-                                    Some(UiIcon::Paperclip),
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || store.draft_send_later.with(Option::is_some),
-                            move || {
-                                ui_badge(
-                                    move || store.draft_send_later.get().unwrap_or_default(),
-                                    BadgeTone::Encrypted,
-                                    Some(UiIcon::Clock),
-                                )
-                            },
-                        )),
-                ),
-        )
+        .child(when(
+            move || {
+                !store.draft_attachments.with(Vec::is_empty)
+                    || store.draft_send_later.with(Option::is_some)
+            },
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(when(
+                        move || !store.draft_attachments.with(Vec::is_empty),
+                        move || {
+                            ui_badge(
+                                move || {
+                                    SharedString::from(t!(
+                                        "composer.attached_count",
+                                        count =
+                                            store.draft_attachments.with(Vec::len).to_string()
+                                    ))
+                                },
+                                BadgeTone::Neutral,
+                                Some(UiIcon::Paperclip),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.draft_send_later.with(Option::is_some),
+                        move || {
+                            ui_badge(
+                                move || store.draft_send_later.get().unwrap_or_default(),
+                                BadgeTone::Encrypted,
+                                Some(UiIcon::Clock),
+                            )
+                        },
+                    ))
+            },
+        ))
         .child(when(
             move || send_error.with(Option::is_some),
             move || {

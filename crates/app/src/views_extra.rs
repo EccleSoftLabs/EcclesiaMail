@@ -925,6 +925,14 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
             view()
                 .test_id("shortcuts-help-modal")
                 .w(px(600.0))
+                .h(move || {
+                    let wh = window().height.0;
+                    px(if wh > 200.0 {
+                        (wh - 120.0).clamp(320.0, 540.0)
+                    } else {
+                        520.0
+                    })
+                })
                 .max_h(px(540.0))
                 .min_h(px(0.0))
                 .child(dialog_close_button(close))
@@ -1020,6 +1028,14 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
             view()
                 .test_id("move-to-modal")
                 .w(px(420.0))
+                .h(move || {
+                    let wh = window().height.0;
+                    px(if wh > 200.0 {
+                        (wh - 160.0).clamp(320.0, 460.0)
+                    } else {
+                        440.0
+                    })
+                })
                 .max_h(px(480.0))
                 .min_h(px(0.0))
                 .child(dialog_close_button(close))
@@ -1097,7 +1113,7 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
                         )
                         .child(
                             ui_button(
-                                move || SharedString::from(t!("nav.folders")),
+                                move || SharedString::from(t!("triage.move_to_create_action")),
                                 ButtonVariant::Primary,
                                 ControlSize::Md,
                                 Some(UiIcon::FolderPlus),
@@ -1106,6 +1122,7 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
                                     if !name.trim().is_empty() {
                                         store.move_selected_to_custom_folder(&name);
                                         new_folder.set(String::new());
+                                        close();
                                     }
                                 },
                             )

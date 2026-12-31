@@ -42,8 +42,19 @@ jobs:
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
+      - run: cargo test --release --locked -p ecclesiamail-store --lib
+      - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast
+      - run: cargo test --release --locked -p ecclesiamail-platform --lib
       - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
       - run: cargo test --release --locked -p ecclesiamail-app --lib cli_ipc::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib mail_sync::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib oauth_flow::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib persistence::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib sync_worker::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib state::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib viewport::attachment_preview::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --test persistence_and_audit
       - name: Build and verify Windows MSI
         shell: pwsh
         run: |

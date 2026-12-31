@@ -105,14 +105,14 @@ impl SettingsTab {
                 "advanced theme json tokens spacing sidebar width gap padding row card dialog menu button tabs border shadow elevation ring stroke motion duration scale tooltip delay toast placement conventions"
             }
             Self::Accounts => {
-                "account email imap jmap gmail proton alias oauth signature vacation auto-reply"
+                "account email imap jmap gmail proton alias oauth signature caldav carddav"
             }
             Self::Privacy => {
                 "ohttp relay image shield sender gate recovery key backup default apps mailto notifications quiet hours vip e2ee pqc quantum encrypt key"
             }
             Self::Shortcuts => "keyboard keymap shortcut binding record hotkeys",
             Self::Packs => "expack signed ed25519 transport verify plugin add-ons",
-            Self::Portability => "mbox eml pst import export archive backup",
+            Self::Portability => "mbox eml import export archive backup",
             Self::Intelligence => "ai air-gapped offline byok slm followup guard local model smart",
             Self::Feedback => "sound audio haptic tactile studio cues mechanical",
             Self::Updates => {
@@ -219,8 +219,8 @@ fn settings_custom_title_bar(store: AppStore) -> impl IntoElement {
             let h = insets().top.0;
             px(if h > 34.0 { h } else { 38.0 })
         })
-        .ps(move || px(10.0 + insets().left.0))
-        .pe(move || px(6.0 + insets().right.0))
+        .pl(move || px(10.0 + insets().left.0))
+        .pr(move || px(6.0 + insets().right.0))
         .py_1()
         .flex_row()
         .items_center()
@@ -1407,7 +1407,6 @@ fn appearance_tab(store: AppStore) -> View {
 }
 
 fn accounts_tab(store: AppStore) -> View {
-    let vacation_draft = signal(store.vacation_responder_message.get_untracked());
     let dav_preset = signal(DavProviderPreset::AsterBridge);
     let dav_user = signal(String::new());
     let dav_secret = signal(String::new());
@@ -1728,47 +1727,6 @@ fn accounts_tab(store: AppStore) -> View {
                     }
                     list.into_element()
                 })),
-        )
-        .child(
-            ui_card()
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.vacation_title")),
-                    move || SharedString::from(t!("settings.vacation_enabled")),
-                    ui_switch(
-                        move || store.vacation_responder_enabled.get(),
-                        move || Some(SharedString::from(t!("settings.vacation_title"))),
-                        move |on: &bool| {
-                            store.save_vacation_responder(*on, &vacation_draft.get_untracked());
-                            store.cues.play(CueKind::Toggle);
-                        },
-                    ),
-                ))
-                .child(
-                    ui_textarea(
-                        vacation_draft,
-                        move || SharedString::from(t!("settings.vacation_placeholder")),
-                        72.0,
-                    )
-                    .test_id("settings-vacation-input"),
-                )
-                .child(
-                    view().flex_row().justify_end().child(
-                        ui_button(
-                            "Save",
-                            ButtonVariant::Secondary,
-                            ControlSize::Md,
-                            Some(UiIcon::Save),
-                            move || {
-                                store.save_vacation_responder(
-                                    store.vacation_responder_enabled.get_untracked(),
-                                    &vacation_draft.get_untracked(),
-                                );
-                                store.cues.play(CueKind::Commit);
-                            },
-                        )
-                        .test_id("settings-vacation-save-btn"),
-                    ),
-                ),
         )
 }
 
@@ -2386,25 +2344,6 @@ fn portability_tab(store: AppStore) -> View {
                                             } else {
                                                 let _ = store.import_mbox_file(&path);
                                             }
-                                        }
-                                    }
-                                });
-                            },
-                        ))
-                        .child(ui_button(
-                            move || SharedString::from(t!("settings.import_pst")),
-                            ButtonVariant::Outline,
-                            ControlSize::Md,
-                            Some(UiIcon::Download),
-                            move || {
-                                spawn(async move {
-                                    if let Ok(paths) = file_dialog()
-                                        .filter(FileFilter::new("PST Archive", ["pst"]))
-                                        .open_files()
-                                        .await
-                                    {
-                                        for path in paths {
-                                            let _ = store.import_pst_file(&path);
                                         }
                                     }
                                 });

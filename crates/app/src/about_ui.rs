@@ -1934,6 +1934,14 @@ fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>
             view()
                 .test_id("about-doc-dialog")
                 .w(px(640.0))
+                .h(move || {
+                    let wh = window().height.0;
+                    px(if wh > 200.0 {
+                        (wh - 100.0).clamp(320.0, 540.0)
+                    } else {
+                        520.0
+                    })
+                })
                 .max_h(px(540.0))
                 .min_h(px(0.0))
                 .child(dialog_close_button(close))

@@ -201,3 +201,130 @@ fn mailto_intent_prefills_composer_cc_bcc_and_recovery_key_reveals() -> Result<(
     app.wait_for("text:/^EMRK-/")?;
     Ok(())
 }
+
+#[component]
+fn AuditBatch1Probe() -> impl IntoElement {
+    let store = AppStore::new();
+    provide_context(store);
+
+    // 1. Audit #5 & #35: Protected link clears draft_html and leaks zero plaintext; no schedule header.
+    store.draft_to.set("recipient@example.org".to_owned());
+    store.draft_subject.set("Launch Plans".to_owned());
+    store
+        .draft_body
+        .set("TOP-SECRET-LAUNCH-CODE-9941".to_owned());
+    store
+        .draft_html
+        .set("<p><strong>TOP-SECRET-LAUNCH-CODE-9941</strong></p>".to_owned());
+    store
+        .draft_send_later
+        .set(Some(SharedString::from("Tomorrow (8:00 AM)")));
+    let _pass = store
+        .seal_draft_with_passphrase()
+        .expect("seal protected draft");
+    assert!(
+        store.draft_html.get_untracked().is_empty(),
+        "sealing must clear draft_html"
+    );
+    let sealed_draft = store.current_composed_draft();
+    assert!(
+        sealed_draft.body_html.is_none(),
+        "sealed protected draft must not emit text/html"
+    );
+    assert!(
+        !sealed_draft
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("X-EcclesiaMail-Schedule")),
+        "scheduled messages must not leak private X-EcclesiaMail-Schedule header"
+    );
+    let linted = ecclesiamail_core::build_and_lint_rfc5322_with_inline(&sealed_draft, &[])
+        .expect("lint sealed draft");
+    assert!(
+        !linted.raw_rfc5322.contains("TOP-SECRET-LAUNCH-CODE-9941"),
+        "sealed RFC 5322 output must contain zero plaintext bytes"
+    );
+    assert!(
+        linted
+            .raw_rfc5322
+            .contains("-----BEGIN ECCLESIAMAIL PROTECTED MESSAGE-----")
+    );
+
+    // 2. Audit #4: Quick inline reply must NEVER touch open composer draft_* signals or leak draft_html.
+    let profile = ecclesiamail_app::mail_sync::AccountConnectionProfile::build(
+        "alice@example.org",
+        ecclesiamail_core::ProviderKind::Imap,
+        None,
+        "app-pass-1234",
+        &ecclesiamail_app::mail_sync::ManualServerOverrides::default(),
+    );
+    store.add_account_with_profile("alice@example.org", "Alice", &profile);
+    store.draft_to.set("ceo@secret-corp.example".to_owned());
+    store.draft_subject.set("Board Memo".to_owned());
+    store.draft_body.set("CONFIDENTIAL-BOARD-DRAFT".to_owned());
+    store
+        .draft_html
+        .set("<p>CONFIDENTIAL-HTML-DRAFT</p>".to_owned());
+    let welcome = ecclesiamail_core::ThreadId::new("thread-welcome");
+    store.select_thread(welcome);
+    store.send_inline_reply("Thanks, sounds great!");
+    assert_eq!(
+        store.draft_to.get_untracked(),
+        "ceo@secret-corp.example",
+        "quick reply must not overwrite composer draft_to"
+    );
+    assert_eq!(
+        store.draft_body.get_untracked(),
+        "CONFIDENTIAL-BOARD-DRAFT",
+        "quick reply must not overwrite composer draft_body"
+    );
+    assert_eq!(
+        store.draft_html.get_untracked(),
+        "<p>CONFIDENTIAL-HTML-DRAFT</p>",
+        "quick reply must not overwrite composer draft_html"
+    );
+    let queued = store.pending_outbox.get_untracked();
+    assert_eq!(queued.len(), 1, "quick reply must enqueue one outbox item");
+    let raw_reply = String::from_utf8_lossy(&queued[0].raw_rfc5322);
+    assert!(raw_reply.contains("Thanks, sounds great!"));
+    assert!(
+        !raw_reply.contains("CONFIDENTIAL"),
+        "quick reply wire bytes must never contain open composer draft text or HTML"
+    );
+
+    // 3. Single-click Light/Dark appearance toggle flips polarity immediately.
+    let initial_dark = store.is_dark_mode();
+    store.toggle_light_dark();
+    let after_first = store.is_dark_mode();
+    assert_ne!(
+        initial_dark, after_first,
+        "single click must immediately toggle Light/Dark mode"
+    );
+    store.toggle_light_dark();
+    assert_eq!(
+        initial_dark,
+        store.is_dark_mode(),
+        "second click must flip back immediately"
+    );
+
+    workspace_shell(store)
+}
+
+#[test]
+fn audit_batch1_privacy_quick_reply_and_titlebar_theme_switcher() -> Result<(), String> {
+    let root = nsh_core::element::Root::of::<AuditBatch1Probe>()
+        .translations(ecclesiamail_app::i18n::translations())
+        .tokens(ecclesiamail_app::theme::default_tokens())
+        .appearance(ecclesiamail_app::theme::default_appearance());
+    let mut config = EngineConfig::new(root);
+    config.viewport = size(px(1280.0), px(800.0));
+    let locale = Locale::parse("en").expect("valid locale");
+    config.environment.locale = locale;
+    config.environment.locale_settings.languages = Languages::one(locale);
+    let mut app = Headless::start(config).expect("headless starts");
+
+    // Verify titlebar Light/Dark toggle button mounts and reacts immediately to clicks.
+    app.press("id:titlebar-appearance-btn")?;
+    app.press("id:titlebar-appearance-btn")?;
+    Ok(())
+}

@@ -305,6 +305,12 @@ impl AccountConnectionProfile {
             .unwrap_or("example.com")
             .to_owned();
 
+        let has_oauth_tokens = overrides
+            .oauth_tokens
+            .as_ref()
+            .is_some_and(|t| !t.access_token.is_empty());
+        let use_xoauth2 = overrides.use_xoauth2 || has_oauth_tokens;
+
         let mut profile = Self {
             email: clean_email.clone(),
             provider,
@@ -325,9 +331,7 @@ impl AccountConnectionProfile {
                 .map(|t| t.access_token.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| secret.trim().to_owned()),
-            use_xoauth2: overrides.use_xoauth2
-                || overrides.oauth_tokens.is_some()
-                || matches!(provider, ProviderKind::Gmail | ProviderKind::MicrosoftGraph),
+            use_xoauth2,
             oauth_client_id: overrides
                 .oauth_client_id
                 .as_deref()
@@ -419,9 +423,35 @@ impl AccountConnectionProfile {
                 if profile.api_base_url.is_none() {
                     profile.api_base_url = Some(DEFAULT_GMAIL_API_BASE.to_owned());
                 }
+                if !profile.use_xoauth2 {
+                    if profile.inbound_host.is_none() {
+                        profile.inbound_host = Some("imap.gmail.com".to_owned());
+                        profile.inbound_port = Some(993);
+                        profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                    }
+                    if profile.smtp_host.is_none() {
+                        profile.smtp_host = Some("smtp.gmail.com".to_owned());
+                        profile.smtp_port = Some(465);
+                        profile.smtp_tls = Some(TlsMode::ImplicitTls);
+                    }
+                }
             }
-            ProviderKind::MicrosoftGraph if profile.api_base_url.is_none() => {
-                profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
+            ProviderKind::MicrosoftGraph => {
+                if profile.api_base_url.is_none() {
+                    profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
+                }
+                if !profile.use_xoauth2 {
+                    if profile.inbound_host.is_none() {
+                        profile.inbound_host = Some("outlook.office365.com".to_owned());
+                        profile.inbound_port = Some(993);
+                        profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                    }
+                    if profile.smtp_host.is_none() {
+                        profile.smtp_host = Some("smtp.office365.com".to_owned());
+                        profile.smtp_port = Some(587);
+                        profile.smtp_tls = Some(TlsMode::StartTls);
+                    }
+                }
             }
             ProviderKind::AsterPack if profile.bridge_mode == BridgeTransportMode::Direct => {
                 if profile.api_base_url.is_none() {
@@ -665,14 +695,23 @@ pub struct SyncAccountOutcome {
     pub account_email: String,
     /// Newly downloaded raw RFC 5322 messages.
     pub fetched: Vec<FetchedRemoteMessage>,
-    /// Updated per-mailbox delta cursors to persist in `VaultPool`.
+    /// Updated per-mailbox delta cursors to persist in `VaultPool` (only for mailboxes where
+    /// every unseen message in the delta was fetched cleanly).
     pub updated_cursors: Vec<SyncCursor>,
+    /// Remote mailboxes whose cursors caught up completely in this pass so temporary catch-up ID
+    /// sets can be cleared.
+    pub completed_mailboxes: Vec<String>,
+    /// `(remote_mailbox_id, remote_id)` pairs that were successfully fetched in this pass so
+    /// partial multi-pass catch-ups never re-download or skip messages.
+    pub fetched_remote_ids: Vec<(String, String)>,
     /// Custom remote folder names discovered on the mail server.
     pub discovered_folders: Vec<String>,
     /// Refreshed Proton session tokens to persist when SRP login or refresh ran.
     pub updated_proton_session: Option<StoredProtonSession>,
     /// Silently renewed OAuth2 token bundle to persist when refresh succeeded.
     pub updated_oauth_tokens: Option<OAuthTokenSet>,
+    /// Updated POP3 `UIDL` ledger recording only messages actually downloaded in this pass.
+    pub updated_pop3_ledger: Option<Pop3UidlLedger>,
 }
 
 /// Returns a clear, human-friendly provider label suitable for Settings and badges.
@@ -802,6 +841,8 @@ async fn ensure_fresh_oauth_token(
 struct ProviderSyncBatch {
     fetched: Vec<FetchedRemoteMessage>,
     updated_cursors: Vec<SyncCursor>,
+    completed_mailboxes: Vec<String>,
+    fetched_remote_ids: Vec<(String, String)>,
     discovered_folders: Vec<String>,
 }
 
@@ -832,6 +873,8 @@ async fn sync_via_provider(
 
     let mut fetched = Vec::new();
     let mut updated_cursors = Vec::new();
+    let mut completed_mailboxes = Vec::new();
+    let mut fetched_remote_ids = Vec::new();
     for (mb_id, role, custom_folder_name) in targets {
         if fetched.len() >= max_messages {
             break;
@@ -847,11 +890,30 @@ async fn sync_via_provider(
                 continue;
             }
         };
-        updated_cursors.push(delta.next_cursor);
+
+        // Exclude items already downloaded during an earlier partial pass and sort newest-first
+        // (highest server UID / most recent date first) so the latest mail always arrives first.
+        let mut unseen: Vec<_> = delta
+            .upserted
+            .into_iter()
+            .filter(|env| !cursors.is_remote_id_fetched(account_id, &mb_id, &env.remote_id))
+            .collect();
+        unseen.sort_by(|a, b| {
+            b.remote_uid
+                .cmp(&a.remote_uid)
+                .then_with(|| b.date.cmp(&a.date))
+                .then_with(|| b.remote_id.cmp(&a.remote_id))
+        });
+
+        let total_unseen = unseen.len();
         let remaining = max_messages.saturating_sub(fetched.len());
-        for env in delta.upserted.into_iter().take(remaining) {
+        let mut fetched_in_mb = 0usize;
+        let mut had_fetch_error = false;
+
+        for env in unseen.into_iter().take(remaining) {
             match provider.fetch_message(&mb_id, &env.remote_id).await {
                 Ok(raw_msg) => {
+                    fetched_remote_ids.push((mb_id.clone(), env.remote_id.clone()));
                     fetched.push(FetchedRemoteMessage {
                         remote_id: env.remote_id,
                         remote_mailbox_id: mb_id.clone(),
@@ -862,16 +924,27 @@ async fn sync_via_provider(
                         flags: map_proto_flags(&env.flags),
                         raw_rfc5322: raw_msg.raw_rfc5322,
                     });
+                    fetched_in_mb += 1;
                 }
                 Err(err) => {
-                    log::warn!("skipping message {} during sync: {err}", env.remote_id);
+                    had_fetch_error = true;
+                    log::warn!("retrying message {} on next sync: {err}", env.remote_id);
                 }
             }
+        }
+
+        // Advance the incremental cursor ONLY when every unseen message in this delta was
+        // downloaded cleanly; never skip unfetched or transiently failed items.
+        if !had_fetch_error && fetched_in_mb == total_unseen && !delta.has_more {
+            updated_cursors.push(delta.next_cursor);
+            completed_mailboxes.push(mb_id);
         }
     }
     Ok(ProviderSyncBatch {
         fetched,
         updated_cursors,
+        completed_mailboxes,
+        fetched_remote_ids,
         discovered_folders,
     })
 }
@@ -1111,10 +1184,13 @@ pub async fn sync_account_live(
     let updated_oauth_tokens =
         ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
     let mut updated_proton_session = None;
+    let mut updated_pop3_ledger = None;
     let batch = match account.provider {
         ProviderKind::LocalOnly => ProviderSyncBatch {
             fetched: Vec::new(),
             updated_cursors: Vec::new(),
+            completed_mailboxes: Vec::new(),
+            fetched_remote_ids: Vec::new(),
             discovered_folders: Vec::new(),
         },
         ProviderKind::Imap => {
@@ -1130,36 +1206,53 @@ pub async fn sync_account_live(
             sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Gmail => {
-            if effective_profile.secret.is_empty() {
-                return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+            if !effective_profile.use_xoauth2 {
+                if effective_profile.inbound_host.is_none() {
+                    effective_profile.inbound_host = Some("imap.gmail.com".to_owned());
+                    effective_profile.inbound_port = Some(993);
+                    effective_profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                let adapter = build_imap_adapter(&effective_profile)?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            } else {
+                if effective_profile.secret.is_empty() {
+                    return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+                }
+                let adapter = GmailRestAdapter::new(GmailConfig {
+                    api_base_url: effective_profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                    access_token: Zeroizing::new(effective_profile.secret.clone()),
+                    user_id: "me".to_owned(),
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
             }
-            let adapter = GmailRestAdapter::new(GmailConfig {
-                api_base_url: effective_profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
-                access_token: Zeroizing::new(effective_profile.secret.clone()),
-                user_id: "me".to_owned(),
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
-            if effective_profile.secret.is_empty() {
-                return Err("Missing Microsoft OAuth2 access token for this account.".to_owned());
+            if !effective_profile.use_xoauth2 && effective_profile.inbound_host.is_some() {
+                let adapter = build_imap_adapter(&effective_profile)?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            } else {
+                if effective_profile.secret.is_empty() {
+                    return Err(
+                        "Missing Microsoft OAuth2 access token for this account.".to_owned()
+                    );
+                }
+                let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                    graph_base_url: effective_profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                    ews_url: effective_profile.ews_url.clone(),
+                    eas_url: effective_profile.eas_url.clone(),
+                    access_token: Zeroizing::new(effective_profile.secret.clone()),
+                    shared_mailbox: None,
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
             }
-            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
-                graph_base_url: effective_profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
-                ews_url: effective_profile.ews_url.clone(),
-                eas_url: effective_profile.eas_url.clone(),
-                access_token: Zeroizing::new(effective_profile.secret.clone()),
-                shared_mailbox: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Pop3 => {
             let host = effective_profile
@@ -1169,6 +1262,7 @@ pub async fn sync_account_live(
             if effective_profile.secret.is_empty() {
                 return Err("Missing POP3 password for this account.".to_owned());
             }
+            let mut pop3_ledger = cursors.pop3_ledger(&account.id);
             let mut adapter = Pop3Adapter::new(
                 Pop3Config {
                     host: host.clone(),
@@ -1180,7 +1274,7 @@ pub async fn sync_account_live(
                     password: effective_profile.effective_login_secret(),
                     leave_policy: LeaveOnServerPolicy::AlwaysKeep,
                 },
-                Pop3UidlLedger::new(),
+                pop3_ledger.clone(),
             );
             if is_loopback_host(&host) {
                 let bridge_tls = build_loopback_bridge_tls_config(
@@ -1190,7 +1284,14 @@ pub async fn sync_account_live(
                 .map_err(|e| plain_protocol_error(&e))?;
                 adapter = adapter.with_tls_config(bridge_tls);
             }
-            sync_via_provider(&adapter, &account.id, cursors, max_messages, 0).await?
+            let pop_batch =
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 0).await?;
+            let now = Utc::now();
+            for msg in &pop_batch.fetched {
+                pop3_ledger.record_downloaded(msg.remote_id.clone(), now);
+            }
+            updated_pop3_ledger = Some(pop3_ledger);
+            pop_batch
         }
         ProviderKind::ProtonDirect => {
             if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge {
@@ -1240,9 +1341,12 @@ pub async fn sync_account_live(
         account_email: account.email.clone(),
         fetched: batch.fetched,
         updated_cursors: batch.updated_cursors,
+        completed_mailboxes: batch.completed_mailboxes,
+        fetched_remote_ids: batch.fetched_remote_ids,
         discovered_folders: batch.discovered_folders,
         updated_proton_session,
         updated_oauth_tokens,
+        updated_pop3_ledger,
     })
 }
 
@@ -1273,36 +1377,51 @@ pub async fn push_remote_mutation_live(
             push_mutation_to_provider(&adapter, mutation).await?;
         }
         ProviderKind::Gmail => {
-            if effective_profile.secret.is_empty() {
-                return Err("Missing Gmail OAuth2 access token.".to_owned());
+            if !effective_profile.use_xoauth2 {
+                if effective_profile.inbound_host.is_none() {
+                    effective_profile.inbound_host = Some("imap.gmail.com".to_owned());
+                    effective_profile.inbound_port = Some(993);
+                    effective_profile.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                let adapter = build_imap_adapter(&effective_profile)?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            } else {
+                if effective_profile.secret.is_empty() {
+                    return Err("Missing Gmail OAuth2 access token.".to_owned());
+                }
+                let adapter = GmailRestAdapter::new(GmailConfig {
+                    api_base_url: effective_profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                    access_token: Zeroizing::new(effective_profile.secret.clone()),
+                    user_id: "me".to_owned(),
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                push_mutation_to_provider(&adapter, mutation).await?;
             }
-            let adapter = GmailRestAdapter::new(GmailConfig {
-                api_base_url: effective_profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
-                access_token: Zeroizing::new(effective_profile.secret.clone()),
-                user_id: "me".to_owned(),
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            push_mutation_to_provider(&adapter, mutation).await?;
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
-            if effective_profile.secret.is_empty() {
-                return Err("Missing Microsoft OAuth2 access token.".to_owned());
+            if !effective_profile.use_xoauth2 && effective_profile.inbound_host.is_some() {
+                let adapter = build_imap_adapter(&effective_profile)?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            } else {
+                if effective_profile.secret.is_empty() {
+                    return Err("Missing Microsoft OAuth2 access token.".to_owned());
+                }
+                let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                    graph_base_url: effective_profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                    ews_url: effective_profile.ews_url.clone(),
+                    eas_url: effective_profile.eas_url.clone(),
+                    access_token: Zeroizing::new(effective_profile.secret.clone()),
+                    shared_mailbox: None,
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                push_mutation_to_provider(&adapter, mutation).await?;
             }
-            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
-                graph_base_url: effective_profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
-                ews_url: effective_profile.ews_url.clone(),
-                eas_url: effective_profile.eas_url.clone(),
-                access_token: Zeroizing::new(effective_profile.secret.clone()),
-                shared_mailbox: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            push_mutation_to_provider(&adapter, mutation).await?;
         }
         ProviderKind::ProtonDirect => {
             if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge {
@@ -1423,42 +1542,58 @@ pub async fn send_message_live(
                 .map_err(|e| plain_protocol_error(&e))
         }
         ProviderKind::Gmail => {
-            if profile.secret.is_empty() {
-                return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+            if !profile.use_xoauth2 {
+                let mut smtp_profile = profile.clone();
+                if smtp_profile.smtp_host.is_none() {
+                    smtp_profile.smtp_host = Some("smtp.gmail.com".to_owned());
+                    smtp_profile.smtp_port = Some(465);
+                    smtp_profile.smtp_tls = Some(TlsMode::ImplicitTls);
+                }
+                send_esmtp_for_profile(&smtp_profile, outbound).await
+            } else {
+                if profile.secret.is_empty() {
+                    return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
+                }
+                let adapter = GmailRestAdapter::new(GmailConfig {
+                    api_base_url: profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                    access_token: Zeroizing::new(profile.secret.clone()),
+                    user_id: "me".to_owned(),
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
             }
-            let adapter = GmailRestAdapter::new(GmailConfig {
-                api_base_url: profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
-                access_token: Zeroizing::new(profile.secret.clone()),
-                user_id: "me".to_owned(),
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            adapter
-                .send_message(outbound)
-                .await
-                .map_err(|e| plain_protocol_error(&e))
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
-            if profile.secret.is_empty() {
-                return Err("Missing Microsoft OAuth2 access token for this account.".to_owned());
+            if !profile.use_xoauth2 && profile.smtp_host.is_some() {
+                send_esmtp_for_profile(profile, outbound).await
+            } else {
+                if profile.secret.is_empty() {
+                    return Err(
+                        "Missing Microsoft OAuth2 access token for this account.".to_owned()
+                    );
+                }
+                let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                    graph_base_url: profile
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                    ews_url: profile.ews_url.clone(),
+                    eas_url: profile.eas_url.clone(),
+                    access_token: Zeroizing::new(profile.secret.clone()),
+                    shared_mailbox: None,
+                })
+                .map_err(|e| plain_protocol_error(&e))?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
             }
-            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
-                graph_base_url: profile
-                    .api_base_url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
-                ews_url: profile.ews_url.clone(),
-                eas_url: profile.eas_url.clone(),
-                access_token: Zeroizing::new(profile.secret.clone()),
-                shared_mailbox: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
-            adapter
-                .send_message(outbound)
-                .await
-                .map_err(|e| plain_protocol_error(&e))
         }
         ProviderKind::ProtonDirect => {
             if profile.bridge_mode == BridgeTransportMode::ProtonBridge {
@@ -1683,5 +1818,255 @@ mod tests {
             &overrides,
         );
         assert_eq!(sep.effective_login_secret().as_str(), "s3cr3t");
+    }
+
+    #[test]
+    fn gmail_app_password_uses_imap_and_smtp_without_forcing_xoauth2() {
+        let profile = AccountConnectionProfile::build(
+            "alice@gmail.com",
+            ProviderKind::Gmail,
+            None,
+            "abcd efgh ijkl mnop",
+            &ManualServerOverrides::default(),
+        );
+        assert!(
+            !profile.use_xoauth2,
+            "App Password login must not force XOAUTH2"
+        );
+        assert_eq!(profile.inbound_host.as_deref(), Some("imap.gmail.com"));
+        assert_eq!(profile.smtp_host.as_deref(), Some("smtp.gmail.com"));
+    }
+
+    #[tokio::test]
+    async fn sync_via_provider_fetches_newest_first_without_skipping_or_duplicating() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        use ecclesiamail_protocols::{
+            BoxFuture, FlagMutation, IdleEvent, Mailbox, MailboxRole as ProtoRole, MessageEnvelope,
+            ProtocolResult, ProviderCapabilities, RawMessage, SyncDelta,
+        };
+
+        struct StubImap {
+            total_uids: u64,
+            fail_once_uid: Mutex<Option<u64>>,
+        }
+
+        impl EmailProvider for StubImap {
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    protocol_name: "imap-test".to_owned(),
+                    supports_idle_push: false,
+                    supports_condstore: false,
+                    supports_multi_label: false,
+                    supports_server_search: false,
+                    supports_delegation: false,
+                    supports_native_send: false,
+                    max_message_bytes: None,
+                }
+            }
+
+            fn list_mailboxes(&self) -> BoxFuture<'_, ProtocolResult<Vec<Mailbox>>> {
+                let total = self.total_uids;
+                Box::pin(async move {
+                    Ok(vec![Mailbox {
+                        id: "INBOX".to_owned(),
+                        name: "Inbox".to_owned(),
+                        delimiter: Some('/'),
+                        role: ProtoRole::Inbox,
+                        uid_validity: Some(7),
+                        uid_next: Some(total + 1),
+                        highest_mod_seq: None,
+                        total_messages: total,
+                        unread_messages: total,
+                        selectable: true,
+                        delegated_owner: None,
+                    }])
+                })
+            }
+
+            fn sync_delta(&self, cursor: &SyncCursor) -> BoxFuture<'_, ProtocolResult<SyncDelta>> {
+                let start = cursor.highest_uid.map_or(1, |h| h + 1);
+                let total = self.total_uids;
+                Box::pin(async move {
+                    let mut upserted = Vec::new();
+                    for uid in start..=total {
+                        let mut mbs = BTreeSet::new();
+                        mbs.insert("INBOX".to_owned());
+                        upserted.push(MessageEnvelope {
+                            remote_id: uid.to_string(),
+                            remote_uid: Some(uid),
+                            canonical_msg_id: format!("msg-{uid}@test.example"),
+                            remote_thread_id: None,
+                            mailbox_ids: mbs,
+                            from: None,
+                            to: Vec::new(),
+                            cc: Vec::new(),
+                            subject: format!("Message {uid}"),
+                            date: Utc::now(),
+                            snippet: None,
+                            flags: FlagSet::new(),
+                            size_bytes: 64,
+                            mod_seq: None,
+                            in_reply_to: None,
+                            references: Vec::new(),
+                            has_attachments: false,
+                        });
+                    }
+                    Ok(SyncDelta {
+                        upserted,
+                        flag_changes: Vec::new(),
+                        vanished_ids: Vec::new(),
+                        next_cursor: SyncCursor {
+                            mailbox_id: "INBOX".to_owned(),
+                            uid_validity: Some(7),
+                            highest_uid: Some(total),
+                            highest_mod_seq: None,
+                            state_token: None,
+                        },
+                        has_more: false,
+                    })
+                })
+            }
+
+            fn fetch_message(
+                &self,
+                _mailbox_id: &str,
+                remote_id: &str,
+            ) -> BoxFuture<'_, ProtocolResult<RawMessage>> {
+                let uid = remote_id.parse::<u64>().unwrap_or(0);
+                let should_fail = {
+                    let mut guard = self.fail_once_uid.lock().expect("lock");
+                    if *guard == Some(uid) {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let remote_id = remote_id.to_owned();
+                Box::pin(async move {
+                    if should_fail {
+                        return Err(ProtocolError::Transport("transient blip".to_owned()));
+                    }
+                    let raw = format!(
+                        "From: a@test.example\r\nTo: b@test.example\r\nMessage-ID: <msg-{remote_id}@test.example>\r\nSubject: Msg {remote_id}\r\n\r\nBody {remote_id}\r\n"
+                    )
+                    .into_bytes();
+                    Ok(RawMessage {
+                        envelope: MessageEnvelope {
+                            remote_id: remote_id.clone(),
+                            remote_uid: Some(uid),
+                            canonical_msg_id: format!("msg-{remote_id}@test.example"),
+                            remote_thread_id: None,
+                            mailbox_ids: BTreeSet::new(),
+                            from: None,
+                            to: Vec::new(),
+                            cc: Vec::new(),
+                            subject: format!("Msg {remote_id}"),
+                            date: Utc::now(),
+                            snippet: None,
+                            flags: FlagSet::new(),
+                            size_bytes: raw.len() as u64,
+                            mod_seq: None,
+                            in_reply_to: None,
+                            references: Vec::new(),
+                            has_attachments: false,
+                        },
+                        raw_rfc5322: raw,
+                    })
+                })
+            }
+
+            fn apply_flags(
+                &self,
+                _mailbox_id: &str,
+                _remote_ids: &[String],
+                _mutation: &FlagMutation,
+            ) -> BoxFuture<'_, ProtocolResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn move_message(
+                &self,
+                _source_mailbox: &str,
+                _dest_mailbox: &str,
+                _remote_ids: &[String],
+            ) -> BoxFuture<'_, ProtocolResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn send_message(
+                &self,
+                _message: &OutboundMessage,
+            ) -> BoxFuture<'_, ProtocolResult<SendReceipt>> {
+                Box::pin(async { Err(ProtocolError::Unsupported("stub".to_owned())) })
+            }
+
+            fn idle_watch(
+                &self,
+                _mailbox_id: &str,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, ProtocolResult<IdleEvent>> {
+                Box::pin(async { Ok(IdleEvent::Timeout) })
+            }
+        }
+
+        let stub = StubImap {
+            total_uids: 40,
+            fail_once_uid: Mutex::new(Some(35)),
+        };
+        let acc = AccountId::new("acc-imap-test");
+        let mut cursors = PersistedSyncCursors::default();
+
+        // Pass 1 (cap 30): fetches newest 30 (UIDs 40..=11) minus transient failure on UID 35 -> 29 fetched, cursor NOT advanced!
+        let pass1 = sync_via_provider(&stub, &acc, &cursors, 30, 0)
+            .await
+            .expect("pass 1");
+        assert_eq!(pass1.fetched.len(), 29);
+        assert_eq!(
+            pass1.fetched[0].remote_uid,
+            Some(40),
+            "newest message must arrive first"
+        );
+        assert!(
+            pass1.updated_cursors.is_empty(),
+            "cursor must not advance while unfetched or failed messages remain"
+        );
+        for (mb, rid) in &pass1.fetched_remote_ids {
+            cursors.record_fetched_remote_id(&acc, mb, rid.clone());
+        }
+
+        // Pass 2 (cap 30): fetches remaining 11 unseen messages (UID 35 retry + UIDs 10..=1), zero duplicates, cursor advances to 40!
+        let pass2 = sync_via_provider(&stub, &acc, &cursors, 30, 0)
+            .await
+            .expect("pass 2");
+        assert_eq!(pass2.fetched.len(), 11);
+        assert_eq!(pass2.updated_cursors.len(), 1);
+        assert_eq!(pass2.updated_cursors[0].highest_uid, Some(40));
+        for cur in pass2.updated_cursors {
+            cursors.put_cursor(&acc, cur);
+        }
+        for mb in pass2.completed_mailboxes {
+            cursors.clear_fetched_remote_ids(&acc, &mb);
+        }
+
+        let all_uids: BTreeSet<u64> = pass1
+            .fetched
+            .iter()
+            .chain(&pass2.fetched)
+            .filter_map(|m| m.remote_uid)
+            .collect();
+        assert_eq!(
+            all_uids.len(),
+            40,
+            "all 40 messages collected with zero skips"
+        );
+
+        // Pass 3: cursor is at 40, nothing new -> 0 fetched!
+        let pass3 = sync_via_provider(&stub, &acc, &cursors, 30, 0)
+            .await
+            .expect("pass 3");
+        assert!(pass3.fetched.is_empty());
     }
 }

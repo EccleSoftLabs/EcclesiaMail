@@ -164,7 +164,9 @@ pub struct AppSettings {
     pub signature_text: String,
     /// Named visual HTML signatures bound globally or per-account/alias.
     pub html_signatures: Vec<HtmlSignature>,
-    /// Configured CalDAV / CardDAV accounts (including local Aster Bridge on `127.0.0.1:1081`).
+    /// Legacy plaintext CalDAV / CardDAV configs migrated automatically into encrypted `VaultPool`
+    /// on startup and never serialized back to `settings.toml`.
+    #[serde(default, skip_serializing)]
     pub dav_configs: Vec<DavAccountConfig>,
     /// Whether closing the main window hides EcclesiaMail to the system tray instead of exiting.
     pub close_to_tray: bool,
@@ -989,5 +991,24 @@ mod tests {
         assert!(debug_str.contains("VaultKeyMaterial"));
         assert!(debug_str.contains("enclave_backed"));
         assert!(debug_str.contains(".."));
+    }
+
+    #[test]
+    fn dav_passwords_are_never_written_to_plaintext_settings_toml() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = AppSettings::default();
+        settings
+            .dav_configs
+            .push(DavAccountConfig::for_aster_bridge(
+                "alice@example.org",
+                "SUPER-SECRET-DAV-PASS-8841",
+            ));
+        settings.save_to_dir(dir.path()).expect("save settings");
+        let raw_toml =
+            std::fs::read_to_string(dir.path().join("settings.toml")).expect("read settings.toml");
+        assert!(
+            !raw_toml.contains("SUPER-SECRET-DAV-PASS-8841"),
+            "DAV credentials must never be written to plaintext settings.toml"
+        );
     }
 }

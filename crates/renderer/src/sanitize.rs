@@ -1718,12 +1718,14 @@ pub fn analyze_url_phishing(raw_url: &str, visible_text: Option<&str>) -> Option
     }
 
     // 3. Detect visible link text impersonating a different domain (e.g. text says
-    //    `https://bank.example.com` while href points to `https://evil.test`).
+    //    `https://bank.example.com` or `www.barclays.co.uk` while href points to `evil.co.uk`),
+    //    or visible text naming a well-known brand while linking to an unrelated or lookalike host
+    //    (e.g. `"Open PayPal"` -> `paypal.com.evil.com`, `paypa1.com`, `secure-paypal-login.com`).
+    let actual_base = registrable_tail(&raw_host);
     if let Some(text) = visible_text {
         let trimmed = text.trim();
         if let Some(claimed_host) = extract_claimed_host_from_text(trimmed) {
             let claimed_base = registrable_tail(&claimed_host);
-            let actual_base = registrable_tail(&raw_host);
             if !claimed_base.is_empty() && claimed_base != actual_base {
                 let skeleton = confusable_skeleton(&raw_host);
                 return Some(PhishingAlert {
@@ -1736,6 +1738,31 @@ pub fn analyze_url_phishing(raw_url: &str, visible_text: Option<&str>) -> Option
                 });
             }
         }
+        if brand_text_mismatches_host(trimmed, &actual_base) {
+            let skeleton = confusable_skeleton(&raw_host);
+            return Some(PhishingAlert {
+                url: parsed.to_string(),
+                raw_host: raw_host.clone(),
+                unicode_host: raw_host,
+                reason: PhishingReason::DisplayDomainMismatch,
+                skeleton,
+                severity: AlertSeverity::High,
+            });
+        }
+    }
+
+    // 4. Detect deceptive subdomain impersonation where a well-known brand domain appears in a
+    //    subdomain of an unrelated registrable domain (e.g., `paypal.com.evil.com`).
+    if subdomain_impersonates_known_brand(&raw_host, &actual_base) {
+        let skeleton = confusable_skeleton(&raw_host);
+        return Some(PhishingAlert {
+            url: parsed.to_string(),
+            raw_host: raw_host.clone(),
+            unicode_host: raw_host,
+            reason: PhishingReason::DisplayDomainMismatch,
+            skeleton,
+            severity: AlertSeverity::High,
+        });
     }
 
     None
@@ -2006,12 +2033,150 @@ fn extract_claimed_host_from_text(text: &str) -> Option<String> {
     None
 }
 
+const KNOWN_MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk", "nhs.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au", "co.nz", "org.nz",
+    "net.nz", "govt.nz", "ac.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "ed.jp", "com.br",
+    "org.br", "net.br", "gov.br", "edu.br", "co.in", "org.in", "net.in", "gov.in", "ac.in",
+    "co.za", "org.za", "gov.za", "ac.za", "com.sg", "org.sg", "edu.sg", "gov.sg", "com.hk",
+    "org.hk", "edu.hk", "gov.hk", "com.mx", "org.mx", "gob.mx", "com.ar", "org.ar", "com.tr",
+    "org.tr", "gov.tr", "co.kr", "or.kr", "go.kr", "ac.kr", "com.tw", "org.tw", "edu.tw", "com.cn",
+    "org.cn", "gov.cn", "edu.cn", "co.id", "or.id", "go.id", "com.my", "org.my", "gov.my",
+    "com.ph", "org.ph", "com.ng", "org.ng", "gov.ng", "edu.ng", "co.ke", "or.ke", "co.il",
+    "org.il", "ac.il", "com.ua", "org.ua", "com.pl", "net.pl", "org.pl", "com.es", "org.es",
+    "com.pt", "co.th", "or.th", "com.vn", "com.sa", "com.ae", "com.eg", "com.pk", "com.bd",
+    "com.co", "com.pe", "com.ec", "com.gh",
+];
+
+const HIGH_TARGET_BRANDS: &[(&str, &[&str])] = &[
+    ("paypal", &["paypal.com", "paypal.me"]),
+    ("apple", &["apple.com", "icloud.com"]),
+    ("icloud", &["icloud.com", "apple.com"]),
+    (
+        "microsoft",
+        &[
+            "microsoft.com",
+            "live.com",
+            "outlook.com",
+            "office.com",
+            "office365.com",
+            "microsoftonline.com",
+            "azure.com",
+        ],
+    ),
+    (
+        "outlook",
+        &["outlook.com", "live.com", "microsoft.com", "office.com"],
+    ),
+    (
+        "google",
+        &["google.com", "gmail.com", "googleapis.com", "youtube.com"],
+    ),
+    ("gmail", &["gmail.com", "google.com"]),
+    (
+        "amazon",
+        &[
+            "amazon.com",
+            "amazon.co.uk",
+            "amazon.de",
+            "amazon.ca",
+            "amazon.fr",
+            "amazon.co.jp",
+            "amazon.in",
+            "amazon.com.au",
+            "a.co",
+        ],
+    ),
+    ("barclays", &["barclays.co.uk", "barclays.com"]),
+    ("hsbc", &["hsbc.co.uk", "hsbc.com"]),
+    ("chase", &["chase.com", "jpmorgan.com"]),
+    ("bank of america", &["bankofamerica.com", "bofa.com"]),
+    ("wells fargo", &["wellsfargo.com"]),
+    ("citibank", &["citi.com", "citibank.com"]),
+    ("stripe", &["stripe.com"]),
+    ("docusign", &["docusign.com", "docusign.net"]),
+    ("dropbox", &["dropbox.com", "dropboxusercontent.com"]),
+    ("github", &["github.com", "github.io"]),
+    ("linkedin", &["linkedin.com", "lnkd.in"]),
+    ("netflix", &["netflix.com"]),
+    ("coinbase", &["coinbase.com"]),
+    ("binance", &["binance.com", "binance.us"]),
+    ("proton", &["proton.me", "protonmail.com", "proton.ch"]),
+    (
+        "yahoo",
+        &["yahoo.com", "yahoo.co.uk", "yahoo.co.jp", "ymail.com"],
+    ),
+    ("fedex", &["fedex.com"]),
+    ("dhl", &["dhl.com"]),
+    ("usps", &["usps.com"]),
+];
+
+fn contains_word_phrase(haystack_lower: &str, needle: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle_len = needle.len();
+    let mut start = 0usize;
+    while let Some(pos) = haystack_lower[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_idx = abs + needle_len;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn brand_text_mismatches_host(visible_text: &str, actual_base: &str) -> bool {
+    if actual_base.is_empty() {
+        return false;
+    }
+    let lower = visible_text.to_ascii_lowercase();
+    for &(brand, allowed_domains) in HIGH_TARGET_BRANDS {
+        if contains_word_phrase(&lower, brand) && !allowed_domains.contains(&actual_base) {
+            return true;
+        }
+    }
+    false
+}
+
+fn subdomain_impersonates_known_brand(raw_host: &str, actual_base: &str) -> bool {
+    let Some(prefix) = raw_host
+        .strip_suffix(actual_base)
+        .and_then(|p| p.strip_suffix('.'))
+    else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    for &(_brand, allowed_domains) in HIGH_TARGET_BRANDS {
+        if allowed_domains.contains(&actual_base) {
+            continue;
+        }
+        for &domain in allowed_domains {
+            if prefix == domain || prefix.ends_with(&format!(".{domain}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn registrable_tail(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3 {
+        let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if KNOWN_MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+            return format!("{}.{last_two}", parts[parts.len() - 3]);
+        }
+    }
     if parts.len() >= 2 {
         format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
     } else {
-        host.to_string()
+        clean
     }
 }
 
