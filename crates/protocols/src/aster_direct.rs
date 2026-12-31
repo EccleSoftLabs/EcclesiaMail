@@ -107,7 +107,7 @@ const PQ_TRANSCRIPT_LABEL: &[u8] = b"aster-inbound-pq-v3";
 
 /// Persistent post-quantum device identity (`Ed25519` + `ML-KEM-768` + `X25519`) sealed inside
 /// `AccountConnectionProfile` for zero-bridge Aster Mail Direct authentication and vault unlock.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsterDeviceIdentity {
     /// Server-assigned device UUID once pairing has been confirmed.
     #[serde(default)]
@@ -633,10 +633,8 @@ impl fmt::Debug for AsterUnlockedVault {
 
 #[derive(Clone)]
 struct AsterRuntimeSession {
-    user_id: String,
     email: String,
     access_token: Zeroizing<String>,
-    refresh_token: Option<Zeroizing<String>>,
     vault: AsterUnlockedVault,
 }
 
@@ -1573,10 +1571,8 @@ impl AsterDirectAdapter {
 
         if let Ok(mut guard) = self.runtime_session.lock() {
             *guard = Some(AsterRuntimeSession {
-                user_id,
                 email,
                 access_token: Zeroizing::new(access_token),
-                refresh_token: refresh_token.map(Zeroizing::new),
                 vault: unlocked_vault,
             });
         }
