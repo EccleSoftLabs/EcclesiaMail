@@ -358,7 +358,7 @@ fn settings_content(
                     ui_input(
                         filter,
                         move || SharedString::from(t!("settings.search_placeholder")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .test_id("settings-search-input"),
                 )
@@ -603,7 +603,7 @@ fn appearance_tab(store: AppStore) -> View {
                             ui_button(
                                 move || SharedString::from(t!("look.reset_defaults")),
                                 ButtonVariant::Ghost,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Undo),
                                 move || store.set_theme_choice(ThemeChoice::default()),
                             )
@@ -1036,13 +1036,13 @@ fn appearance_tab(store: AppStore) -> View {
                                     }
                                 },
                             )
-                            .min_w(px(110.0))
+                            .min_w(px(108.0))
                             .test_id("settings-ui-icon-size-select"),
                         )
                         .child(ui_icon_button(
                             UiIcon::Minus,
                             move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || {
                                 store.set_ui_icon_size(store.ui_icon_size.get_untracked() - 2.0);
@@ -1051,7 +1051,7 @@ fn appearance_tab(store: AppStore) -> View {
                         .child(ui_icon_button(
                             UiIcon::Plus,
                             move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || {
                                 store.set_ui_icon_size(store.ui_icon_size.get_untracked() + 2.0);
@@ -1298,13 +1298,13 @@ fn appearance_tab(store: AppStore) -> View {
                                     }
                                 },
                             )
-                            .min_w(px(110.0))
+                            .min_w(px(108.0))
                             .test_id("settings-app-font-size-select"),
                         )
                         .child(ui_icon_button(
                             UiIcon::Minus,
                             move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || {
                                 store.set_app_font_size(store.app_font_size.get_untracked() - 1.0);
@@ -1313,7 +1313,7 @@ fn appearance_tab(store: AppStore) -> View {
                         .child(ui_icon_button(
                             UiIcon::Plus,
                             move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || {
                                 store.set_app_font_size(store.app_font_size.get_untracked() + 1.0);
@@ -1379,20 +1379,20 @@ fn appearance_tab(store: AppStore) -> View {
                                     }
                                 },
                             )
-                            .min_w(px(110.0))
+                            .min_w(px(108.0))
                             .test_id("settings-ui-zoom-select"),
                         )
                         .child(ui_icon_button(
                             UiIcon::Minus,
                             move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || store.set_ui_zoom(store.ui_zoom.get_untracked() - 0.1),
                         ))
                         .child(ui_icon_button(
                             UiIcon::Plus,
                             move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || store.set_ui_zoom(store.ui_zoom.get_untracked() + 0.1),
                         )),
@@ -1495,7 +1495,7 @@ fn accounts_tab(store: AppStore) -> View {
                                                     SharedString::from(t!("settings.account_test"))
                                                 },
                                                 ButtonVariant::Outline,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Refresh),
                                                 move || {
                                                     store.test_account_connection_live(&id_test)
@@ -1508,7 +1508,7 @@ fn accounts_tab(store: AppStore) -> View {
                                                     ))
                                                 },
                                                 ButtonVariant::Ghost,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Trash),
                                                 move || store.remove_account(&id_rm),
                                             ))
@@ -1519,7 +1519,7 @@ fn accounts_tab(store: AppStore) -> View {
                 .child(ui_button(
                     move || SharedString::from(t!("onboarding.add_account")),
                     ButtonVariant::Primary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Plus),
                     move || store.open_onboarding(),
                 )),
@@ -1563,7 +1563,7 @@ fn accounts_tab(store: AppStore) -> View {
                                     })
                                 },
                                 ButtonVariant::Secondary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Refresh),
                                 move || store.sync_dav_accounts_now(),
                             )
@@ -1589,14 +1589,14 @@ fn accounts_tab(store: AppStore) -> View {
                                     }
                                 },
                             )
-                            .min_w(px(180.0))
+                            .min_w(px(184.0))
                             .test_id("dav-preset-select"),
                         )
                         .child(
                             ui_input(
                                 dav_user,
                                 move || SharedString::from(t!("dav.username_placeholder")),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             )
                             .flex_1()
                             .min_w(px(160.0)),
@@ -1605,7 +1605,7 @@ fn accounts_tab(store: AppStore) -> View {
                             ui_input(
                                 dav_secret,
                                 move || SharedString::from(t!("dav.password_placeholder")),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             )
                             .masked(true)
                             .flex_1()
@@ -1623,7 +1623,7 @@ fn accounts_tab(store: AppStore) -> View {
                         ui_input(
                             dav_custom_url,
                             move || SharedString::from(t!("dav.custom_url_placeholder")),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                         )
                     },
                 ))
@@ -1646,7 +1646,7 @@ fn accounts_tab(store: AppStore) -> View {
                             ui_button(
                                 move || SharedString::from(t!("dav.add_account_btn")),
                                 ButtonVariant::Primary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Plus),
                                 move || {
                                     let preset = dav_preset.get_untracked();
@@ -1714,7 +1714,7 @@ fn accounts_tab(store: AppStore) -> View {
                                 .child(ui_button(
                                     move || SharedString::from(t!("settings.account_remove")),
                                     ButtonVariant::Ghost,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Trash),
                                     move || store.remove_dav_config(idx),
                                 )),
@@ -1750,7 +1750,7 @@ fn accounts_tab(store: AppStore) -> View {
                         ui_button(
                             "Save",
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Save),
                             move || {
                                 store.save_vacation_responder(
@@ -1837,7 +1837,7 @@ fn privacy_tab(store: AppStore) -> View {
                         .child(ui_input(
                             store.ohttp_relay_url,
                             move || SharedString::from(t!("settings.ohttp_relay_placeholder")),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                         )),
                 )
                 .child(ui_separator())
@@ -1949,7 +1949,7 @@ fn privacy_tab(store: AppStore) -> View {
                                     })
                                 },
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Key),
                                 move || {
                                     let next = !reveal_recovery.get_untracked();
@@ -1964,7 +1964,7 @@ fn privacy_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.recovery_key_copy")),
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Copy),
                             move || {
                                 if let Some(key) = ensure_recovery_key() {
@@ -1981,7 +1981,7 @@ fn privacy_tab(store: AppStore) -> View {
                             ui_button(
                                 move || SharedString::from(t!("settings.backup_mark_saved")),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Check),
                                 move || store.mark_recovery_key_backed_up(),
                             )
@@ -1996,7 +1996,7 @@ fn privacy_tab(store: AppStore) -> View {
                                         SharedString::from(t!("settings.recovery_key_regenerate"))
                                     },
                                     ButtonVariant::Ghost,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Refresh),
                                     move || {
                                         let _ = store.regenerate_recovery_key();
@@ -2032,7 +2032,7 @@ fn privacy_tab(store: AppStore) -> View {
                 .child(view().flex_row().flex_wrap().gap_2().child(ui_button(
                     move || SharedString::from(t!("settings.e2ee_copy_own_key")),
                     ButtonVariant::Secondary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Copy),
                     move || {
                         if let Some(pk) = store.own_pqc_public_key_b64() {
@@ -2052,7 +2052,7 @@ fn privacy_tab(store: AppStore) -> View {
                         .child(ui_input(
                             e2ee_email,
                             move || SharedString::from(t!("settings.e2ee_contact_email")),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                         ))
                         .child(ui_textarea(
                             e2ee_pubkey,
@@ -2070,7 +2070,7 @@ fn privacy_tab(store: AppStore) -> View {
                         .child(view().flex_row().justify_end().child(ui_button(
                             move || SharedString::from(t!("settings.e2ee_import_btn")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Key),
                             move || {
                                 let em = e2ee_email.get_untracked();
@@ -2110,7 +2110,7 @@ fn privacy_tab(store: AppStore) -> View {
                                 .child(ui_button(
                                     move || SharedString::from(t!("settings.account_remove")),
                                     ButtonVariant::Ghost,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Trash),
                                     move || store.remove_recipient_pqc_key(&rm_addr),
                                 )),
@@ -2128,7 +2128,7 @@ fn privacy_tab(store: AppStore) -> View {
                     .child(ui_button(
                         move || SharedString::from(t!("settings.default_apps_register")),
                         ButtonVariant::Secondary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Check),
                         move || {
                             if let Ok(exe) = std::env::current_exe() {
@@ -2142,7 +2142,7 @@ fn privacy_tab(store: AppStore) -> View {
                     .child(ui_button(
                         move || SharedString::from(t!("settings.default_apps_open")),
                         ButtonVariant::Outline,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::ExternalLink),
                         move || {
                             let _ = ecclesiamail_platform::associations::open_default_apps();
@@ -2175,7 +2175,7 @@ fn shortcuts_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.shortcuts_reset")),
                             ButtonVariant::Ghost,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Undo),
                             move || store.reset_custom_shortcuts(),
                         )),
@@ -2217,7 +2217,7 @@ fn shortcuts_tab(store: AppStore) -> View {
                                 }
                             },
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             None,
                             move || {
                                 if is_recording_this.get_untracked() {
@@ -2284,7 +2284,7 @@ fn packs_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.packs_verify_file")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::FolderOpen),
                             move || {
                                 spawn(async move {
@@ -2352,7 +2352,7 @@ fn portability_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.export_mbox")),
                             ButtonVariant::Primary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Upload),
                             move || {
                                 let _ = store.export_vault_mbox();
@@ -2361,7 +2361,7 @@ fn portability_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.import_mbox")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Download),
                             move || {
                                 spawn(async move {
@@ -2388,7 +2388,7 @@ fn portability_tab(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("settings.import_pst")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Download),
                             move || {
                                 spawn(async move {
@@ -2488,7 +2488,7 @@ fn intelligence_tab(store: AppStore) -> View {
                             .child(ui_input(
                                 store.byok_endpoint,
                                 move || SharedString::from("http://127.0.0.1:11434"),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             ))
                             .child(
                                 text(move || t!("settings.ai_byok_key"))
@@ -2498,7 +2498,7 @@ fn intelligence_tab(store: AppStore) -> View {
                             .child(ui_input(
                                 byok_api_key,
                                 move || SharedString::from(t!("settings.ai_byok_key")),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             ))
                     },
                 ))
@@ -2843,7 +2843,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                 SharedString::from(t!("updates.review_details"))
                                             },
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             move || {
                                                 close_settings();
@@ -2858,7 +2858,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                 ui_button(
                                                     move || SharedString::from(lbl.clone()),
                                                     ButtonVariant::Primary,
-                                                    ControlSize::Sm,
+                                                    ControlSize::Md,
                                                     Some(UiIcon::Download),
                                                     move || store.download_available_update(),
                                                 )
@@ -2872,7 +2872,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                         ))
                                                     },
                                                     ButtonVariant::Primary,
-                                                    ControlSize::Sm,
+                                                    ControlSize::Md,
                                                     Some(UiIcon::ExternalLink),
                                                     move || {
                                                         open_browser_url(release_url.clone());
@@ -2887,7 +2887,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                 UpdatePhase::Downloading => ui_button(
                                     move || SharedString::from(t!("updates.cancel_download")),
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Close),
                                     move || store.cancel_update_download(),
                                 )
@@ -2904,7 +2904,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                 SharedString::from(t!("updates.install_on_quit"))
                                             },
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             move || store.install_update_on_quit(),
                                         )
@@ -2916,7 +2916,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                                 SharedString::from(t!("updates.install_relaunch"))
                                             },
                                             ButtonVariant::Primary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Package),
                                             move || store.install_ready_update(),
                                         )
@@ -2926,7 +2926,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                 UpdatePhase::ScheduledOnQuit => ui_button(
                                     move || SharedString::from(t!("updates.install_relaunch_now")),
                                     ButtonVariant::Primary,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Package),
                                     move || store.install_ready_update(),
                                 )
@@ -2935,7 +2935,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                                 _ => ui_button(
                                     move || SharedString::from(t!("updates.check_now")),
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Refresh),
                                     move || store.check_for_updates(true),
                                 )
@@ -2998,7 +2998,7 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
                     ui_button(
                         move || SharedString::from(t!("nav.about")),
                         ButtonVariant::Outline,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Info),
                         move || {
                             close_settings();
@@ -3053,7 +3053,7 @@ fn advanced_opt_px_select(
                 }
             },
         )
-        .min_w(px(164.0))
+        .min_w(px(184.0))
         .test_id(test_id),
     )
 }
@@ -3114,14 +3114,14 @@ fn advanced_sidebar_px_stepper(
                         }
                     },
                 )
-                .min_w(px(110.0))
+                .min_w(px(108.0))
                 .test_id(test_id),
             )
             .child(
                 ui_icon_button(
                     UiIcon::Minus,
                     move || Some(SharedString::from(t!("settings.advanced_decrease"))),
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     || false,
                     move || {
                         let cur = getter(store.theme_choice.get_untracked().look.advanced);
@@ -3135,7 +3135,7 @@ fn advanced_sidebar_px_stepper(
                 ui_icon_button(
                     UiIcon::Plus,
                     move || Some(SharedString::from(t!("settings.advanced_increase"))),
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     || false,
                     move || {
                         let cur = getter(store.theme_choice.get_untracked().look.advanced);
@@ -3299,7 +3299,7 @@ fn advanced_tab(store: AppStore) -> View {
                                 ui_button(
                                     move || SharedString::from(t!("settings.advanced_copy_json")),
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Copy),
                                     move || {
                                         let payload =
@@ -3319,7 +3319,7 @@ fn advanced_tab(store: AppStore) -> View {
                                 ui_button(
                                     move || SharedString::from(t!("look.reset_defaults")),
                                     ButtonVariant::Ghost,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Undo),
                                     move || {
                                         store.reset_advanced_theme();
@@ -3530,7 +3530,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-border-width-select"),
                 ))
                 .child(ui_separator())
@@ -3567,7 +3567,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-card-border-select"),
                 ))
                 .child(ui_separator())
@@ -3599,7 +3599,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-card-shadow-select"),
                 ))
                 .child(ui_separator())
@@ -3631,7 +3631,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-popover-shadow-select"),
                 ))
                 .child(ui_separator())
@@ -3663,7 +3663,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-input-shadow-select"),
                 ))
                 .child(ui_separator())
@@ -3697,7 +3697,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-ring-width-select"),
                 ))
                 .child(ui_separator())
@@ -3741,7 +3741,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-icon-stroke-select"),
                 )),
         )
@@ -3817,7 +3817,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-button-weight-select"),
                 ))
                 .child(ui_separator())
@@ -3851,7 +3851,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-duration-select"),
                 ))
                 .child(ui_separator())
@@ -3895,7 +3895,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-scale-active-select"),
                 ))
                 .child(ui_separator())
@@ -3929,7 +3929,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-tooltip-delay-select"),
                 )),
         )
@@ -4108,7 +4108,7 @@ fn advanced_tab(store: AppStore) -> View {
                             }
                         },
                     )
-                    .min_w(px(164.0))
+                    .min_w(px(184.0))
                     .test_id("adv-toast-placement-select"),
                 )),
         )

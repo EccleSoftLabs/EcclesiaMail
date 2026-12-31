@@ -138,7 +138,7 @@ pub fn attachment_strip(store: AppStore, attachments: &[AttachmentPart]) -> View
                 .child(ui_button(
                     move || SharedString::from(t!("viewport.preview_attachment")),
                     ButtonVariant::Secondary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     None,
                     move || store.preview_attachment.set(Some(item.clone())),
                 )),
@@ -237,7 +237,7 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                 .child(ui_button(
                                     move || SharedString::from(t!("viewport.save_attachment")),
                                     ButtonVariant::Secondary,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Save),
                                     move || {
                                         let Some(att) = store.preview_attachment.get_untracked()
@@ -274,7 +274,7 @@ pub fn attachment_preview_sheet(store: AppStore) -> impl IntoElement {
                                         )
                                     },
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::ExternalLink),
                                     launch_external,
                                 )),

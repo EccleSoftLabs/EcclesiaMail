@@ -341,8 +341,8 @@ pub fn ui_switch(
         .on_change(on_change)
 }
 
-/// Styled dropdown select backed by `nsh_ui::select()` with unified field trigger, trailing
-/// chevron, checkmark selection rows, and anchored popup surface.
+/// Styled dropdown select backed by `nsh_ui::select()` with unified field trigger (`NshSize::Md`
+/// matching `control-height`), trailing chevron, checkmark selection rows, and anchored popup.
 pub fn ui_select<M>(
     items: impl nsh_core::element::IntoProp<Vec<SelectItem>, M>,
     selected_value: impl Fn() -> Option<SharedString> + Copy + 'static,
@@ -352,7 +352,7 @@ pub fn ui_select<M>(
 ) -> SelectElement {
     nsh_ui_select()
         .items(items)
-        .size(NshSize::Sm)
+        .size(NshSize::Md)
         .value(move || SelectValue::Controlled(selected_value()))
         .placeholder(move || Some(display_label()))
         .accessibility_label(a11y_label)

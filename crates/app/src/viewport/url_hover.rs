@@ -221,7 +221,7 @@ pub fn url_hover_pill(store: AppStore) -> impl IntoElement {
                                 })
                             },
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Copy),
                             move || {
                                 if let Some(u) = store.hovered_link.get_untracked() {
@@ -237,7 +237,7 @@ pub fn url_hover_pill(store: AppStore) -> impl IntoElement {
                             ui_button(
                                 move || SharedString::from(t!("url_hover.open")),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::ExternalLink),
                                 move || {
                                     let Some(u) = store.hovered_link.get_untracked() else {
@@ -266,7 +266,7 @@ pub fn url_hover_pill(store: AppStore) -> impl IntoElement {
                         .child(ui_icon_button(
                             UiIcon::Close,
                             move || Some(SharedString::from(t!("viewport.close"))),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             || false,
                             move || {
                                 copied.set(false);
@@ -390,7 +390,7 @@ pub fn phishing_confirm_modal(store: AppStore) -> impl IntoElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("viewport.close")),
                                             ButtonVariant::Primary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             close,
                                         ))
@@ -399,7 +399,7 @@ pub fn phishing_confirm_modal(store: AppStore) -> impl IntoElement {
                                                 SharedString::from(t!("url_hover.phish_proceed"))
                                             },
                                             ButtonVariant::Danger,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::ExternalLink),
                                             move || {
                                                 if let Some(u) =

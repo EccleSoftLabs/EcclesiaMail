@@ -212,7 +212,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("signature.new_btn")),
                         ButtonVariant::Outline,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Plus),
                         move || {
                             let new_id = format!("sig-{}", Uuid::new_v4());
@@ -316,7 +316,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                     ui_input(
                         name_input,
                         move || SharedString::from(t!("signature.name_placeholder")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .flex_1()
                     .min_w(px(160.0))
@@ -381,7 +381,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                             ui_button(
                                 move || SharedString::from(t!(tpl.label_key())),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Sparkles),
                                 move || {
                                     let email = {
@@ -417,7 +417,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                             })
                         },
                         ButtonVariant::Ghost,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Code),
                         move || {
                             let next = !source_mode.get_untracked();
@@ -577,7 +577,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                         .child(ui_button(
                             move || SharedString::from(t!("signature.set_default_btn")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Star),
                             move || {
                                 store.set_default_html_signature(&selected_id.get_untracked());
@@ -590,7 +590,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                                 ui_button(
                                     move || SharedString::from(t!("signature.delete_btn")),
                                     ButtonVariant::Ghost,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Trash),
                                     move || {
                                         let id = selected_id.get_untracked();
@@ -609,7 +609,7 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("signature.save_btn")),
                         ButtonVariant::Primary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Save),
                         save_active_signature,
                     )

@@ -513,7 +513,7 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                         ui_button(
                             move || SharedString::from(t!("viewport.back_to_list")),
                             ButtonVariant::Ghost,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::ArrowLeft),
                             move || store.mobile_reader_open.set(false),
                         )
@@ -526,7 +526,7 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                         ui_button(
                             move || SharedString::from(t!("viewport.exit_focus")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Minimize),
                             move || store.toggle_focus_mode(),
                         )
@@ -557,33 +557,33 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                 .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.reply")),
                     ButtonVariant::Secondary,
-                    ControlSize::Lg,
+                    ControlSize::Md,
                     Some(UiIcon::Reply),
-                    28.0,
+                    20.0,
                     move || store.open_composer(ComposerOpenMode::Reply),
                 ))
                 .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.reply_all")),
                     ButtonVariant::Ghost,
-                    ControlSize::Lg,
+                    ControlSize::Md,
                     Some(UiIcon::ReplyAll),
-                    28.0,
+                    20.0,
                     move || store.open_composer(ComposerOpenMode::ReplyAll),
                 ))
                 .child(ui_button_icon_sized(
                     move || SharedString::from(t!("command.forward")),
                     ButtonVariant::Ghost,
-                    ControlSize::Lg,
+                    ControlSize::Md,
                     Some(UiIcon::Forward),
-                    28.0,
+                    20.0,
                     move || store.open_composer(ComposerOpenMode::Forward),
                 ))
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Search,
-                        24.0,
+                        20.0,
                         move || Some(SharedString::from(t!("command.find_in_message"))),
-                        ControlSize::Lg,
+                        ControlSize::Md,
                         move || store.find_in_message.with(|f| f.open),
                         move || store.open_find_in_message(),
                     )
@@ -592,9 +592,9 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                 .child(
                     ui_icon_button_sized(
                         UiIcon::ExternalLink,
-                        24.0,
+                        20.0,
                         move || Some(SharedString::from(t!("command.popout_reader"))),
-                        ControlSize::Lg,
+                        ControlSize::Md,
                         || false,
                         move || {
                             if let Some(tid) = store.selected_thread_id.get_untracked() {
@@ -607,9 +607,9 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Code,
-                        28.0,
+                        20.0,
                         move || Some(SharedString::from(t!("viewport.source_btn"))),
-                        ControlSize::Lg,
+                        ControlSize::Md,
                         move || store.raw_source_open.get(),
                         move || store.raw_source_open.update(|v| *v = !*v),
                     )
@@ -623,7 +623,7 @@ fn viewport_more_menu(store: AppStore) -> impl IntoElement {
     ui_menu(
         view()
             .test_id("viewport-more-btn")
-            .min_h(px(36.0))
+            .min_h(px(32.0))
             .px_2()
             .flex_row()
             .items_center()
@@ -1225,7 +1225,7 @@ fn inline_quick_reply_box(store: AppStore) -> View {
                         .child(ui_button(
                             move || SharedString::from(t!("composer.pop_out")),
                             ButtonVariant::Ghost,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Maximize),
                             move || {
                                 let existing = store.inline_reply_text.get_untracked();
@@ -1240,7 +1240,7 @@ fn inline_quick_reply_box(store: AppStore) -> View {
                             ui_button(
                                 move || SharedString::from(t!("viewport.inline_reply_send")),
                                 ButtonVariant::Primary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Send),
                                 move || {
                                     let text = store.inline_reply_text.get_untracked();
@@ -1842,8 +1842,8 @@ fn raw_source_modal(store: AppStore) -> impl IntoElement {
                         ))
                         .child(ui_separator())
                         .child(
-                            dialog_body().child(
-                                scroll().h(px(420.0)).child(
+                            scroll().w_full().h(px(420.0)).child(
+                                dialog_body().child(
                                     text(move || {
                                         store
                                             .raw_source_for_selected()

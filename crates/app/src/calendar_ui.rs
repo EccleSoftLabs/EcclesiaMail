@@ -55,7 +55,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                                     })
                                 },
                                 ButtonVariant::Secondary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Refresh),
                                 move || store.sync_dav_accounts_now(),
                             )
@@ -65,7 +65,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                         .child(ui_button(
                             move || SharedString::from(t!("calendar.import_ics")),
                             ButtonVariant::Outline,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Download),
                             move || {
                                 spawn(async move {
@@ -85,7 +85,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                             ui_button(
                                 move || SharedString::from(t!("calendar.generate_link")),
                                 ButtonVariant::Primary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Link),
                                 move || {
                                     let _ = store.generate_availability_booking_link();
@@ -198,7 +198,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                                                     SharedString::from(t!("calendar.rsvp_accepted"))
                                                 },
                                                 ButtonVariant::Secondary,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Check),
                                                 move || {
                                                     store.set_event_rsvp(
@@ -214,7 +214,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                                                 SharedString::from(t!("calendar.rsvp_tentative"))
                                             },
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Clock),
                                             move || {
                                                 store.set_event_rsvp(
@@ -228,7 +228,7 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                                                 SharedString::from(t!("calendar.rsvp_declined"))
                                             },
                                             ButtonVariant::Ghost,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Close),
                                             move || {
                                                 store

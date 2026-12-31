@@ -617,7 +617,7 @@ fn composer_surface(
                     ui_input(
                         store.draft_to,
                         move || SharedString::from(t!("composer.to_placeholder")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .test_id("composer-to-input")
                     .flex_1()
@@ -669,7 +669,7 @@ fn composer_surface(
                                     } else {
                                         ButtonVariant::Outline
                                     },
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Lock),
                                     move || {
                                         if let Err(err) = store.seal_draft_with_passphrase() {
@@ -687,7 +687,7 @@ fn composer_surface(
                     ui_button(
                         move || SharedString::from(t!("composer.cc_bcc_toggle")),
                         ButtonVariant::Ghost,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         None,
                         move || show_cc_bcc.update(|v| *v = !*v),
                     )
@@ -719,7 +719,7 @@ fn composer_surface(
                             ui_input(
                                 store.draft_cc,
                                 move || SharedString::from(t!("composer.cc_placeholder")),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             )
                             .test_id("composer-cc-input")
                             .flex_1()
@@ -743,7 +743,7 @@ fn composer_surface(
                             ui_input(
                                 store.draft_bcc,
                                 move || SharedString::from(t!("composer.bcc_placeholder")),
-                                ControlSize::Sm,
+                                ControlSize::Md,
                             )
                             .test_id("composer-bcc-input")
                             .flex_1()
@@ -768,7 +768,7 @@ fn composer_surface(
                     ui_input_spellcheck(
                         store.draft_subject,
                         move || SharedString::from(t!("composer.subject_placeholder")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .test_id("composer-subject-input")
                     .flex_1()
@@ -1071,7 +1071,7 @@ fn composer_surface(
                             ui_button(
                                 move || SharedString::from(t!("composer.slash_title")),
                                 ButtonVariant::Ghost,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Sparkles),
                                 move || slash_open.update(|v| *v = !*v),
                             )
@@ -1080,7 +1080,7 @@ fn composer_surface(
                         .child(ui_button(
                             move || SharedString::from(t!("composer.attach")),
                             ButtonVariant::Ghost,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Paperclip),
                             move || attach_files_dialog(store),
                         ))
@@ -1088,7 +1088,7 @@ fn composer_surface(
                         .child(ui_button(
                             move || SharedString::from(t!("composer.discard")),
                             ButtonVariant::Ghost,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Trash),
                             move || {
                                 batch(|| {

@@ -144,7 +144,7 @@ pub fn shield_banner_view(
                                 } else {
                                     ButtonVariant::Ghost
                                 },
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(if has_alert {
                                     UiIcon::ShieldAlert
                                 } else {
@@ -181,7 +181,7 @@ pub fn shield_banner_view(
                             ui_button(
                                 move || SharedString::from(t!("shield.load_images_blind")),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Lock),
                                 move || store.load_blind_images_for_thread(tid_images.clone()),
                             )
@@ -198,7 +198,7 @@ pub fn shield_banner_view(
                             ui_button(
                                 move || SharedString::from(t!("shield.unsubscribe_one_click")),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::MailOpen),
                                 move || store.trigger_one_click_unsubscribe(&target),
                             )
@@ -213,7 +213,7 @@ pub fn shield_banner_view(
                                     })
                                 },
                                 ButtonVariant::Ghost,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(match surface_mode {
                                     SurfaceMode::Light => UiIcon::Sun,
                                     SurfaceMode::Dark => UiIcon::Moon,

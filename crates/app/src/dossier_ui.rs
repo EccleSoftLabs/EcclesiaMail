@@ -110,7 +110,7 @@ pub fn contacts_section_view(store: AppStore) -> impl IntoElement {
                                     })
                                 },
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Refresh),
                                 move || store.sync_dav_accounts_now(),
                             )
@@ -122,7 +122,7 @@ pub fn contacts_section_view(store: AppStore) -> impl IntoElement {
                     ui_input(
                         contact_filter,
                         move || SharedString::from(t!("dossier.directory_search")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .test_id("contacts-search-input"),
                 )

@@ -107,6 +107,60 @@ impl StoredProtonSession {
     }
 }
 
+/// Controls how an ephemeral one-time password / 2FA code entered alongside the password is
+/// delivered during initial sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OtpDeliveryMode {
+    /// Automatically uses Proton's dedicated `/auth/v4/2fa` step for Proton Direct, and combines
+    /// `password + OTP` in one sweep for IMAP/SMTP/POP3/JMAP/Aster servers.
+    #[default]
+    Auto,
+    /// Sends the OTP only in a separate API 2FA challenge step (Proton Direct) without altering
+    /// the raw password sent to IMAP/SMTP/JMAP.
+    SeparateStep,
+    /// Appends the OTP directly to the password (`passwordOTP`) during login.
+    AppendDirect,
+    /// Appends the OTP separated by a comma (`password,OTP`, common on Duo/PAM gateways).
+    AppendComma,
+    /// Appends the OTP separated by a colon (`password:OTP`).
+    AppendColon,
+}
+
+impl OtpDeliveryMode {
+    /// All selectable OTP delivery modes in Onboarding display order.
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::SeparateStep,
+        Self::AppendDirect,
+        Self::AppendComma,
+        Self::AppendColon,
+    ];
+
+    /// Stable identifier used in Select items and serialization.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::SeparateStep => "separate",
+            Self::AppendDirect => "append",
+            Self::AppendComma => "comma",
+            Self::AppendColon => "colon",
+        }
+    }
+
+    /// Parses a mode identifier back into an [`OtpDeliveryMode`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "separate" => Self::SeparateStep,
+            "append" => Self::AppendDirect,
+            "comma" => Self::AppendComma,
+            "colon" => Self::AppendColon,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Complete server connection profile and secret material sealed into `accounts.credentials_enc`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountConnectionProfile {
@@ -168,9 +222,12 @@ pub struct AccountConnectionProfile {
     /// Optional pinned SHA-256 certificate fingerprint for a localhost bridge (`127.0.0.1`).
     #[serde(default)]
     pub bridge_tls_sha256: Option<String>,
-    /// Ephemeral 6-digit 2FA TOTP code used only during initial Proton Direct sign-in (never stored).
+    /// Ephemeral 6-digit 2FA TOTP / OTP code used only during initial one-sweep sign-in (never stored).
     #[serde(skip_serializing, default)]
     pub two_factor_code: Option<String>,
+    /// How an ephemeral OTP / 2FA code should be combined with the password during login.
+    #[serde(default)]
+    pub otp_delivery_mode: OtpDeliveryMode,
 }
 
 impl fmt::Debug for AccountConnectionProfile {
@@ -224,8 +281,10 @@ pub struct ManualServerOverrides {
     pub bridge_mode: BridgeTransportMode,
     /// Optional SHA-256 certificate fingerprint for localhost bridges.
     pub bridge_tls_sha256: Option<String>,
-    /// Optional 6-digit TOTP 2FA code for Proton Direct login.
+    /// Optional 6-digit TOTP / OTP 2FA code for one-sweep sign-in (ephemeral, never persisted).
     pub two_factor_code: Option<String>,
+    /// How an ephemeral OTP / 2FA code should be delivered during initial sign-in.
+    pub otp_delivery_mode: OtpDeliveryMode,
     /// Optional custom HTTPS API root URL (e.g., self-hosted Aster Mail instance).
     pub api_base_url: Option<String>,
 }
@@ -290,6 +349,7 @@ impl AccountConnectionProfile {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            otp_delivery_mode: overrides.otp_delivery_mode,
         };
 
         if let Some(cfg) = discovered {
@@ -539,6 +599,39 @@ impl AccountConnectionProfile {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.email)
             .to_owned()
+    }
+
+    /// Returns the zeroizing login secret for password-based protocols, combining any ephemeral
+    /// one-time code according to [`OtpDeliveryMode`] while leaving OAuth2 tokens and Proton
+    /// Direct separate-step SRP logins untouched.
+    #[must_use]
+    pub fn effective_login_secret(&self) -> Zeroizing<String> {
+        if self.use_xoauth2 {
+            return Zeroizing::new(self.secret.clone());
+        }
+        let Some(otp) = self
+            .two_factor_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            return Zeroizing::new(self.secret.clone());
+        };
+        match self.otp_delivery_mode {
+            OtpDeliveryMode::SeparateStep => Zeroizing::new(self.secret.clone()),
+            OtpDeliveryMode::Auto => {
+                if self.provider == ProviderKind::ProtonDirect
+                    && self.bridge_mode == BridgeTransportMode::Direct
+                {
+                    Zeroizing::new(self.secret.clone())
+                } else {
+                    Zeroizing::new(format!("{}{otp}", self.secret))
+                }
+            }
+            OtpDeliveryMode::AppendDirect => Zeroizing::new(format!("{}{otp}", self.secret)),
+            OtpDeliveryMode::AppendComma => Zeroizing::new(format!("{},{otp}", self.secret)),
+            OtpDeliveryMode::AppendColon => Zeroizing::new(format!("{}:{otp}", self.secret)),
+        }
     }
 }
 
@@ -808,7 +901,7 @@ fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter,
     } else {
         ImapAuth::Login {
             username: profile.effective_username(),
-            password: Zeroizing::new(profile.secret.clone()),
+            password: profile.effective_login_secret(),
         }
     };
     let mut adapter = ImapAdapter::new(ImapConfig {
@@ -836,7 +929,7 @@ fn build_jmap_adapter(
     }
     let cfg = JmapConfig {
         session_url: session_url.clone(),
-        bearer_token: Zeroizing::new(profile.secret.clone()),
+        bearer_token: profile.effective_login_secret(),
         account_id: None,
     };
     let is_local = url::Url::parse(&session_url)
@@ -853,9 +946,10 @@ fn build_jmap_adapter(
 fn build_aster_direct_adapter(
     profile: &AccountConnectionProfile,
 ) -> Result<AsterDirectAdapter, String> {
+    let secret = profile.effective_login_secret();
     let cfg = AsterDirectConfig::new(
         profile.effective_username(),
-        profile.secret.as_str(),
+        secret.as_str(),
         profile.api_base_url.as_deref(),
         profile.jmap_session_url.clone(),
     )
@@ -898,7 +992,7 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
     } else {
         SmtpAuth::Plain {
             username: profile.effective_username(),
-            password: Zeroizing::new(profile.secret.clone()),
+            password: profile.effective_login_secret(),
         }
     };
     Ok(EsmtpConfig {
@@ -1083,7 +1177,7 @@ pub async fn sync_account_live(
                         .inbound_tls
                         .unwrap_or(TlsMode::ImplicitTls),
                     username: effective_profile.effective_username(),
-                    password: Zeroizing::new(effective_profile.secret.clone()),
+                    password: effective_profile.effective_login_secret(),
                     leave_policy: LeaveOnServerPolicy::AlwaysKeep,
                 },
                 Pop3UidlLedger::new(),
@@ -1518,5 +1612,76 @@ pub async fn test_account_connection(
             "Tuta uses a closed proprietary protocol without public IMAP/JMAP access. Use Custom IMAP/SMTP with a local gateway or await official Tuta partner access."
                 .to_owned(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_sweep_otp_delivery_modes_combine_without_persisting_otp() {
+        let mut overrides = ManualServerOverrides {
+            two_factor_code: Some("482910".to_owned()),
+            otp_delivery_mode: OtpDeliveryMode::Auto,
+            ..ManualServerOverrides::default()
+        };
+        let imap = AccountConnectionProfile::build(
+            "user@yahoo.com",
+            ProviderKind::Imap,
+            None,
+            "s3cr3t",
+            &overrides,
+        );
+        assert_eq!(imap.effective_login_secret().as_str(), "s3cr3t482910");
+        let serialized = imap.encode_to_vault_bytes().expect("serializes");
+        let json = String::from_utf8(serialized.to_vec()).expect("utf8");
+        assert!(
+            !json.contains("482910"),
+            "ephemeral OTP must never be saved"
+        );
+
+        let proton = AccountConnectionProfile::build(
+            "user@proton.me",
+            ProviderKind::ProtonDirect,
+            None,
+            "s3cr3t",
+            &overrides,
+        );
+        assert_eq!(
+            proton.effective_login_secret().as_str(),
+            "s3cr3t",
+            "Proton Direct uses separate /auth/v4/2fa step in Auto mode"
+        );
+
+        overrides.otp_delivery_mode = OtpDeliveryMode::AppendComma;
+        let comma = AccountConnectionProfile::build(
+            "user@corp.example",
+            ProviderKind::Imap,
+            None,
+            "s3cr3t",
+            &overrides,
+        );
+        assert_eq!(comma.effective_login_secret().as_str(), "s3cr3t,482910");
+
+        overrides.otp_delivery_mode = OtpDeliveryMode::AppendColon;
+        let colon = AccountConnectionProfile::build(
+            "user@corp.example",
+            ProviderKind::Imap,
+            None,
+            "s3cr3t",
+            &overrides,
+        );
+        assert_eq!(colon.effective_login_secret().as_str(), "s3cr3t:482910");
+
+        overrides.otp_delivery_mode = OtpDeliveryMode::SeparateStep;
+        let sep = AccountConnectionProfile::build(
+            "user@corp.example",
+            ProviderKind::Imap,
+            None,
+            "s3cr3t",
+            &overrides,
+        );
+        assert_eq!(sep.effective_login_secret().as_str(), "s3cr3t");
     }
 }

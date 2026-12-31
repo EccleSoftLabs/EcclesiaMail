@@ -84,7 +84,7 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                             ui_button(
                                 move || SharedString::from(t!("rules.run_now")),
                                 ButtonVariant::Secondary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Refresh),
                                 move || {
                                     let _ = store.apply_rules_to_inbox();
@@ -119,7 +119,7 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                         ui_input(
                             rule_name,
                             move || SharedString::from(t!("rules.name_placeholder")),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                         )
                         .test_id("rule-name-input")
                         .flex_1(),
@@ -145,7 +145,7 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                         ui_input(
                             match_text,
                             move || SharedString::from(t!("rules.match_placeholder")),
-                            ControlSize::Sm,
+                            ControlSize::Md,
                         )
                         .test_id("rule-match-input")
                         .flex_1(),
@@ -172,7 +172,7 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                         ui_button(
                             move || SharedString::from(t!("rules.add_rule")),
                             ButtonVariant::Primary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Plus),
                             move || {
                                 let name = rule_name.get_untracked();
@@ -277,7 +277,7 @@ pub fn rules_view(store: AppStore) -> impl IntoElement {
                                 .child(ui_icon_button(
                                     UiIcon::Trash,
                                     move || Some(SharedString::from(t!("rules.delete_rule"))),
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     || false,
                                     move || {
                                         let mut list = store.rules.get_untracked();

@@ -6828,10 +6828,104 @@ impl AppStore {
         {
             self.draft_from.set(clean_email);
         }
+        let should_initial_sync = record.provider != ProviderKind::LocalOnly
+            && !profile.secret.trim().is_empty()
+            && data_dir().is_some();
+        let sync_record = record.clone();
         self.accounts.update(|list| list.push(record));
         self.cues.play(CueKind::Commit);
         self.toasts
             .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
+        if should_initial_sync {
+            self.trigger_initial_account_sync(sync_record, profile.clone());
+        }
+    }
+
+    /// Runs an immediate one-sweep live login and initial inbox sync using the in-memory
+    /// [`AccountConnectionProfile`] (preserving any ephemeral 2FA / OTP code that is intentionally
+    /// excluded from vault serialization, then zeroizing it on drop).
+    pub fn trigger_initial_account_sync(
+        &self,
+        account: AccountRecord,
+        live_profile: AccountConnectionProfile,
+    ) {
+        self.sync_status.set(SyncStatus::Syncing);
+        let cursors_snapshot = self.sync_cursors.get();
+        let fetch_limit = self
+            .sync_fetch_limit
+            .get_untracked()
+            .max(DEFAULT_SYNC_FETCH_LIMIT);
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Result<SyncAccountOutcome, (String, String)>>();
+        let spawned = self.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let email = account.email.clone();
+                let res =
+                    sync_account_live(&account, &live_profile, &cursors_snapshot, fetch_limit)
+                        .await
+                        .map_err(|err| (email, err));
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+
+        if spawned.is_some() && self.root_owner.is_live() {
+            let store = *self;
+            self.root_owner.run(|| {
+                spawn(async move {
+                    let Ok(res) = rx.await else {
+                        store.sync_status.set(SyncStatus::Offline {
+                            queued: store.pending_outbox.with_untracked(Vec::len),
+                        });
+                        return;
+                    };
+                    match res {
+                        Ok(outcome) => {
+                            if let Some(new_session) = &outcome.updated_proton_session {
+                                store.persist_proton_session(&outcome.account_id, new_session);
+                            }
+                            if let Some(new_oauth) = &outcome.updated_oauth_tokens {
+                                store.persist_oauth_tokens(&outcome.account_id, new_oauth);
+                            }
+                            if !outcome.updated_cursors.is_empty() {
+                                store.sync_cursors.with(|cur_store| {
+                                    for cur in &outcome.updated_cursors {
+                                        cur_store.put_cursor(&outcome.account_id, cur.clone());
+                                    }
+                                });
+                            }
+                            for folder in &outcome.discovered_folders {
+                                store.ensure_custom_folder_exists(folder);
+                            }
+                            let ingested =
+                                store.ingest_remote_messages(&outcome.account_id, &outcome.fetched);
+                            store.persist_sync_cursors();
+                            store.last_synced_label.set(SharedString::from(
+                                Local::now().format("%-I:%M %p").to_string(),
+                            ));
+                            store.reload_threads();
+                            store.sync_status.set(SyncStatus::Synced);
+                            store.cues.play(CueKind::Commit);
+                            store.toasts.push(
+                                t!("sync.fetched_toast", count = ingested.to_string()),
+                                Duration::from_secs(3),
+                            );
+                        }
+                        Err((acct_email, reason)) => {
+                            store
+                                .sync_status
+                                .set(SyncStatus::AuthError(SharedString::from(reason.clone())));
+                            store.cues.play(CueKind::Warning);
+                            store.toasts.push(
+                                t!("sync.error_toast", account = acct_email, reason = reason),
+                                Duration::from_secs(6),
+                            );
+                        }
+                    }
+                });
+            });
+        }
     }
 
     /// Registers a new account in [`VaultPool`] (with optional sealed credentials) from Onboarding.

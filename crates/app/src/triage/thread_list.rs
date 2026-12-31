@@ -623,7 +623,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                     .child(ui_button(
                         move || SharedString::from(t!("triage.clear_search")),
                         ButtonVariant::Outline,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Close),
                         move || {
                             batch(|| {

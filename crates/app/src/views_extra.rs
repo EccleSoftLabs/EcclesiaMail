@@ -131,7 +131,7 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                 .child(ui_button(
                     move || SharedString::from(t!("command.open_calendar")),
                     ButtonVariant::Outline,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Calendar),
                     move || store.active_section.set(WorkspaceSection::Calendar),
                 )),
@@ -336,7 +336,7 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                                                             SharedString::from(t!("command.reply"))
                                                         },
                                                         ButtonVariant::Secondary,
-                                                        ControlSize::Sm,
+                                                        ControlSize::Md,
                                                         Some(UiIcon::MailOpen),
                                                         move || {
                                                             open_thread_in_mail(
@@ -432,7 +432,7 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                                                                     ))
                                                                 },
                                                                 ButtonVariant::Ghost,
-                                                                ControlSize::Sm,
+                                                                ControlSize::Md,
                                                                 Some(UiIcon::MailOpen),
                                                                 move || {
                                                                     open_thread_in_mail(
@@ -450,7 +450,7 @@ pub fn today_view(store: AppStore) -> impl IntoElement {
                                                                         ))
                                                                     },
                                                                     ButtonVariant::Outline,
-                                                                    ControlSize::Sm,
+                                                                    ControlSize::Md,
                                                                     Some(UiIcon::Undo),
                                                                     move || {
                                                                         store.unsnooze_thread(
@@ -588,7 +588,7 @@ pub fn reading_list_view(store: AppStore) -> impl IntoElement {
                                 .child(view().flex_row().justify_end().child(ui_button(
                                     move || SharedString::from(t!("viewport.mode_editorial")),
                                     ButtonVariant::Secondary,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::BookOpen),
                                     move || open_thread_in_mail(store, tid.clone(), true),
                                 )))
@@ -659,7 +659,7 @@ pub fn attachments_view(store: AppStore) -> impl IntoElement {
                     ui_input(
                         filter,
                         move || SharedString::from(t!("attachments.search_placeholder")),
-                        ControlSize::Sm,
+                        ControlSize::Md,
                     )
                     .w(px(260.0))
                     .test_id("attachments-search-input"),
@@ -750,7 +750,7 @@ pub fn attachments_view(store: AppStore) -> impl IntoElement {
                                             .child(ui_button(
                                                 move || SharedString::from(t!("nav.inbox")),
                                                 ButtonVariant::Outline,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::MailOpen),
                                                 move || {
                                                     open_thread_in_mail(store, tid.clone(), false);
@@ -877,7 +877,7 @@ pub fn unsubscribe_view(store: AppStore) -> impl IntoElement {
                                                 ))
                                             },
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Close),
                                             move || {
                                                 store.trigger_one_click_unsubscribe(&unsub_target);
@@ -890,7 +890,7 @@ pub fn unsubscribe_view(store: AppStore) -> impl IntoElement {
                                                 ))
                                             },
                                             ButtonVariant::Secondary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::BookOpen),
                                             move || {
                                                 store.decide_sender_gate(
@@ -953,11 +953,10 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
                 ))
                 .child(ui_separator())
                 .child(
-                    dialog_body().flex_1().min_h(px(0.0)).child(
-                        scroll()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .child(view().gap_4().children(groups.iter().map(|&group_key| {
+                    scroll().w_full().flex_1().min_h(px(0.0)).child(
+                        dialog_body()
+                            .gap_4()
+                            .children(groups.iter().map(|&group_key| {
                                 let cmds: Vec<_> = ALL_COMMANDS
                                     .iter()
                                     .copied()
@@ -993,7 +992,7 @@ pub fn shortcuts_help_modal(store: AppStore) -> impl IntoElement {
                                                 },
                                             ))
                                     }))
-                            }))),
+                            })),
                     ),
                 ),
         ),
@@ -1040,85 +1039,77 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
                 ))
                 .child(ui_separator())
                 .child(
-                    dialog_body()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .gap_2p5()
-                        .child(
-                            scroll().flex_1().min_h(px(0.0)).child(
-                                view()
-                                    .gap_2()
-                                    .children(standard_targets.iter().map(
-                                        |&(role, ic, label_key)| {
-                                            ui_nav_row(
-                                                ic,
-                                                move || SharedString::from(t!(label_key)),
-                                                || false,
-                                                || None,
-                                                move || {
-                                                    if role == MailboxRole::Spam {
-                                                        store.report_spam_selected();
-                                                    } else {
-                                                        store.move_selected_thread(role);
-                                                    }
-                                                    close();
-                                                },
-                                            )
-                                        },
-                                    ))
-                                    .child(ui_separator())
-                                    .child(ui_section_header(move || {
-                                        SharedString::from(t!("nav.folders"))
-                                    }))
-                                    .child(each(
-                                        store.custom_folders,
-                                        |name| name.clone(),
-                                        move |folder_sig, _| {
-                                            ui_nav_row(
-                                                UiIcon::Folder,
-                                                move || SharedString::from(folder_sig.get()),
-                                                || false,
-                                                || None,
-                                                move || {
-                                                    let target = folder_sig.get_untracked();
-                                                    store.move_selected_to_custom_folder(&target);
-                                                },
-                                            )
-                                        },
-                                    )),
-                            ),
-                        )
-                        .child(ui_separator())
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    ui_input(
-                                        new_folder,
-                                        move || SharedString::from(t!("nav.new_folder")),
-                                        ControlSize::Sm,
-                                    )
-                                    .flex_1()
-                                    .test_id("move-to-new-folder-input"),
+                    scroll().w_full().flex_1().min_h(px(0.0)).child(
+                        dialog_body()
+                            .gap_2()
+                            .children(standard_targets.iter().map(|&(role, ic, label_key)| {
+                                ui_nav_row(
+                                    ic,
+                                    move || SharedString::from(t!(label_key)),
+                                    || false,
+                                    || None,
+                                    move || {
+                                        if role == MailboxRole::Spam {
+                                            store.report_spam_selected();
+                                        } else {
+                                            store.move_selected_thread(role);
+                                        }
+                                        close();
+                                    },
                                 )
-                                .child(
-                                    ui_button(
-                                        move || SharedString::from(t!("nav.folders")),
-                                        ButtonVariant::Primary,
-                                        ControlSize::Sm,
-                                        Some(UiIcon::FolderPlus),
+                            }))
+                            .child(ui_separator())
+                            .child(ui_section_header(move || {
+                                SharedString::from(t!("nav.folders"))
+                            }))
+                            .child(each(
+                                store.custom_folders,
+                                |name| name.clone(),
+                                move |folder_sig, _| {
+                                    ui_nav_row(
+                                        UiIcon::Folder,
+                                        move || SharedString::from(folder_sig.get()),
+                                        || false,
+                                        || None,
                                         move || {
-                                            let name = new_folder.get_untracked();
-                                            if !name.trim().is_empty() {
-                                                store.move_selected_to_custom_folder(&name);
-                                                new_folder.set(String::new());
-                                            }
+                                            let target = folder_sig.get_untracked();
+                                            store.move_selected_to_custom_folder(&target);
                                         },
                                     )
-                                    .test_id("move-to-create-btn"),
-                                ),
+                                },
+                            )),
+                    ),
+                )
+                .child(ui_separator())
+                .child(
+                    dialog_body()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui_input(
+                                new_folder,
+                                move || SharedString::from(t!("nav.new_folder")),
+                                ControlSize::Md,
+                            )
+                            .flex_1()
+                            .test_id("move-to-new-folder-input"),
+                        )
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("nav.folders")),
+                                ButtonVariant::Primary,
+                                ControlSize::Md,
+                                Some(UiIcon::FolderPlus),
+                                move || {
+                                    let name = new_folder.get_untracked();
+                                    if !name.trim().is_empty() {
+                                        store.move_selected_to_custom_folder(&name);
+                                        new_folder.set(String::new());
+                                    }
+                                },
+                            )
+                            .test_id("move-to-create-btn"),
                         ),
                 ),
         ),
@@ -1201,7 +1192,7 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
                                                         "triage.snooze_custom_placeholder"
                                                     ))
                                                 },
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                             )
                                             .flex_1()
                                             .test_id("snooze-custom-datetime-input"),
@@ -1214,7 +1205,7 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
                                                     ))
                                                 },
                                                 ButtonVariant::Primary,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Clock),
                                                 move || {
                                                     let raw = custom_dt_input.get_untracked();

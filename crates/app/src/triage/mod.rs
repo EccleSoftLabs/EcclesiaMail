@@ -13,6 +13,7 @@ use ecclesiamail_core::{
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
+use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
 
 use crate::find_in_message::DestructivePurgeTarget;
 use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout, WorkspaceSection};
@@ -163,21 +164,21 @@ fn outbox_list_view(store: AppStore, scheduled_only: bool) -> impl IntoElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("outbox.send_now")),
                                             ButtonVariant::Primary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Send),
                                             move || store.send_outbox_item_now(&mid_send),
                                         ))
                                         .child(ui_button(
                                             move || SharedString::from(t!("outbox.edit_draft")),
                                             ButtonVariant::Secondary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Compose),
                                             move || store.recall_outbox_item(&mid_edit),
                                         ))
                                         .child(ui_button(
                                             move || SharedString::from(t!("outbox.discard")),
                                             ButtonVariant::Ghost,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Trash),
                                             move || store.discard_outbox_item(&mid_cancel),
                                         )),
@@ -375,7 +376,7 @@ fn search_bar_row(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> i
             ui_input(
                 store.search_query,
                 move || SharedString::from(t!("triage.search_placeholder")),
-                ControlSize::Sm,
+                ControlSize::Md,
             )
             .test_id("vault-search-input")
             .component_ref(&search_ref)
@@ -428,7 +429,7 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("triage.filter_unread")),
                         ButtonVariant::Primary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Check),
                         move || store.search_filter_unread.set(false),
                     )
@@ -439,7 +440,7 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
                 ui_button(
                     move || SharedString::from(t!("triage.filter_unread")),
                     ButtonVariant::Outline,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Mail),
                     move || store.search_filter_unread.set(true),
                 )
@@ -453,7 +454,7 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("triage.filter_attachments")),
                         ButtonVariant::Primary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Check),
                         move || store.search_filter_has_attachment.set(false),
                     )
@@ -464,7 +465,7 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
                 ui_button(
                     move || SharedString::from(t!("triage.filter_attachments")),
                     ButtonVariant::Outline,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Paperclip),
                     move || store.search_filter_has_attachment.set(true),
                 )
@@ -503,6 +504,7 @@ fn filter_chips_strip(store: AppStore) -> impl IntoElement {
 }
 
 fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
+    let t_ui = nsh_ui_theme();
     let more_trigger = view()
         .test_id("more-streams-btn")
         .w(px(32.0))
@@ -510,7 +512,8 @@ fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
         .flex_shrink(0.0)
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(move || t_ui.length(RADIUS_MD))
+        .border_curve(BorderCurve::Continuous)
         .label(move || SharedString::from(t!("triage.more_streams")))
         .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
         .active(|s| s.bg(move || theme().accent))
@@ -797,6 +800,7 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
 }
 
 fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
+    let t_ui = nsh_ui_theme();
     view()
         .test_id("bulk-selection-bar")
         .w_full()
@@ -808,7 +812,8 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
         .justify_between()
         .flex_wrap()
         .gap_1p5()
-        .rounded(px(6.0))
+        .rounded(move || t_ui.length(RADIUS_MD))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().accent)
         .child(
             text(move || {
@@ -833,7 +838,7 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("triage.bulk_archive")),
                         ButtonVariant::Secondary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Archive),
                         move || store.move_selected_thread(MailboxRole::Archive),
                     )
@@ -843,7 +848,7 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("triage.bulk_read")),
                         ButtonVariant::Outline,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::MailOpen),
                         move || store.toggle_read_selected(),
                     )
@@ -853,7 +858,7 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("triage.bulk_trash")),
                         ButtonVariant::Danger,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Trash),
                         move || store.move_selected_thread(MailboxRole::Trash),
                     )
@@ -986,7 +991,7 @@ pub fn sender_gate_view(store: AppStore) -> impl IntoElement {
                                     .child(ui_button(
                                         move || SharedString::from(t!("sender_gate.allow")),
                                         ButtonVariant::Primary,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::UserCheck),
                                         move || {
                                             store.decide_sender_gate(
@@ -1000,7 +1005,7 @@ pub fn sender_gate_view(store: AppStore) -> impl IntoElement {
                                             SharedString::from(t!("sender_gate.reading_stream"))
                                         },
                                         ButtonVariant::Secondary,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::BookOpen),
                                         move || {
                                             store.decide_sender_gate(
@@ -1012,7 +1017,7 @@ pub fn sender_gate_view(store: AppStore) -> impl IntoElement {
                                     .child(ui_button(
                                         move || SharedString::from(t!("sender_gate.block")),
                                         ButtonVariant::Danger,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::UserX),
                                         move || {
                                             store.decide_sender_gate(
@@ -1080,7 +1085,7 @@ pub fn purge_confirm_dialog(store: AppStore) -> impl IntoElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("viewport.close")),
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             close,
                                         ))
@@ -1092,7 +1097,7 @@ pub fn purge_confirm_dialog(store: AppStore) -> impl IntoElement {
                                                     )
                                                 },
                                                 ButtonVariant::Danger,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Trash),
                                                 move || store.confirm_purge_mailbox_permanently(),
                                             )

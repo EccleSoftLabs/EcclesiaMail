@@ -125,7 +125,7 @@ pub fn slash_command_bar(store: AppStore, force_open: Signal<bool>) -> impl Into
                         ui_button(
                             move || SharedString::from(t!("composer.slash_snippet")),
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Sparkles),
                             move || {
                                 apply_slash_command(store, SlashCommand::Snippet);
@@ -138,7 +138,7 @@ pub fn slash_command_bar(store: AppStore, force_open: Signal<bool>) -> impl Into
                         ui_button(
                             move || SharedString::from(t!("composer.slash_meet")),
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Calendar),
                             move || {
                                 apply_slash_command(store, SlashCommand::Meet);
@@ -151,7 +151,7 @@ pub fn slash_command_bar(store: AppStore, force_open: Signal<bool>) -> impl Into
                         ui_button(
                             move || SharedString::from(t!("composer.slash_poll")),
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Clock),
                             move || {
                                 apply_slash_command(store, SlashCommand::Poll);
@@ -164,7 +164,7 @@ pub fn slash_command_bar(store: AppStore, force_open: Signal<bool>) -> impl Into
                         ui_button(
                             move || SharedString::from(t!("composer.slash_cloud")),
                             ButtonVariant::Secondary,
-                            ControlSize::Sm,
+                            ControlSize::Md,
                             Some(UiIcon::Lock),
                             move || {
                                 apply_slash_command(store, SlashCommand::Cloud);

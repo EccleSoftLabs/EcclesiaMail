@@ -27,7 +27,7 @@ pub use glass::{floating_popup_style, opaque_canvas, shell_rail_surface};
 pub use icons::{
     UiIcon, brand_mark, dynamic_icon, icon, icon_in_pack, icon_tinted, monochrome_icon,
     semantic_icon_color, sidebar_color_adaptive, sized_icon, sized_icon_in_pack, sized_icon_tinted,
-    ui_inline_arrow,
+    ui_inline_arrow, ui_step_tick,
 };
 pub use list_dialog::{
     BACKDROP_TEST_ID, DIALOG_BODY_PAD_X, DIALOG_BODY_PAD_Y, DIALOG_CLOSE_DIAMETER,

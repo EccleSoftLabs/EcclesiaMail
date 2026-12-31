@@ -1186,3 +1186,27 @@ pub fn ui_inline_arrow(
             .into_element()
     })
 }
+
+fn step_tick_source() -> ImageSrc {
+    static TICK: OnceLock<ImageSrc> = OnceLock::new();
+    TICK.get_or_init(|| {
+        ImageSrc::svg_markup(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="M18.65 2.05C16.35 4.65 13.65 8.85 11.30 13.60C10.65 14.92 10.08 16.20 9.68 17.10C8.48 15.62 6.95 14.08 5.20 13.02C4.35 12.50 3.22 12.78 2.78 13.65C2.45 14.30 2.60 15.08 3.12 15.58C5.08 17.46 6.75 19.55 8.05 21.72C8.48 22.42 9.40 22.58 10.12 22.42C10.80 22.28 11.25 21.82 11.55 21.08C13.78 15.65 16.95 9.15 21.15 3.35C21.62 2.70 21.35 1.78 20.60 1.55C19.90 1.34 19.15 1.50 18.65 2.05Z"/></svg>"#,
+        )
+    })
+    .clone()
+}
+
+/// Renders the custom organic filled checkmark tick SVG used on onboarding progress pills,
+/// tinted reactively from `tint`.
+pub fn ui_step_tick(
+    size_pt: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    svg(step_tick_source())
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .flex_shrink(0.0)
+        .text_color(tint)
+        .accessibility_elements_hidden(true)
+}

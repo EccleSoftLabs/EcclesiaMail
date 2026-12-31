@@ -476,7 +476,7 @@ fn render_blob_image(
             .child(ui_button(
                 move || SharedString::from(t!("shield.load_images_blind")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::Lock),
                 move || store.load_blind_images_for_thread(thread_id.clone()),
             )),

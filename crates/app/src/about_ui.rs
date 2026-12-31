@@ -263,7 +263,7 @@ fn about_hero_card(
                                     ui_button(
                                         move || SharedString::from(t!("about.whats_new")),
                                         ButtonVariant::Outline,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::Sparkles),
                                         move || active_dialog.set(Some(AboutDialog::WhatsNew)),
                                     )
@@ -274,7 +274,7 @@ fn about_hero_card(
                                     ui_button(
                                         move || SharedString::from(t!("nav.settings")),
                                         ButtonVariant::Ghost,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::Settings),
                                         move || store.open_settings(),
                                     )
@@ -369,7 +369,7 @@ fn hero_inline_update_strip(store: AppStore) -> impl IntoElement {
                             .child(ui_button(
                                 move || SharedString::from(t!("updates.install_relaunch_now")),
                                 ButtonVariant::Primary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Package),
                                 move || store.install_ready_update(),
                             ))
@@ -392,7 +392,7 @@ fn about_update_action_button(
             UpdatePhase::Checking => nsh_ui_button()
                 .test_id("about-check-update-btn")
                 .variant(NshButtonVariant::Outline)
-                .size(NshSize::Sm)
+                .size(NshSize::Md)
                 .disabled(true)
                 .child(ui_spinner(ControlSize::Sm))
                 .child(text(move || t!("updates.checking")))
@@ -410,7 +410,7 @@ fn about_update_action_button(
                         ))
                     },
                     ButtonVariant::Secondary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Download),
                     move || store.open_update_dialog(),
                 )
@@ -427,7 +427,7 @@ fn about_update_action_button(
                         SharedString::from(t!("updates.hero_install_btn", version = ver.as_ref()))
                     },
                     ButtonVariant::Primary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Package),
                     move || store.open_update_dialog(),
                 )
@@ -444,7 +444,7 @@ fn about_update_action_button(
                         SharedString::from(t!("updates.hero_update_btn", version = ver.as_ref()))
                     },
                     ButtonVariant::Primary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Download),
                     move || store.open_update_dialog(),
                 )
@@ -454,7 +454,7 @@ fn about_update_action_button(
             _ => ui_button(
                 move || SharedString::from(t!("updates.check_now")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::Refresh),
                 move || {
                     let current = store.update_state.get_untracked();
@@ -554,7 +554,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                             SharedString::from(t!("updates.install_relaunch_now"))
                                         },
                                         ButtonVariant::Primary,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::Package),
                                         move || store.install_ready_update(),
                                     ),
@@ -736,7 +736,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                         ui_button(
                                                             move || SharedString::from(lbl.clone()),
                                                             ButtonVariant::Primary,
-                                                            ControlSize::Sm,
+                                                            ControlSize::Md,
                                                             Some(UiIcon::Download),
                                                             move || {
                                                                 store.download_available_update()
@@ -752,7 +752,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                             ))
                                                         },
                                                         ButtonVariant::Outline,
-                                                        ControlSize::Sm,
+                                                        ControlSize::Md,
                                                         Some(UiIcon::Close),
                                                         move || store.cancel_update_download(),
                                                     )
@@ -765,7 +765,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                             ))
                                                         },
                                                         ButtonVariant::Primary,
-                                                        ControlSize::Sm,
+                                                        ControlSize::Md,
                                                         Some(UiIcon::Package),
                                                         move || store.install_ready_update(),
                                                     )
@@ -779,7 +779,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                                 ))
                                                             },
                                                             ButtonVariant::Outline,
-                                                            ControlSize::Sm,
+                                                            ControlSize::Md,
                                                             None,
                                                             move || store.install_update_on_quit(),
                                                         )
@@ -792,7 +792,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                         ))
                                                     },
                                                     ButtonVariant::Outline,
-                                                    ControlSize::Sm,
+                                                    ControlSize::Md,
                                                     Some(UiIcon::ExternalLink),
                                                     move || {
                                                         open_browser_url(release_url.clone());
@@ -809,7 +809,7 @@ fn update_status_panel(store: AppStore) -> impl IntoElement {
                                                                     ))
                                                                 },
                                                                 ButtonVariant::Ghost,
-                                                                ControlSize::Sm,
+                                                                ControlSize::Md,
                                                                 None,
                                                                 move || {
                                                                     store.skip_update_version(
@@ -1018,7 +1018,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("updates.skip_version")),
                                             ButtonVariant::Ghost,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             move || store.skip_update_version(ver_skip.as_ref()),
                                         ))
@@ -1035,7 +1035,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                         ))
                                                     },
                                                     ButtonVariant::Outline,
-                                                    ControlSize::Sm,
+                                                    ControlSize::Md,
                                                     Some(UiIcon::ExternalLink),
                                                     move || {
                                                         open_browser_url(release_url.clone());
@@ -1046,7 +1046,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                     ui_button(
                                                         move || SharedString::from(lbl.clone()),
                                                         ButtonVariant::Primary,
-                                                        ControlSize::Sm,
+                                                        ControlSize::Md,
                                                         Some(UiIcon::Download),
                                                         move || store.download_available_update(),
                                                     )
@@ -1060,7 +1060,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                             ))
                                                         },
                                                         ButtonVariant::Primary,
-                                                        ControlSize::Sm,
+                                                        ControlSize::Md,
                                                         Some(UiIcon::ExternalLink),
                                                         move || {
                                                             open_browser_url(
@@ -1122,7 +1122,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                 SharedString::from(t!("updates.cancel_download"))
                                             },
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Close),
                                             move || store.cancel_update_download(),
                                         )
@@ -1168,7 +1168,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                     ))
                                                 },
                                                 ButtonVariant::Outline,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 None,
                                                 move || store.install_update_on_quit(),
                                             )
@@ -1182,7 +1182,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                     ))
                                                 },
                                                 ButtonVariant::Primary,
-                                                ControlSize::Sm,
+                                                ControlSize::Md,
                                                 Some(UiIcon::Package),
                                                 move || store.install_ready_update(),
                                             )
@@ -1218,7 +1218,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("viewport.close")),
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             None,
                                             close,
                                         ))
@@ -1229,7 +1229,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                                 ))
                                             },
                                             ButtonVariant::Primary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Package),
                                             move || store.install_ready_update(),
                                         )),
@@ -1268,7 +1268,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                             .child(view().w_full().flex_row().justify_end().child(ui_button(
                                 move || SharedString::from(t!("viewport.close")),
                                 ButtonVariant::Outline,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 None,
                                 close,
                             )))
@@ -1296,7 +1296,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("updates.open_release")),
                                             ButtonVariant::Outline,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::ExternalLink),
                                             move || {
                                                 open_browser_url(release_url.clone());
@@ -1305,7 +1305,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                                         .child(ui_button(
                                             move || SharedString::from(t!("updates.try_again")),
                                             ButtonVariant::Primary,
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                             Some(UiIcon::Refresh),
                                             move || store.check_for_updates(true),
                                         )),
@@ -1322,7 +1322,7 @@ pub fn update_release_dialog(store: AppStore) -> AnyElement {
                             .child(view().w_full().flex_row().justify_end().child(ui_button(
                                 move || SharedString::from(t!("updates.check_now")),
                                 ButtonVariant::Primary,
-                                ControlSize::Sm,
+                                ControlSize::Md,
                                 Some(UiIcon::Refresh),
                                 move || store.check_for_updates(true),
                             )))
@@ -1484,7 +1484,7 @@ fn project_link_card(
                 ui_button(
                     move || SharedString::from(t!(label_key)),
                     ButtonVariant::Ghost,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(ic),
                     move || open_external_url(url),
                 )
@@ -1641,7 +1641,7 @@ fn runtime_details_card(store: AppStore, narrow: Memo<bool>) -> impl IntoElement
                                 ui_button(
                                     move || SharedString::from(t!("about.reveal_data_folder")),
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::FolderOpen),
                                     move || open_data_directory(store),
                                 )
@@ -1681,7 +1681,7 @@ fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) ->
             ui_button(
                 move || SharedString::from(t!("about.diagnostics_copy")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::Copy),
                 move || {
                     let summary = store.redacted_diagnostics_summary();
@@ -1703,7 +1703,7 @@ fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) ->
             ui_button(
                 move || SharedString::from(t!("about.logs_open")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::FolderOpen),
                 move || open_logs_directory(store),
             )
@@ -1717,7 +1717,7 @@ fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) ->
             ui_button(
                 move || SharedString::from(t!("about.onboarding_open")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 None,
                 move || store.open_onboarding(),
             )
@@ -1731,7 +1731,7 @@ fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) ->
             ui_button(
                 move || SharedString::from(t!("about.view_doc")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 None,
                 move || active_dialog.set(Some(AboutDialog::License)),
             )
@@ -1745,7 +1745,7 @@ fn support_cards(store: AppStore, active_dialog: Signal<Option<AboutDialog>>) ->
             ui_button(
                 move || SharedString::from(t!("about.view_doc")),
                 ButtonVariant::Outline,
-                ControlSize::Sm,
+                ControlSize::Md,
                 None,
                 move || active_dialog.set(Some(AboutDialog::Notices)),
             )
@@ -1945,176 +1945,184 @@ fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>
                         .text_color(move || theme().popover_foreground),
                 ))
                 .child(ui_separator())
-                .child(
-                    dialog_body()
+                .child(if matches!(kind, AboutDialog::WhatsNew) {
+                    scroll()
+                        .w_full()
                         .flex_1()
                         .min_h(px(0.0))
-                        .gap_2()
-                        .child(if matches!(kind, AboutDialog::WhatsNew) {
-                            scroll()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(
+                        .child(
+                            dialog_body()
+                                .gap_3()
+                                .children(remote_notes.map(|(ver, rel_date, notes)| {
                                     view()
-                                        .gap_3()
-                                        .children(remote_notes.map(|(ver, rel_date, notes)| {
+                                        .p_3()
+                                        .gap_2()
+                                        .rounded(px(12.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(move || theme().primary.opacity(0.08))
+                                        .border_1()
+                                        .border_color(move || theme().primary.opacity(0.45))
+                                        .child(
                                             view()
-                                                .p_3()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
                                                 .gap_2()
-                                                .rounded(px(12.0))
-                                                .border_curve(BorderCurve::Continuous)
-                                                .bg(move || theme().primary.opacity(0.08))
-                                                .border_1()
-                                                .border_color(move || theme().primary.opacity(0.45))
                                                 .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .flex_wrap()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            text(move || {
-                                                                t!(
-                                                                    "updates.available_title",
-                                                                    version = ver.as_ref()
-                                                                )
-                                                            })
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().primary),
+                                                    text(move || {
+                                                        t!(
+                                                            "updates.available_title",
+                                                            version = ver.as_ref()
                                                         )
-                                                        .children(rel_date.map(|d| {
-                                                            ui_badge(
-                                                                move || d.clone(),
-                                                                BadgeTone::Primary,
-                                                                None,
-                                                            )
-                                                        })),
+                                                    })
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().primary),
                                                 )
-                                                .child(
-                                                    text(notes)
-                                                        .selectable(true)
-                                                        .text_xs()
-                                                        .text_color(move || {
-                                                            theme().popover_foreground
-                                                        }),
-                                                )
-                                        }))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v060_title",
-                                            "about.whats_new_v060_date",
-                                            true,
-                                            &[
-                                                "about.whats_new_v060_item_1",
-                                                "about.whats_new_v060_item_2",
-                                                "about.whats_new_v060_item_3",
-                                                "about.whats_new_v060_item_4",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v050_title",
-                                            "about.whats_new_v050_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v050_item_1",
-                                                "about.whats_new_v050_item_2",
-                                                "about.whats_new_v050_item_3",
-                                                "about.whats_new_v050_item_4",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v040_title",
-                                            "about.whats_new_v040_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v040_item_1",
-                                                "about.whats_new_v040_item_2",
-                                                "about.whats_new_v040_item_3",
-                                                "about.whats_new_v040_item_4",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v031_title",
-                                            "about.whats_new_v031_date",
-                                            false,
-                                            &["about.whats_new_v031_item_1"],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v030_title",
-                                            "about.whats_new_v030_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v030_item_1",
-                                                "about.whats_new_v030_item_2",
-                                                "about.whats_new_v030_item_3",
-                                                "about.whats_new_v030_item_4",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v021_title",
-                                            "about.whats_new_v021_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v021_item_1",
-                                                "about.whats_new_v021_item_2",
-                                                "about.whats_new_v021_item_3",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v020_title",
-                                            "about.whats_new_v020_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v020_item_1",
-                                                "about.whats_new_v020_item_2",
-                                                "about.whats_new_v020_item_3",
-                                            ],
-                                        ))
-                                        .child(whats_new_release_card(
-                                            "about.whats_new_v010_title",
-                                            "about.whats_new_v010_date",
-                                            false,
-                                            &[
-                                                "about.whats_new_v010_item_1",
-                                                "about.whats_new_v010_item_2",
-                                                "about.whats_new_v010_item_3",
-                                                "about.whats_new_v010_item_4",
-                                            ],
-                                        )),
-                                )
-                                .into_element()
-                        } else {
-                            scroll()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(
-                                    text(body)
-                                        .selectable(true)
-                                        .text_xs()
-                                        .font_family("JetBrains Mono, Consolas, monospace")
-                                        .text_color(move || theme().popover_foreground),
-                                )
-                                .into_element()
-                        })
-                        .children(matches!(kind, AboutDialog::WhatsNew).then(|| {
-                            view()
-                                .pt_1()
-                                .flex_row()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .child(ui_button(
-                                    move || {
-                                        SharedString::from(t!("about.whats_new_full_changelog"))
-                                    },
-                                    ButtonVariant::Outline,
-                                    ControlSize::Sm,
-                                    Some(UiIcon::ExternalLink),
-                                    move || open_external_url(GITHUB_RELEASES_URL),
+                                                .children(rel_date.map(|d| {
+                                                    ui_badge(
+                                                        move || d.clone(),
+                                                        BadgeTone::Primary,
+                                                        None,
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            text(notes)
+                                                .selectable(true)
+                                                .text_xs()
+                                                .text_color(move || theme().popover_foreground),
+                                        )
+                                }))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v070_title",
+                                    "about.whats_new_v070_date",
+                                    true,
+                                    &[
+                                        "about.whats_new_v070_item_1",
+                                        "about.whats_new_v070_item_2",
+                                        "about.whats_new_v070_item_3",
+                                        "about.whats_new_v070_item_4",
+                                    ],
                                 ))
-                        })),
-                ),
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v060_title",
+                                    "about.whats_new_v060_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v060_item_1",
+                                        "about.whats_new_v060_item_2",
+                                        "about.whats_new_v060_item_3",
+                                        "about.whats_new_v060_item_4",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v050_title",
+                                    "about.whats_new_v050_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v050_item_1",
+                                        "about.whats_new_v050_item_2",
+                                        "about.whats_new_v050_item_3",
+                                        "about.whats_new_v050_item_4",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v040_title",
+                                    "about.whats_new_v040_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v040_item_1",
+                                        "about.whats_new_v040_item_2",
+                                        "about.whats_new_v040_item_3",
+                                        "about.whats_new_v040_item_4",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v031_title",
+                                    "about.whats_new_v031_date",
+                                    false,
+                                    &["about.whats_new_v031_item_1"],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v030_title",
+                                    "about.whats_new_v030_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v030_item_1",
+                                        "about.whats_new_v030_item_2",
+                                        "about.whats_new_v030_item_3",
+                                        "about.whats_new_v030_item_4",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v021_title",
+                                    "about.whats_new_v021_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v021_item_1",
+                                        "about.whats_new_v021_item_2",
+                                        "about.whats_new_v021_item_3",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v020_title",
+                                    "about.whats_new_v020_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v020_item_1",
+                                        "about.whats_new_v020_item_2",
+                                        "about.whats_new_v020_item_3",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
+                                    "about.whats_new_v010_title",
+                                    "about.whats_new_v010_date",
+                                    false,
+                                    &[
+                                        "about.whats_new_v010_item_1",
+                                        "about.whats_new_v010_item_2",
+                                        "about.whats_new_v010_item_3",
+                                        "about.whats_new_v010_item_4",
+                                    ],
+                                )),
+                        )
+                        .into_element()
+                } else {
+                    scroll()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(
+                            dialog_body().child(
+                                text(body)
+                                    .selectable(true)
+                                    .text_xs()
+                                    .font_family("JetBrains Mono, Consolas, monospace")
+                                    .text_color(move || theme().popover_foreground),
+                            ),
+                        )
+                        .into_element()
+                })
+                .children(matches!(kind, AboutDialog::WhatsNew).then(|| {
+                    view().w_full().child(ui_separator()).child(
+                        view()
+                            .px(px(crate::ui::DIALOG_BODY_PAD_X))
+                            .py(px(crate::ui::DIALOG_BODY_PAD_Y))
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(ui_button(
+                                move || SharedString::from(t!("about.whats_new_full_changelog")),
+                                ButtonVariant::Outline,
+                                ControlSize::Md,
+                                Some(UiIcon::ExternalLink),
+                                move || open_external_url(GITHUB_RELEASES_URL),
+                            )),
+                    )
+                })),
         ),
     )
 }

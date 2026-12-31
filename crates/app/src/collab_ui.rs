@@ -94,7 +94,7 @@ pub fn collab_view(store: AppStore) -> impl IntoElement {
                                             move || {
                                                 SharedString::from(t!("collab.note_placeholder"))
                                             },
-                                            ControlSize::Sm,
+                                            ControlSize::Md,
                                         )
                                         .test_id("collab-delta-input")
                                         .flex_1(),
@@ -102,7 +102,7 @@ pub fn collab_view(store: AppStore) -> impl IntoElement {
                                     .child(ui_button(
                                         move || SharedString::from(t!("collab.sync_delta")),
                                         ButtonVariant::Primary,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::Refresh),
                                         move || {
                                             let add = delta_addition.get_untracked();
@@ -146,7 +146,7 @@ pub fn collab_view(store: AppStore) -> impl IntoElement {
                                     ui_button(
                                         move || SharedString::from(t!("collab.add_note")),
                                         ButtonVariant::Primary,
-                                        ControlSize::Sm,
+                                        ControlSize::Md,
                                         Some(UiIcon::Plus),
                                         move || {
                                             let content = note_draft.get_untracked();

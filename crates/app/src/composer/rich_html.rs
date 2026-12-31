@@ -1107,14 +1107,14 @@ pub fn rich_formatting_toolbar(
                 ui_input(
                     link_url_input,
                     move || SharedString::from(t!("composer.fmt_link_placeholder")),
-                    ControlSize::Sm,
+                    ControlSize::Md,
                 )
                 .flex_1(),
             )
             .child(ui_button(
                 move || SharedString::from(t!("composer.fmt_link_apply")),
                 ButtonVariant::Primary,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::Check),
                 move || {
                     h_ok.set_link(&link_url_input.get_untracked());
@@ -1126,7 +1126,7 @@ pub fn rich_formatting_toolbar(
             .child(ui_button(
                 move || SharedString::from(t!("composer.fmt_link_remove")),
                 ButtonVariant::Ghost,
-                ControlSize::Sm,
+                ControlSize::Md,
                 Some(UiIcon::Close),
                 move || {
                     h_rm.unset_link();

@@ -584,7 +584,7 @@ fn mail_workspace(
                                 ui_button(
                                     move || SharedString::from(t!("viewport.exit_focus")),
                                     ButtonVariant::Outline,
-                                    ControlSize::Sm,
+                                    ControlSize::Md,
                                     Some(UiIcon::Columns),
                                     move || store.toggle_focus_mode(),
                                 )
@@ -883,7 +883,7 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("nav.add_account")),
                         ButtonVariant::Secondary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Plus),
                         move || store.open_onboarding(),
                     )
@@ -893,7 +893,7 @@ fn first_run_welcome_strip(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("onboarding.dismiss_samples")),
                         ButtonVariant::Ghost,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         None,
                         move || store.dismiss_welcome_samples(),
                     )
@@ -938,14 +938,14 @@ fn backup_reminder_strip(store: AppStore, dismissed: Signal<bool>) -> impl IntoE
                 .child(ui_button(
                     move || SharedString::from(t!("settings.recovery_key_title")),
                     ButtonVariant::Secondary,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::ShieldCheck),
                     move || store.open_settings(),
                 ))
                 .child(ui_button(
                     move || SharedString::from(t!("settings.backup_mark_saved")),
                     ButtonVariant::Ghost,
-                    ControlSize::Sm,
+                    ControlSize::Md,
                     Some(UiIcon::Check),
                     move || store.mark_recovery_key_backed_up(),
                 ))
@@ -1017,7 +1017,7 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                     ui_button(
                         move || SharedString::from(t!("command.compose")),
                         ButtonVariant::Primary,
-                        ControlSize::Sm,
+                        ControlSize::Md,
                         Some(UiIcon::Compose),
                         move || store.open_composer(ComposerOpenMode::New),
                     )
@@ -1092,7 +1092,7 @@ fn titlebar_update_pill(store: AppStore) -> impl IntoElement {
         nsh_ui::button()
             .test_id("titlebar-update-pill")
             .variant(nsh_ui::ButtonVariant::Outline)
-            .size(nsh_ui::Size::Sm)
+            .size(nsh_ui::Size::Md)
             .accessibility_label(move || Some(SharedString::from(t!("updates.pill_a11y"))))
             .on_press(move |_: &nsh_ui::PressEvent| store.open_update_dialog())
             .rounded_full()
