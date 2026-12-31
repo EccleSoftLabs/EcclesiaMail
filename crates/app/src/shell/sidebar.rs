@@ -3,8 +3,12 @@
 //! hideable), `Labels` (color-coded, hideable), `Aliases` (hideable + composer sender wiring),
 //! and `Workspace` sections.
 
-use ecclesiamail_core::{FolderSortOrder, MailboxRole, ProviderBrand, ProviderKind, SidebarColor};
-use nsh_base::{button, theme};
+use ecclesiamail_core::{
+    AccountId, AccountsHoverCardStyle, FolderSortOrder, MailboxRole, ProviderBrand, ProviderKind,
+    SidebarColor,
+};
+use nsh_base::{HoverCardEvent, button, hover_card, theme};
+use nsh_core::element::StyleRefinement;
 use nsh_core::prelude::*;
 use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
 
@@ -15,11 +19,13 @@ use crate::state::{
 };
 use crate::theme::{success, warning};
 use crate::ui::{
-    ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, provider_logo,
-    shell_rail_surface, sidebar_color_adaptive, sized_dynamic_icon, sized_icon_tinted, ui_button,
-    ui_color_menu_item, ui_context_menu, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu,
-    ui_menu_item, ui_menu_separator, ui_nav_icon_row, ui_nav_row, ui_nav_row_custom_icon,
-    ui_separator, ui_submenu, ui_tinted_icon_button_reactive, ui_tooltip, with_row_motion,
+    ButtonVariant, ControlSize, UiIcon, animate_structural_layout, floating_popup_style,
+    format_exact_count, format_unread_badge, icon, provider_logo_clipped, shell_rail_surface,
+    sidebar_color_adaptive, sized_dynamic_icon, sized_icon_tinted, ui_button, ui_color_menu_item,
+    ui_context_menu, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu, ui_menu_item,
+    ui_menu_separator, ui_nav_icon_row, ui_nav_row, ui_nav_row_custom_icon, ui_separator,
+    ui_submenu, ui_tinted_icon_button_reactive, ui_tooltip, unified_inbox_logo_clipped,
+    with_press_motion, with_row_motion,
 };
 use crate::updater::UpdatePhase;
 
@@ -456,7 +462,7 @@ fn collapsible_section_toggle(
         .child(
             text(move || t!(title_key))
                 .role(AccessibilityRole::Header)
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().sidebar_foreground),
         )
@@ -1424,15 +1430,6 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
         }
     };
 
-    let external_accounts = computed(move || {
-        store.accounts.with(|accs| {
-            accs.iter()
-                .filter(|a| a.provider != ProviderKind::LocalOnly)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-
     let sidebar_width = move || {
         px(store
             .theme_choice
@@ -1743,75 +1740,11 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
                         )),
                 )
                 .child(ui_separator())
-                // Accounts, Settings, and About footer controls.
+                // Accounts Logo-Only Grid, Settings, and About footer controls.
                 .child(
                     view()
                         .gap(item_gap)
-                        .child(
-                            text(move || t!("nav.accounts"))
-                                .role(AccessibilityRole::Header)
-                                .ps(px(6.0))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().sidebar_foreground),
-                        )
-                        .child(when(
-                            move || store.has_connected_external_account(),
-                            move || {
-                                view()
-                                    .gap(item_gap)
-                                    .child(when(
-                                        move || external_accounts.with(|v| v.len() > 1),
-                                        move || {
-                                            ui_nav_row(
-                                                UiIcon::Inbox,
-                                                move || {
-                                                    SharedString::from(t!("nav.unified_inbox"))
-                                                },
-                                                move || {
-                                                    store.active_section.get()
-                                                        == WorkspaceSection::Mail
-                                                        && store
-                                                            .active_account_id
-                                                            .with(Option::is_none)
-                                                },
-                                                || None,
-                                                move || {
-                                                    store.active_account_id.set(None);
-                                                    store
-                                                        .active_section
-                                                        .set(WorkspaceSection::Mail);
-                                                    close_drawer_if_compact();
-                                                },
-                                            )
-                                        },
-                                    ))
-                                    .child(each(
-                                        external_accounts,
-                                        |a| a.id.as_str().to_owned(),
-                                        move |acc, _| {
-                                            editable_account_row(
-                                                store,
-                                                acc,
-                                                close_drawer_if_compact,
-                                            )
-                                        },
-                                    ))
-                            },
-                        ))
-                        .child(
-                            ui_nav_row(
-                                UiIcon::Plus,
-                                move || SharedString::from(t!("nav.add_account")),
-                                move || store.onboarding_open.get(),
-                                || None,
-                                move || {
-                                    close_drawer_if_compact();
-                                    store.open_onboarding();
-                                },
-                            )
-                            .test_id("rail-add-account-btn"),
-                        )
+                        .child(accounts_logo_grid_section(store, close_drawer_if_compact))
                         .child(
                             ui_nav_row(
                                 UiIcon::Settings,
@@ -2167,28 +2100,462 @@ pub fn compact_navigation_rail(store: AppStore) -> impl IntoElement {
     )
 }
 
-fn editable_account_row(
+const ACCOUNT_TILE_SIZE: f32 = 44.0;
+const ACCOUNT_TILE_INSET: f32 = 2.0;
+const ACCOUNT_TILE_ICON_SIZE: f32 = ACCOUNT_TILE_SIZE - ACCOUNT_TILE_INSET * 2.0;
+const ACCOUNT_TILE_OUTER_RADIUS: f32 = 11.5;
+const ACCOUNT_TILE_INNER_RADIUS: f32 = ACCOUNT_TILE_OUTER_RADIUS - ACCOUNT_TILE_INSET;
+const ACCOUNT_TILE_ROW_GAP: f32 = 8.0;
+
+#[derive(Clone)]
+enum AccountGridTile {
+    Unified,
+    Account(AccountId),
+    Add,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountTileStatus {
+    Connected,
+    Syncing,
+    Attention,
+    Idle,
+}
+
+fn account_hover_popup_style(s: StyleRefinement) -> StyleRefinement {
+    floating_popup_style(s).p(px(0.0)).overflow_hidden()
+}
+
+fn account_unread_badge_pill(
+    count_fn: impl Fn() -> usize + Copy + 'static,
     store: AppStore,
-    acc: ReadSignal<ecclesiamail_core::AccountRecord>,
+) -> impl IntoElement {
+    when(
+        move || count_fn() > 0,
+        move || {
+            view()
+                .absolute()
+                .top(px(-4.0))
+                .end(px(-4.0))
+                .h(px(16.0))
+                .min_w(px(16.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(move || theme().foreground)
+                .border(px(1.5))
+                .border_color(move || theme().sidebar)
+                .items_center()
+                .justify_center()
+                .accessibility_elements_hidden(true)
+                .child(
+                    text(move || {
+                        format_unread_badge(count_fn(), store.accounts_badge_format.get())
+                    })
+                    .text_size(px(9.5))
+                    .line_height(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .tabular_nums()
+                    .whitespace_nowrap()
+                    .text_color(move || theme().background),
+                )
+        },
+    )
+}
+
+fn accounts_logo_grid_section(
+    store: AppStore,
     close_drawer_if_compact: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let acc_snapshot = acc.get_untracked();
-    let acc_id = acc_snapshot.id;
+    let grid_cols = move || {
+        let width = store
+            .theme_choice
+            .get()
+            .look
+            .advanced
+            .effective_sidebar_width();
+        let col_gap = store.accounts_grid_col_gap.get().clamp(2.0, 24.0);
+        let avail = (width - 18.0).max(110.0);
+        let fit = ((avail + col_gap) / (ACCOUNT_TILE_SIZE + col_gap)).floor() as usize;
+        fit.clamp(2, 4)
+    };
+
+    let grid_structure = computed(move || {
+        let ids: Vec<AccountId> = store.accounts.with(|accs| {
+            accs.iter()
+                .filter(|a| a.provider != ProviderKind::LocalOnly)
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        (ids, grid_cols())
+    });
+
+    view()
+        .test_id("rail-accounts-grid-section")
+        .gap(px(8.0))
+        .child(
+            view()
+                .px(px(6.0))
+                .flex_row()
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || t!("nav.accounts"))
+                        .role(AccessibilityRole::Header)
+                        .text_size(px(17.0))
+                        .line_height(px(22.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().sidebar_foreground),
+                )
+                .child(
+                    text(move || {
+                        let (ref ids, cols) = grid_structure.get();
+                        if ids.is_empty() {
+                            t!("nav.accounts_cols_only", cols = cols.to_string())
+                        } else {
+                            t!(
+                                "nav.accounts_cols_meta",
+                                cols = cols.to_string(),
+                                count = ids.len().to_string()
+                            )
+                        }
+                    })
+                    .text_xs()
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(dynamic(move || {
+            let (ids, cols) = grid_structure.get();
+            let mut tiles: Vec<AccountGridTile> = Vec::with_capacity(ids.len() + 2);
+            if ids.len() > 1 {
+                tiles.push(AccountGridTile::Unified);
+            }
+            for id in ids {
+                tiles.push(AccountGridTile::Account(id));
+            }
+            tiles.push(AccountGridTile::Add);
+
+            let mut grid = view()
+                .test_id("rail-accounts-logo-grid")
+                .px(px(4.0))
+                .pt(px(2.0))
+                .pb(px(2.0))
+                .flex_col()
+                .gap(px(ACCOUNT_TILE_ROW_GAP));
+
+            for chunk in tiles.chunks(cols.max(1)) {
+                let mut row = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(move || px(store.accounts_grid_col_gap.get().clamp(2.0, 24.0)));
+                for tile in chunk {
+                    match tile {
+                        AccountGridTile::Unified => {
+                            row =
+                                row.child(unified_inbox_logo_tile(store, close_drawer_if_compact));
+                        }
+                        AccountGridTile::Account(id) => {
+                            row = row.child(account_logo_tile(
+                                store,
+                                id.clone(),
+                                close_drawer_if_compact,
+                            ));
+                        }
+                        AccountGridTile::Add => {
+                            row = row.child(add_account_logo_tile(store, close_drawer_if_compact));
+                        }
+                    }
+                }
+                grid = grid.child(row);
+            }
+
+            grid.into_element()
+        }))
+}
+
+fn unified_inbox_logo_tile(
+    store: AppStore,
+    close_drawer_if_compact: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let is_selected = computed(move || {
+        store.active_section.get() == WorkspaceSection::Mail
+            && store.active_account_id.with(Option::is_none)
+    });
+    let total_unread = computed(move || {
+        store.accounts.with(|accs| {
+            store.account_unread_counts.with(|counts| {
+                accs.iter()
+                    .filter(|a| a.provider != ProviderKind::LocalOnly)
+                    .map(|a| counts.get(&a.id).copied().unwrap_or(0))
+                    .sum::<usize>()
+            })
+        })
+    });
+    let ext_count = computed(move || {
+        store.accounts.with(|accs| {
+            accs.iter()
+                .filter(|a| a.provider != ProviderKind::LocalOnly)
+                .count()
+        })
+    });
+
+    let trigger = with_press_motion(
+        button()
+            .test_id("rail-unified-inbox-tile")
+            .on_press(move || {
+                store.active_account_id.set(None);
+                store.active_section.set(WorkspaceSection::Mail);
+                close_drawer_if_compact();
+            })
+            .selected(move || is_selected.get())
+            .accessibility_label(move || Some(SharedString::from(t!("nav.unified_inbox"))))
+            .relative()
+            .w(px(ACCOUNT_TILE_SIZE))
+            .h(px(ACCOUNT_TILE_SIZE))
+            .p(px(ACCOUNT_TILE_INSET))
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(px(ACCOUNT_TILE_OUTER_RADIUS))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(move || theme().border.opacity(0.75))
+            .bg(move || theme().card)
+            .hover(|s| {
+                s.border_color(move || theme().primary.opacity(0.65))
+                    .bg(move || theme().accent.opacity(0.45))
+            })
+            .style_when(
+                move || is_selected.get(),
+                |s| {
+                    s.border(px(1.5))
+                        .border_color(move || theme().primary)
+                        .bg(move || theme().primary.opacity(0.12))
+                },
+            )
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || theme().sidebar_ring)
+            })
+            .child(unified_inbox_logo_clipped(
+                ACCOUNT_TILE_ICON_SIZE,
+                ACCOUNT_TILE_INNER_RADIUS,
+            ))
+            .child(account_unread_badge_pill(move || total_unread.get(), store)),
+    );
+
+    hover_card()
+        .open_delay(180.0)
+        .close_delay(240.0)
+        .placement(move || match store.accounts_hover_style.get() {
+            AccountsHoverCardStyle::TopCallout => Placement::Top,
+            AccountsHoverCardStyle::FloatingGlass | AccountsHoverCardStyle::RichSplit => {
+                Placement::Right
+            }
+        })
+        .align(Align::Center)
+        .offset(move || {
+            px(
+                if store.accounts_hover_style.get() == AccountsHoverCardStyle::TopCallout {
+                    6.0
+                } else {
+                    8.0
+                },
+            )
+        })
+        .popup_style(account_hover_popup_style)
+        .trigger(trigger)
+        .child(dynamic(move || {
+            let style = store.accounts_hover_style.get();
+            let card_width = match style {
+                AccountsHoverCardStyle::TopCallout => 248.0,
+                AccountsHoverCardStyle::FloatingGlass => 264.0,
+                AccountsHoverCardStyle::RichSplit => 276.0,
+            };
+            let header = view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(unified_inbox_logo_clipped(28.0, 7.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            text(move || t!("nav.unified_inbox"))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(
+                            text(move || {
+                                t!(
+                                    "nav.unified_accounts_count",
+                                    count = ext_count.get().to_string()
+                                )
+                            })
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                );
+            let unread_line = text(move || {
+                let n = total_unread.get();
+                if n == 0 {
+                    t!("nav.account_all_caught_up")
+                } else {
+                    t!("nav.account_unread_exact", count = format_exact_count(n))
+                }
+            })
+            .text_xs()
+            .tabular_nums()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().popover_foreground);
+
+            let sync_btn = ui_button(
+                move || SharedString::from(t!("nav.sync_all_accounts")),
+                ButtonVariant::Outline,
+                ControlSize::Sm,
+                Some(UiIcon::Refresh),
+                move || store.sync_all_external_accounts(),
+            );
+
+            match style {
+                AccountsHoverCardStyle::RichSplit => view()
+                    .w(px(card_width))
+                    .flex_col()
+                    .child(
+                        view()
+                            .px(px(10.0))
+                            .py(px(9.0))
+                            .gap_1p5()
+                            .bg(move || theme().accent.opacity(0.32))
+                            .child(header)
+                            .child(unread_line),
+                    )
+                    .child(ui_separator())
+                    .child(
+                        view()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .child(sync_btn),
+                    )
+                    .into_element(),
+                AccountsHoverCardStyle::FloatingGlass => view()
+                    .w(px(card_width))
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .gap_2()
+                    .backdrop_blur(px(16.0))
+                    .bg(move || theme().popover.opacity(0.92))
+                    .child(header)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(unread_line)
+                            .child(sync_btn),
+                    )
+                    .into_element(),
+                AccountsHoverCardStyle::TopCallout => view()
+                    .w(px(card_width))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap_1p5()
+                    .child(header)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(unread_line)
+                            .child(sync_btn),
+                    )
+                    .into_element(),
+            }
+        }))
+}
+
+fn add_account_logo_tile(
+    store: AppStore,
+    close_drawer_if_compact: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    with_press_motion(
+        button()
+            .test_id("rail-add-account-btn")
+            .on_press(move || {
+                close_drawer_if_compact();
+                store.open_onboarding();
+            })
+            .selected(move || store.onboarding_open.get())
+            .accessibility_label(move || Some(SharedString::from(t!("nav.add_account"))))
+            .tooltip(ui_tooltip(move || {
+                SharedString::from(t!("nav.add_account"))
+            }))
+            .w(px(ACCOUNT_TILE_SIZE))
+            .h(px(ACCOUNT_TILE_SIZE))
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(px(ACCOUNT_TILE_OUTER_RADIUS))
+            .border_curve(BorderCurve::Continuous)
+            .border(px(1.5))
+            .border_color(move || theme().border.opacity(0.90))
+            .bg(move || theme().muted.opacity(0.32))
+            .hover(|s| {
+                s.border_color(move || theme().primary.opacity(0.75))
+                    .bg(move || theme().accent.opacity(0.55))
+            })
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || theme().sidebar_ring)
+            })
+            .child(icon(UiIcon::Plus, 20.0, move || theme().muted_foreground)),
+    )
+}
+
+fn account_logo_tile(
+    store: AppStore,
+    acc_id: AccountId,
+    close_drawer_if_compact: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     let acc_id_sel = acc_id.clone();
     let acc_id_press = acc_id.clone();
     let acc_id_dot = acc_id.clone();
-    let acc_id_tip = acc_id.clone();
+    let acc_id_err = acc_id.clone();
     let acc_id_unread = acc_id.clone();
-    let acc_id_save = acc_id.clone();
+    let acc_id_lookup = acc_id.clone();
+    let acc_id_save_submit = acc_id.clone();
     let acc_id_save_btn = acc_id.clone();
-    let acc_id_sync = acc_id.clone();
-    let acc_id_edit = acc_id.clone();
+    let acc_id_sync_card = acc_id.clone();
+    let acc_id_edit_card = acc_id.clone();
+    let acc_id_sync_menu = acc_id.clone();
+    let acc_id_edit_menu = acc_id.clone();
     let acc_id_remove = acc_id.clone();
-    let brand = ProviderBrand::detect(&acc_snapshot.email, acc_snapshot.provider);
+    let row_test_id = format!("rail-account-row-{}", acc_id.as_str());
+    let rename_btn_id = format!("rail-account-rename-btn-{}", acc_id.as_str());
 
+    let account_rec = computed(move || {
+        store
+            .accounts
+            .with(|accs| accs.iter().find(|a| a.id == acc_id_lookup).cloned())
+    });
+    let initial_brand = account_rec
+        .get_untracked()
+        .map_or(ProviderBrand::CustomImap, |a| {
+            ProviderBrand::detect(&a.email, a.provider)
+        });
+
+    let card_open = signal(false);
     let renaming = signal(false);
     let rename_draft = signal(String::new());
-    let t_ui = nsh_ui_theme();
 
     let is_selected = computed(move || {
         store.active_section.get() == WorkspaceSection::Mail
@@ -2204,251 +2571,112 @@ fn editable_account_row(
     let sync_error = computed(move || {
         store
             .account_sync_errors
-            .with(|m| m.get(&acc_id_tip).cloned())
+            .with(|m| m.get(&acc_id_err).cloned())
     });
 
-    // Icon size explicitly spans both Line 1 (17px) + Line 2 (15px) = 32px at default 26px icon
-    // size so top aligns with the custom account name and bottom aligns with the email address.
-    let logo_size = move || (store.ui_icon_size.get() + 6.0).clamp(32.0, 42.0);
-    let row_pad_y = move || {
-        store
-            .theme_choice
-            .get()
-            .look
-            .advanced
-            .effective_sidebar_row_pad_y()
-            .max(5.0)
-    };
-    let icon_gap = move || {
-        store
-            .theme_choice
-            .get()
-            .look
-            .advanced
-            .effective_sidebar_icon_gap()
+    let tile_status = computed(move || {
+        if store
+            .account_sync_errors
+            .with(|m| m.contains_key(&acc_id_dot))
+        {
+            AccountTileStatus::Attention
+        } else if matches!(store.sync_status.get(), SyncStatus::Syncing) {
+            AccountTileStatus::Syncing
+        } else if store.account_sync_ok.with(|set| set.contains(&acc_id_dot)) {
+            AccountTileStatus::Connected
+        } else {
+            AccountTileStatus::Idle
+        }
+    });
+
+    let status_dot_color = move || match tile_status.get() {
+        AccountTileStatus::Attention => theme().destructive,
+        AccountTileStatus::Syncing => theme().primary,
+        AccountTileStatus::Connected => success(),
+        AccountTileStatus::Idle => warning(),
     };
 
-    let status_dot_color = move || {
-        let has_err = store
-            .account_sync_errors
-            .with(|m| m.contains_key(&acc_id_dot));
-        if has_err {
-            theme().destructive
-        } else if matches!(store.sync_status.get(), SyncStatus::Syncing) {
-            theme().primary
-        } else if store.account_sync_ok.with(|set| set.contains(&acc_id_dot)) {
-            success()
-        } else {
-            warning()
-        }
+    let status_label = move || match tile_status.get() {
+        AccountTileStatus::Attention => t!("nav.account_status_attention"),
+        AccountTileStatus::Syncing => t!("nav.account_status_syncing"),
+        AccountTileStatus::Connected => t!("nav.account_status_connected"),
+        AccountTileStatus::Idle => t!("nav.account_status_idle"),
     };
 
     let start_rename = move || {
-        rename_draft.set(acc.get_untracked().display_name);
+        let current = account_rec
+            .get_untracked()
+            .map(|a| a.display_name)
+            .unwrap_or_default();
+        rename_draft.set(current);
         renaming.set(true);
+        card_open.set(true);
     };
 
-    let row_test_id = format!("rail-account-row-{}", acc_id.as_str());
-    let row_content = with_row_motion(
-        view()
+    let tile_button = with_press_motion(
+        button()
             .test_id(row_test_id.as_str())
-            .w_full()
-            .ps(px(6.0))
-            .pe_2()
-            .py(move || px(row_pad_y()))
-            .flex_row()
+            .on_press(move || {
+                store.active_account_id.set(Some(acc_id_press.clone()));
+                store.active_section.set(WorkspaceSection::Mail);
+                close_drawer_if_compact();
+            })
+            .selected(move || is_selected.get())
+            .accessibility_label(move || {
+                account_rec
+                    .get()
+                    .map(|a| SharedString::from(format!("{} ({})", a.display_name, a.email)))
+            })
+            .relative()
+            .w(px(ACCOUNT_TILE_SIZE))
+            .h(px(ACCOUNT_TILE_SIZE))
+            .p(px(ACCOUNT_TILE_INSET))
+            .flex_shrink(0.0)
             .items_center()
-            .gap(move || px(icon_gap()))
-            .rounded(move || t_ui.length(RADIUS_MD))
+            .justify_center()
+            .rounded(px(ACCOUNT_TILE_OUTER_RADIUS))
             .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(move || theme().border.opacity(0.75))
+            .bg(move || theme().card)
+            .hover(|s| {
+                s.border_color(move || theme().primary.opacity(0.65))
+                    .bg(move || theme().accent.opacity(0.45))
+            })
             .style_when(
                 move || is_selected.get(),
-                |s| s.bg(move || theme().sidebar_accent),
+                |s| {
+                    s.border(px(1.5))
+                        .border_color(move || theme().primary)
+                        .bg(move || theme().primary.opacity(0.12))
+                },
             )
-            .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.60)))
-            .tooltip(ui_tooltip(move || {
-                let a = acc.get();
-                if let Some(err) = sync_error.get() {
-                    SharedString::from(format!("{} ({}) - {}", a.display_name, a.email, err))
-                } else {
-                    SharedString::from(format!("{} ({})", a.display_name, a.email))
-                }
-            }))
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || theme().sidebar_ring)
+            })
+            .child(provider_logo_clipped(
+                initial_brand,
+                ACCOUNT_TILE_ICON_SIZE,
+                ACCOUNT_TILE_INNER_RADIUS,
+            ))
+            .child(account_unread_badge_pill(move || unread_count.get(), store))
             .child(
-                // Spanning provider brand icon with bottom-end live connection status dot.
                 view()
-                    .relative()
-                    .w(move || px(logo_size()))
-                    .h(move || px(logo_size()))
-                    .flex_shrink(0.0)
-                    .items_center()
-                    .justify_center()
-                    .child(dynamic(move || {
-                        provider_logo(brand, logo_size()).into_element()
-                    }))
-                    .child(
-                        view()
-                            .absolute()
-                            .bottom(px(-1.0))
-                            .end(px(-1.0))
-                            .w(px(9.5))
-                            .h(px(9.5))
-                            .rounded_full()
-                            .bg(status_dot_color)
-                            .border(px(1.5))
-                            .border_color(move || theme().sidebar)
-                            .accessibility_elements_hidden(true),
-                    ),
-            )
-            .child(dynamic(move || {
-                if renaming.get() {
-                    let save_id_submit = acc_id_save.clone();
-                    let save_id_btn = acc_id_save_btn.clone();
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    ui_input(
-                                        rename_draft,
-                                        move || {
-                                            SharedString::from(t!("nav.account_name_placeholder"))
-                                        },
-                                        ControlSize::Sm,
-                                    )
-                                    .on_submit(move |val: &String| {
-                                        if !val.trim().is_empty() {
-                                            store.rename_account(&save_id_submit, val);
-                                        }
-                                        renaming.set(false);
-                                    })
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .test_id("rail-account-rename-input"),
-                                )
-                                .child(
-                                    ui_icon_button_sized(
-                                        UiIcon::Check,
-                                        15.0,
-                                        move || Some(SharedString::from(t!("nav.save_name"))),
-                                        ControlSize::Sm,
-                                        || false,
-                                        move || {
-                                            let val = rename_draft.get_untracked();
-                                            if !val.trim().is_empty() {
-                                                store.rename_account(&save_id_btn, &val);
-                                            }
-                                            renaming.set(false);
-                                        },
-                                    )
-                                    .test_id("rail-account-rename-save-btn"),
-                                )
-                                .child(ui_icon_button_sized(
-                                    UiIcon::Close,
-                                    15.0,
-                                    move || Some(SharedString::from(t!("viewport.close"))),
-                                    ControlSize::Sm,
-                                    || false,
-                                    move || renaming.set(false),
-                                )),
-                        )
-                        .child(
-                            text(move || acc.get().email)
-                                .text_xs()
-                                .line_height(px(14.0))
-                                .truncate()
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .into_element()
-                } else {
-                    let press_id = acc_id_press.clone();
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    store.active_account_id.set(Some(press_id.clone()));
-                                    store.active_section.set(WorkspaceSection::Mail);
-                                    close_drawer_if_compact();
-                                })
-                                .selected(move || is_selected.get())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .flex_col()
-                                .items_start()
-                                .justify_center()
-                                .focus_visible(|s| {
-                                    s.outline(px(2.0))
-                                        .outline_color(move || theme().sidebar_ring)
-                                })
-                                .child(
-                                    text(move || acc.get().display_name)
-                                        .text_sm()
-                                        .line_height(px(17.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .text_color(move || {
-                                            if is_selected.get() {
-                                                theme().sidebar_accent_foreground
-                                            } else {
-                                                theme().sidebar_foreground
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    text(move || acc.get().email)
-                                        .text_xs()
-                                        .line_height(px(15.0))
-                                        .truncate()
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(when(
-                            move || unread_count.get() > 0,
-                            move || {
-                                view()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .flex_shrink(0.0)
-                                    .rounded_full()
-                                    .bg(move || theme().muted)
-                                    .child(
-                                        text(move || unread_count.get().to_string())
-                                            .text_xs()
-                                            .tabular_nums()
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                            },
-                        ))
-                        .child({
-                            let rename_btn_id =
-                                format!("rail-account-rename-btn-{}", acc_id_press.as_str());
-                            ui_icon_button_sized(
-                                UiIcon::Compose,
-                                15.0,
-                                move || Some(SharedString::from(t!("nav.rename_account"))),
-                                ControlSize::Sm,
-                                || false,
-                                start_rename,
-                            )
-                            .test_id(rename_btn_id.as_str())
-                        })
-                        .into_element()
-                }
-            })),
+                    .absolute()
+                    .bottom(px(-2.0))
+                    .end(px(-2.0))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .rounded_full()
+                    .bg(status_dot_color)
+                    .border(px(1.8))
+                    .border_color(move || theme().sidebar)
+                    .accessibility_elements_hidden(true),
+            ),
     );
 
-    ui_context_menu(row_content)
+    let tile_with_context_menu = ui_context_menu(tile_button)
         .child(ui_menu_item(
             move || SharedString::from(t!("nav.rename_account")),
             Some(UiIcon::Compose),
@@ -2459,7 +2687,7 @@ fn editable_account_row(
             move || SharedString::from(t!("nav.sync_account")),
             Some(UiIcon::Refresh),
             None,
-            move || store.sync_single_account(&acc_id_sync),
+            move || store.sync_single_account(&acc_id_sync_menu),
         ))
         .child(ui_menu_item(
             move || SharedString::from(t!("nav.edit_account")),
@@ -2467,7 +2695,7 @@ fn editable_account_row(
             None,
             move || {
                 close_drawer_if_compact();
-                store.open_edit_account(acc_id_edit.clone());
+                store.open_edit_account(acc_id_edit_menu.clone());
             },
         ))
         .child(ui_menu_separator())
@@ -2476,7 +2704,268 @@ fn editable_account_row(
             Some(UiIcon::Trash),
             None,
             move || store.remove_account(&acc_id_remove),
-        ))
+        ));
+
+    hover_card()
+        .open(move || Some(card_open.get() || renaming.get()))
+        .on_open_change(move |ev: &HoverCardEvent| {
+            if let HoverCardEvent::OpenChange(next, _) = ev {
+                if !*next {
+                    renaming.set(false);
+                }
+                card_open.set(*next);
+            }
+        })
+        .open_delay(180.0)
+        .close_delay(240.0)
+        .placement(move || match store.accounts_hover_style.get() {
+            AccountsHoverCardStyle::TopCallout => Placement::Top,
+            AccountsHoverCardStyle::FloatingGlass | AccountsHoverCardStyle::RichSplit => {
+                Placement::Right
+            }
+        })
+        .align(Align::Center)
+        .offset(move || {
+            px(
+                if store.accounts_hover_style.get() == AccountsHoverCardStyle::TopCallout {
+                    6.0
+                } else {
+                    8.0
+                },
+            )
+        })
+        .popup_style(account_hover_popup_style)
+        .trigger(tile_with_context_menu)
+        .child(dynamic(move || {
+            let style = store.accounts_hover_style.get();
+            let card_width = match style {
+                AccountsHoverCardStyle::TopCallout => 256.0,
+                AccountsHoverCardStyle::FloatingGlass => 272.0,
+                AccountsHoverCardStyle::RichSplit => 284.0,
+            };
+            let save_submit_id = acc_id_save_submit.clone();
+            let save_btn_id = acc_id_save_btn.clone();
+            let sync_id = acc_id_sync_card.clone();
+            let edit_id = acc_id_edit_card.clone();
+            let rename_test_id = rename_btn_id.clone();
+
+            let identity_block = view()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .child(provider_logo_clipped(initial_brand, 28.0, 7.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(dynamic(move || {
+                            if renaming.get() {
+                                let sub_id = save_submit_id.clone();
+                                let btn_id = save_btn_id.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        ui_input(
+                                            rename_draft,
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "nav.account_name_placeholder"
+                                                ))
+                                            },
+                                            ControlSize::Sm,
+                                        )
+                                        .on_submit(move |val: &String| {
+                                            if !val.trim().is_empty() {
+                                                store.rename_account(&sub_id, val);
+                                            }
+                                            renaming.set(false);
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .test_id("rail-account-rename-input"),
+                                    )
+                                    .child(
+                                        ui_icon_button_sized(
+                                            UiIcon::Check,
+                                            15.0,
+                                            move || Some(SharedString::from(t!("nav.save_name"))),
+                                            ControlSize::Sm,
+                                            || false,
+                                            move || {
+                                                let val = rename_draft.get_untracked();
+                                                if !val.trim().is_empty() {
+                                                    store.rename_account(&btn_id, &val);
+                                                }
+                                                renaming.set(false);
+                                            },
+                                        )
+                                        .test_id("rail-account-rename-save-btn"),
+                                    )
+                                    .child(ui_icon_button_sized(
+                                        UiIcon::Close,
+                                        15.0,
+                                        move || Some(SharedString::from(t!("viewport.close"))),
+                                        ControlSize::Sm,
+                                        || false,
+                                        move || renaming.set(false),
+                                    ))
+                                    .into_element()
+                            } else {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        text(move || {
+                                            account_rec
+                                                .get()
+                                                .map(|a| a.display_name)
+                                                .unwrap_or_default()
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_shrink(0.0)
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(move || status_dot_color().opacity(0.14))
+                                            .child(
+                                                view()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(status_dot_color)
+                                                    .accessibility_elements_hidden(true),
+                                            )
+                                            .child(
+                                                text(status_label)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(status_dot_color),
+                                            ),
+                                    )
+                                    .into_element()
+                            }
+                        }))
+                        .child(
+                            text(move || account_rec.get().map(|a| a.email).unwrap_or_default())
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                );
+
+            let meta_block = view()
+                .gap(px(2.0))
+                .child(
+                    text(move || {
+                        let n = unread_count.get();
+                        if n == 0 {
+                            t!("nav.account_all_caught_up")
+                        } else {
+                            t!("nav.account_unread_exact", count = format_exact_count(n))
+                        }
+                    })
+                    .text_xs()
+                    .tabular_nums()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+                )
+                .child(when(
+                    move || sync_error.with(Option::is_some),
+                    move || {
+                        text(move || sync_error.get().map(|e| e.to_string()).unwrap_or_default())
+                            .text_xs()
+                            .number_of_lines(2)
+                            .text_color(move || theme().destructive)
+                    },
+                ));
+
+            let actions_row = view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    ui_button(
+                        move || SharedString::from(t!("nav.account_action_rename")),
+                        ButtonVariant::Outline,
+                        ControlSize::Sm,
+                        Some(UiIcon::Compose),
+                        start_rename,
+                    )
+                    .test_id(rename_test_id.as_str()),
+                )
+                .child(ui_button(
+                    move || SharedString::from(t!("nav.account_action_edit")),
+                    ButtonVariant::Outline,
+                    ControlSize::Sm,
+                    Some(UiIcon::Settings),
+                    move || {
+                        card_open.set(false);
+                        close_drawer_if_compact();
+                        store.open_edit_account(edit_id.clone());
+                    },
+                ))
+                .child(ui_button(
+                    move || SharedString::from(t!("nav.account_action_sync")),
+                    ButtonVariant::Ghost,
+                    ControlSize::Sm,
+                    Some(UiIcon::Refresh),
+                    move || store.sync_single_account(&sync_id),
+                ));
+
+            match style {
+                AccountsHoverCardStyle::RichSplit => view()
+                    .w(px(card_width))
+                    .flex_col()
+                    .child(
+                        view()
+                            .px(px(10.0))
+                            .py(px(9.0))
+                            .gap_1p5()
+                            .bg(move || theme().accent.opacity(0.32))
+                            .child(identity_block)
+                            .child(meta_block),
+                    )
+                    .child(ui_separator())
+                    .child(view().px(px(10.0)).py(px(7.0)).child(actions_row))
+                    .into_element(),
+                AccountsHoverCardStyle::FloatingGlass => view()
+                    .w(px(card_width))
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .gap_2()
+                    .backdrop_blur(px(16.0))
+                    .bg(move || theme().popover.opacity(0.92))
+                    .child(identity_block)
+                    .child(meta_block)
+                    .child(ui_separator())
+                    .child(actions_row)
+                    .into_element(),
+                AccountsHoverCardStyle::TopCallout => view()
+                    .w(px(card_width))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap_1p5()
+                    .child(identity_block)
+                    .child(meta_block)
+                    .child(ui_separator())
+                    .child(actions_row)
+                    .into_element(),
+            }
+        }))
 }
 
 fn live_sync_status_footer(store: AppStore) -> impl IntoElement {

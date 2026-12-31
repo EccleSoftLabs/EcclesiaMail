@@ -33,10 +33,11 @@ use nsh_ui::theme::{
 use nsh_ui::{
     AlertElement, AlertVariant, BadgeElement, BadgeVariant, ButtonElement,
     ButtonVariant as NshButtonVariant, EmptyElement, EmptyMediaVariant, InputElement, KbdElement,
-    ProgressElement, SelectElement, SelectValue, SeparatorElement, Size as NshSize, SpinnerElement,
-    SwitchElement, TextareaElement, alert as nsh_ui_alert, alert_description, alert_title,
-    badge as nsh_ui_badge, button as nsh_ui_button, empty as nsh_ui_empty, empty_description,
-    empty_header, empty_media, empty_title, input as nsh_ui_input, kbd as nsh_ui_kbd,
+    NumberInputElement, ProgressElement, SelectElement, SelectValue, SeparatorElement,
+    Size as NshSize, SpinnerElement, SwitchElement, TextareaElement, alert as nsh_ui_alert,
+    alert_description, alert_title, badge as nsh_ui_badge, button as nsh_ui_button,
+    empty as nsh_ui_empty, empty_description, empty_header, empty_media, empty_title,
+    input as nsh_ui_input, kbd as nsh_ui_kbd, number_input as nsh_ui_number_input,
     progress as nsh_ui_progress, select as nsh_ui_select, separator as nsh_ui_separator,
     spinner as nsh_ui_spinner, switch as nsh_ui_switch, textarea as nsh_ui_textarea,
 };
@@ -310,6 +311,134 @@ pub fn ui_icon_button(
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     ui_icon_button_sized(kind, size.icon_pt(), a11y_label, size, selected, on_press)
+}
+
+/// Converts an `f32` setting into a clean 2-decimal-place `f64` so controlled `NumberInput`
+/// comparisons stay exact without binary float drift (for example `26.1_f32 -> 26.1_f64`).
+#[must_use]
+pub fn clean_f32_to_f64(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
+}
+
+/// Formats a decimal number cleanly without trailing `.0` (`26.0 -> "26"`, `26.1 -> "26.1"`,
+/// `26.15 -> "26.15"`).
+#[must_use]
+pub fn format_compact_decimal(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    let formatted = format!("{rounded:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Styled decimal-capable numeric input backed by `nsh_ui::number_input()`.
+///
+/// Users can directly type arbitrary integer or decimal values (such as `26.1`, `14.5`, or
+/// `105.5`) or step with `-`/`+` buttons and Up/Down keys. Out-of-range intermediate keystrokes
+/// are never clobbered mid-edit and automatically clamp to `[min, max]` on Enter or blur.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reusable numeric control binds value, bounds, step, suffix, placeholder, size, label, and commit callback"
+)]
+pub fn ui_number_input(
+    value: impl Fn() -> Option<f64> + Copy + 'static,
+    min: f64,
+    max: f64,
+    step: f64,
+    suffix: Option<&'static str>,
+    placeholder: Option<SharedString>,
+    size: ControlSize,
+    a11y_label: impl Fn() -> Option<SharedString> + 'static,
+    on_commit: impl Fn(f64) + Copy + 'static,
+) -> NumberInputElement {
+    let mut el = nsh_ui_number_input()
+        .size(size.to_nsh_ui())
+        .controls_right(Some(false))
+        .value(value)
+        .min(Some(min))
+        .max(Some(max))
+        .step(step)
+        .accessibility_label(a11y_label)
+        .on_change(move |next: &Option<f64>| {
+            if let Some(v) = *next
+                && v.is_finite()
+                && v >= min
+                && v <= max
+            {
+                on_commit((v * 100.0).round() / 100.0);
+            }
+        })
+        .on_submit(move |next: &Option<f64>| {
+            if let Some(v) = *next
+                && v.is_finite()
+            {
+                on_commit((v.clamp(min, max) * 100.0).round() / 100.0);
+            }
+        });
+    if let Some(ph) = placeholder {
+        el = el.placeholder(move || Some(ph.clone()));
+    }
+    if let Some(unit) = suffix {
+        el = el.suffix(text(unit).text_xs().tabular_nums());
+    }
+    el
+}
+
+/// Optional decimal-capable numeric input paired with a one-click reset button that reverts the
+/// setting back to its style default (`None`), used across Settings -> Advanced.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional override control binds value, bounds, step, suffix, placeholder, labels, commit, and clear handlers"
+)]
+pub fn ui_optional_number_input(
+    value: impl Fn() -> Option<f64> + Copy + 'static,
+    min: f64,
+    max: f64,
+    step: f64,
+    suffix: Option<&'static str>,
+    placeholder: SharedString,
+    reset_label: impl Fn() -> Option<SharedString> + Copy + 'static,
+    a11y_label: impl Fn() -> Option<SharedString> + 'static,
+    test_id: &'static str,
+    on_commit: impl Fn(f64) + Copy + 'static,
+    on_clear: impl Fn() + Copy + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(
+            ui_number_input(
+                value,
+                min,
+                max,
+                step,
+                suffix,
+                Some(placeholder),
+                ControlSize::Md,
+                a11y_label,
+                on_commit,
+            )
+            .w(px(158.0))
+            .test_id(test_id),
+        )
+        .child(when(
+            move || value().is_some(),
+            move || {
+                ui_icon_button_sized(
+                    UiIcon::Undo,
+                    16.0,
+                    reset_label,
+                    ControlSize::Md,
+                    || false,
+                    on_clear,
+                )
+                .test_id(&format!("{test_id}-reset"))
+            },
+        ))
 }
 
 /// Styled single-line controlled text input backed by `nsh_ui::input()`.
@@ -980,12 +1109,14 @@ fn avatar_tint_bg(seed: u64) -> AdaptiveColor {
     )
 }
 
-/// Monogram avatar circle deterministically tinted from `color_seed` using theme-derived hue
-/// rotations (zero raw hex literals) with automatic WCAG-readable contrast on the initials.
-pub fn ui_avatar_tinted(
+/// Monogram avatar deterministically tinted from `color_seed` using theme-derived hue rotations
+/// with a custom corner radius (`rounded(px(radius_pt))`, continuous corner curve) and automatic
+/// WCAG-readable contrast on the initials.
+pub fn ui_avatar_tinted_rounded(
     initials: impl IntoReactive<SharedString>,
     color_seed: impl Fn() -> u64 + Copy + 'static,
     size_pt: f32,
+    radius_pt: f32,
 ) -> View {
     let label = text(initials)
         .font_weight(if size_pt >= 34.0 {
@@ -1003,13 +1134,24 @@ pub fn ui_avatar_tinted(
         .w(px(size_pt))
         .h(px(size_pt))
         .flex_shrink(0.0)
-        .rounded_full()
+        .rounded(px(radius_pt))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
         .bg(move || avatar_tint_bg(color_seed()))
         .border_1()
-        .border_color(move || theme().border.opacity(0.35))
+        .border_color(move || theme().border.opacity(0.28))
         .child(label)
+}
+
+/// Monogram avatar circle deterministically tinted from `color_seed` using theme-derived hue
+/// rotations (zero raw hex literals) with automatic WCAG-readable contrast on the initials.
+pub fn ui_avatar_tinted(
+    initials: impl IntoReactive<SharedString>,
+    color_seed: impl Fn() -> u64 + Copy + 'static,
+    size_pt: f32,
+) -> View {
+    ui_avatar_tinted_rounded(initials, color_seed, size_pt, size_pt / 2.0)
 }
 
 /// Compact 6pt primary unread dot for crisp scannability in the conversation thread list.

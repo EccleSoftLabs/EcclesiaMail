@@ -44,13 +44,14 @@ pub use linter::{
     build_and_lint_rfc5322, build_and_lint_rfc5322_with_inline,
 };
 pub use models::{
-    AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
-    BlobHash, BridgeTransportMode, CanonicalMessageId, ContactId, EmailAddress, EventId,
-    FocusedTab, FolderSortOrder, GmailCategory, ICON_VARIANT_COUNT, InboxViewMode, MailboxId,
-    MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
-    ParseEnumError, ProviderBrand, ProviderKind, RuleId, SenderDecision, SidebarAlias,
-    SidebarColor, SidebarLabel, StreamCategory, ThreadId, ThreadSummary, UiControlHeight,
-    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides,
+    AppIconStyle, AttachmentId, AttachmentMeta, BlobHash, BridgeTransportMode, CanonicalMessageId,
+    ContactId, DecimalNumber, EmailAddress, EventId, FocusedTab, FolderSortOrder, GmailCategory,
+    ICON_VARIANT_COUNT, InboxViewMode, MailboxId, MailboxLink, MailboxRecord, MailboxRole,
+    MessageFlags, MessageId, MessageRecord, MutationId, ParseEnumError, ProviderBrand,
+    ProviderKind, RuleId, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
+    ThreadId, ThreadSummary, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle,
+    UiRadius, UiStyle,
 };
 pub use rules::{
     AutomationEngine, MAX_RULES_PER_EVALUATION, Rule, RuleAction, RuleCondition, RuleEvalOutcome,

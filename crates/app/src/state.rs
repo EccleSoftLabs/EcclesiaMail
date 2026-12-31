@@ -24,13 +24,13 @@ use ecclesiamail_ai::{
 use ecclesiamail_cli::mbox_eml::{MboxMessage, export_mbox, import_eml, import_mbox};
 use ecclesiamail_cli::pst_import::parse_pst_messages;
 use ecclesiamail_core::{
-    AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
-    AutomationEngine, BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress,
-    FocusedTab, FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LintError,
-    MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
-    MutationId, ProviderBrand, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
-    RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
-    ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
+    AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides,
+    AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine, BlobHash, CanonicalMessageId,
+    ComposedDraft, DraftAttachment, EmailAddress, FocusedTab, FolderSortOrder, GmailCategory,
+    InboxViewMode, InlineImagePart, LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole,
+    MessageFlags, MessageId, MessageRecord, MutationId, ProviderBrand, ProviderKind, Rule,
+    RuleAction, RuleCondition, RuleId, RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor,
+    SidebarLabel, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -2229,6 +2229,12 @@ pub struct AppStore {
     pub app_font_size: Signal<f32>,
     /// Desktop scrollbar width in logical points (`12.0` default, `6.0..=24.0`).
     pub scrollbar_width: Signal<f32>,
+    /// Inter-column gap between logo-only account tiles in the sidebar (`8.0` default, `2.0..=24.0`).
+    pub accounts_grid_col_gap: Signal<f32>,
+    /// Unread count badge format on sidebar account tiles (`CompactK` default, `Cap99Plus` optional).
+    pub accounts_badge_format: Signal<AccountsBadgeFormat>,
+    /// Hover detail card style on sidebar account tiles (`TopCallout` default, `FloatingGlass` / `RichSplit` optional).
+    pub accounts_hover_style: Signal<AccountsHoverCardStyle>,
     /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: Signal<bool>,
     /// Current interface language.
@@ -2481,6 +2487,9 @@ impl AppStore {
         let initial_colored_icons = loaded_settings.colored_icons;
         let initial_ui_icon_size = loaded_settings.ui_icon_size.clamp(16.0, 36.0);
         let initial_scrollbar_width = loaded_settings.scrollbar_width.clamp(6.0, 24.0);
+        let initial_accounts_grid_col_gap = loaded_settings.accounts_grid_col_gap.clamp(2.0, 24.0);
+        let initial_accounts_badge_format = loaded_settings.accounts_badge_format;
+        let initial_accounts_hover_style = loaded_settings.accounts_hover_style;
 
         // Apply saved language, theme, font scale, and desktop scrollbar width BEFORE building
         // localized UI labels so Arabic / RTL persists cleanly across restarts.
@@ -2794,6 +2803,9 @@ impl AppStore {
             ui_icon_size: signal(initial_ui_icon_size),
             app_font_size: signal(initial_app_font_size),
             scrollbar_width: signal(initial_scrollbar_width),
+            accounts_grid_col_gap: signal(initial_accounts_grid_col_gap),
+            accounts_badge_format: signal(initial_accounts_badge_format),
+            accounts_hover_style: signal(initial_accounts_hover_style),
             sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
             language: signal(initial_lang),
             ui_zoom: signal(initial_zoom),
@@ -7755,9 +7767,9 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.language = lang.tag().to_owned());
     }
 
-    /// Adjusts interface zoom (`0.85..=1.50`) and persists to disk.
+    /// Adjusts interface zoom (`0.85..=1.50`, decimal-precise) and persists to disk.
     pub fn set_ui_zoom(&self, zoom: f32) {
-        let clamped = zoom.clamp(0.85, 1.50);
+        let clamped = (zoom.clamp(0.85, 1.50) * 1000.0).round() / 1000.0;
         self.ui_zoom.set(clamped);
         apply_app_font_scale(self.app_font_size.get_untracked(), clamped);
         self.update_and_persist_settings(|s| s.ui_zoom = clamped);
@@ -7769,30 +7781,65 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.colored_icons = enabled);
     }
 
-    /// Adjusts the app / sidebar / Settings icon size (`16.0..=36.0`, default `26.0`) live and
-    /// persists to `settings.toml`.
+    /// Adjusts the app / sidebar / Settings icon size (`16.0..=36.0`, default `26.0`, decimal
+    /// values like `26.1` preserved) live and persists to `settings.toml`.
     pub fn set_ui_icon_size(&self, size_pt: f32) {
-        let clamped = size_pt.round().clamp(16.0, 36.0);
+        let clamped = (size_pt.clamp(16.0, 36.0) * 100.0).round() / 100.0;
         self.ui_icon_size.set(clamped);
         self.update_and_persist_settings(|s| s.ui_icon_size = clamped);
     }
 
-    /// Adjusts the overall application base font size (`11.0..=22.0`, default `14.0`) live and
-    /// persists to `settings.toml`.
+    /// Adjusts the overall application base font size (`11.0..=22.0`, default `14.0`, decimal
+    /// values preserved) live and persists to `settings.toml`.
     pub fn set_app_font_size(&self, size_pt: f32) {
-        let clamped = size_pt.round().clamp(11.0, 22.0);
+        let clamped = (size_pt.clamp(11.0, 22.0) * 100.0).round() / 100.0;
         self.app_font_size.set(clamped);
         apply_app_font_scale(clamped, self.ui_zoom.get_untracked());
         self.update_and_persist_settings(|s| s.app_font_size = clamped);
     }
 
-    /// Adjusts the desktop scrollbar thickness (`6.0..=24.0`, default `12.0`) live and persists to
-    /// `settings.toml`.
+    /// Adjusts the desktop scrollbar thickness (`6.0..=24.0`, default `12.0`, decimal values
+    /// preserved) live and persists to `settings.toml`.
     pub fn set_scrollbar_width(&self, width_px: f32) {
-        let clamped = width_px.round().clamp(6.0, 24.0);
+        let clamped = (width_px.clamp(6.0, 24.0) * 100.0).round() / 100.0;
         self.scrollbar_width.set(clamped);
         apply_scrollbar_width(clamped);
         self.update_and_persist_settings(|s| s.scrollbar_width = clamped);
+    }
+
+    /// Adjusts the inter-column gap of the sidebar accounts logo grid (`2.0..=24.0`, default
+    /// `8.0`) live and persists to `settings.toml`.
+    pub fn set_accounts_grid_col_gap(&self, gap_px: f32) {
+        let clamped = (gap_px.clamp(2.0, 24.0) * 100.0).round() / 100.0;
+        self.accounts_grid_col_gap.set(clamped);
+        self.update_and_persist_settings(|s| s.accounts_grid_col_gap = clamped);
+    }
+
+    /// Switches the sidebar account tile unread badge formatting (`CompactK` default or
+    /// `Cap99Plus`) live and persists to `settings.toml`.
+    pub fn set_accounts_badge_format(&self, format: AccountsBadgeFormat) {
+        self.accounts_badge_format.set(format);
+        self.update_and_persist_settings(|s| s.accounts_badge_format = format);
+    }
+
+    /// Switches the sidebar account tile hover card style (`TopCallout` Option B default,
+    /// `FloatingGlass` Option A, or `RichSplit` Option C) live and persists to `settings.toml`.
+    pub fn set_accounts_hover_style(&self, style: AccountsHoverCardStyle) {
+        self.accounts_hover_style.set(style);
+        self.update_and_persist_settings(|s| s.accounts_hover_style = style);
+    }
+
+    /// Triggers an on-demand sync pass across every connected external account.
+    pub fn sync_all_external_accounts(&self) {
+        let ids: Vec<AccountId> = self.accounts.with_untracked(|accs| {
+            accs.iter()
+                .filter(|a| a.provider != ProviderKind::LocalOnly)
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        for id in ids {
+            self.sync_single_account(&id);
+        }
     }
 
     /// Updates Editorial Reader font family and persists to disk.
@@ -7801,9 +7848,10 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.reading_font = font.id().to_owned());
     }
 
-    /// Updates Editorial Reader font size (`14.0..=24.0`) and persists to disk.
+    /// Updates Editorial Reader font size (`14.0..=24.0`, decimal values preserved) and persists
+    /// to disk.
     pub fn set_reading_font_size(&self, size: f32) {
-        let clamped = size.clamp(14.0, 24.0);
+        let clamped = (size.clamp(14.0, 24.0) * 100.0).round() / 100.0;
         self.reading_font_size.set(clamped);
         self.update_and_persist_settings(|s| s.reading_font_size = clamped);
     }
@@ -12286,7 +12334,7 @@ impl AppStore {
              UI Look: {} / radius={} / density={} / menu={} ({})\n\
              App Icon: {}\n\
              Interface Icons: {} (colored={}, size={}px)\n\
-             Font Size: {}px (zoom={:.0}%), Scrollbar: {}px\n\
+             Font Size: {}px (zoom={}%), Scrollbar: {}px\n\
              Vault Enclave: {}\n\
              Configured Accounts: {}\n\
              Update Channel: {} ({:?})",
@@ -12301,10 +12349,10 @@ impl AppStore {
             app_icon.id(),
             icon_pack.id(),
             self.colored_icons.get_untracked(),
-            self.ui_icon_size.get_untracked().round() as i32,
-            self.app_font_size.get_untracked().round() as i32,
-            self.ui_zoom.get_untracked() * 100.0,
-            self.scrollbar_width.get_untracked().round() as i32,
+            crate::ui::format_compact_decimal(f64::from(self.ui_icon_size.get_untracked())),
+            crate::ui::format_compact_decimal(f64::from(self.app_font_size.get_untracked())),
+            crate::ui::format_compact_decimal(f64::from(self.ui_zoom.get_untracked()) * 100.0),
+            crate::ui::format_compact_decimal(f64::from(self.scrollbar_width.get_untracked())),
             if enclave { "enabled" } else { "ephemeral" },
             account_count,
             channel.id(),
@@ -13424,5 +13472,32 @@ mod tests {
             derive_sender_display_name(Some(&custom), &custom.email).as_deref(),
             Some("Dr. Grace Hopper")
         );
+    }
+
+    #[test]
+    fn format_clock_time_always_attaches_am_or_pm() {
+        let midnight = Local
+            .with_ymd_and_hms(2026, 12, 31, 0, 15, 0)
+            .single()
+            .expect("valid midnight");
+        let morning = Local
+            .with_ymd_and_hms(2026, 12, 31, 8, 30, 0)
+            .single()
+            .expect("valid morning");
+        let noon = Local
+            .with_ymd_and_hms(2026, 12, 31, 12, 0, 0)
+            .single()
+            .expect("valid noon");
+        let afternoon = Local
+            .with_ymd_and_hms(2026, 12, 31, 16, 42, 0)
+            .single()
+            .expect("valid afternoon");
+
+        let am = t!("date.am");
+        let pm = t!("date.pm");
+        assert_eq!(format_clock_time(midnight), format!("12:15 {am}"));
+        assert_eq!(format_clock_time(morning), format!("8:30 {am}"));
+        assert_eq!(format_clock_time(noon), format!("12:00 {pm}"));
+        assert_eq!(format_clock_time(afternoon), format!("4:42 {pm}"));
     }
 }

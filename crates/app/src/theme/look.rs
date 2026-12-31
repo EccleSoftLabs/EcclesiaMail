@@ -153,27 +153,36 @@ fn apply_advanced_overrides(
         theme_vars.insert(key.to_owned(), Value::String(val));
     };
     if let Some(v) = adv.spacing_px {
-        set_theme("spacing", format!("{}px", v.clamp(2, 8)));
+        set_theme("spacing", format!("{}px", v.clamp_range(2.0, 8.0)));
     }
     if let Some(v) = adv.card_padding_px {
-        set_theme("card-padding", format!("{}px", v.clamp(6, 32)));
+        set_theme("card-padding", format!("{}px", v.clamp_range(6.0, 32.0)));
     }
     if let Some(v) = adv.card_gap_px {
-        let clamped = v.clamp(2, 24);
+        let clamped = v.clamp_range(2.0, 24.0);
         set_theme("card-gap", format!("{clamped}px"));
-        set_theme("card-header-gap", format!("{}px", clamped.min(12)));
+        set_theme(
+            "card-header-gap",
+            format!("{}px", clamped.clamp_range(2.0, 12.0)),
+        );
     }
     if let Some(v) = adv.dialog_padding_px {
-        set_theme("dialog-padding", format!("{}px", v.clamp(12, 40)));
+        set_theme("dialog-padding", format!("{}px", v.clamp_range(12.0, 40.0)));
     }
     if let Some(v) = adv.menu_padding_px {
-        set_theme("menu-padding", format!("{}px", v.clamp(2, 14)));
+        set_theme("menu-padding", format!("{}px", v.clamp_range(2.0, 14.0)));
     }
     if let Some(v) = adv.button_padding_x_px {
-        set_theme("button-padding-x-md", format!("{}px", v.clamp(8, 28)));
+        set_theme(
+            "button-padding-x-md",
+            format!("{}px", v.clamp_range(8.0, 28.0)),
+        );
     }
     if let Some(v) = adv.tabs_list_padding_px {
-        set_theme("tabs-list-padding", format!("{}px", v.clamp(0, 8)));
+        set_theme(
+            "tabs-list-padding",
+            format!("{}px", v.clamp_range(0.0, 8.0)),
+        );
     }
     if let Some(tenths) = adv.border_width_tenths {
         let s = format_decimal(u16::from(tenths.clamp(0, 30)), 10);
@@ -204,31 +213,37 @@ fn apply_advanced_overrides(
         dark_vars.insert("card-border".to_owned(), Value::String(val.to_owned()));
     }
     if let Some(w) = adv.ring_width_px {
-        set_theme("ring-width", format!("{}px", w.clamp(1, 4)));
+        set_theme("ring-width", format!("{}px", w.clamp_range(1.0, 4.0)));
     }
     if let Some(h) = adv.icon_stroke_hundredths {
         set_theme("icon-stroke-width", format_decimal(h.clamp(100, 300), 100));
     }
     if let Some(v) = adv.text_control_px {
-        set_theme("text-control", format!("{}px", v.clamp(11, 18)));
+        set_theme("text-control", format!("{}px", v.clamp_range(11.0, 18.0)));
     }
     if let Some(v) = adv.card_title_font_size_px {
-        set_theme("card-title-font-size", format!("{}px", v.clamp(13, 28)));
+        set_theme(
+            "card-title-font-size",
+            format!("{}px", v.clamp_range(13.0, 28.0)),
+        );
     }
     if let Some(v) = adv.dialog_title_font_size_px {
-        set_theme("dialog-title-font-size", format!("{}px", v.clamp(14, 30)));
+        set_theme(
+            "dialog-title-font-size",
+            format!("{}px", v.clamp_range(14.0, 30.0)),
+        );
     }
     if let Some(w) = adv.button_font_weight {
         set_theme("button-font-weight", w.clamp(300, 700).to_string());
     }
     if let Some(ms) = adv.duration_ms {
-        set_theme("duration", ms.min(500).to_string());
+        set_theme("duration", format!("{}", ms.clamp_range(0.0, 500.0)));
     }
     if let Some(h) = adv.scale_active_hundredths {
         set_theme("scale-active", format_decimal(h.clamp(90, 100), 100));
     }
     if let Some(ms) = adv.tooltip_delay_ms {
-        set_theme("tooltip-delay", ms.min(1000).to_string());
+        set_theme("tooltip-delay", format!("{}", ms.clamp_range(0.0, 1000.0)));
     }
     let bool_str = |b: bool| if b { "1" } else { "0" }.to_owned();
     if let Some(b) = adv.menu_item_icon_visible {

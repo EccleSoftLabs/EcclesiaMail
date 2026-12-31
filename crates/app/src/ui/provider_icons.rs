@@ -6,7 +6,8 @@
 
 use std::sync::OnceLock;
 
-use ecclesiamail_core::ProviderBrand;
+use ecclesiamail_core::{AccountsBadgeFormat, ProviderBrand};
+use nsh_base::theme;
 use nsh_core::element::{ImageSrc, svg};
 use nsh_core::prelude::*;
 
@@ -243,4 +244,203 @@ pub fn provider_logo(brand: ProviderBrand, size_pt: f32) -> impl IntoElement {
         .h(px(size_pt))
         .flex_shrink(0.0)
         .accessibility_elements_hidden(true)
+}
+
+/// Renders the authentic multi-color vector brand logo tightly clipped edge-to-edge inside a
+/// `size_pt x size_pt` rounded container (`radius_pt`), stripping the outer SVG viewBox margin so
+/// logo-only tiles (`2px` inset) and Unified Inbox corner badges (`1.3px` border) stay crisp and
+/// concentric without double borders.
+pub fn provider_logo_clipped(brand: ProviderBrand, size_pt: f32, radius_pt: f32) -> View {
+    let scale = match brand {
+        ProviderBrand::LocalVault => 1.0,
+        ProviderBrand::Outlook => 1.04,
+        ProviderBrand::Gmail | ProviderBrand::EtherMail => 1.11,
+        _ => 1.14,
+    };
+    let inner_sz = size_pt * scale;
+    let base = view()
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .flex_shrink(0.0)
+        .rounded(px(radius_pt))
+        .border_curve(BorderCurve::Continuous)
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .accessibility_elements_hidden(true);
+    let base = if matches!(brand, ProviderBrand::Outlook) {
+        base.bg(move || theme().card)
+    } else {
+        base
+    };
+    base.child(
+        svg(provider_logo_source(brand))
+            .w(px(inner_sz))
+            .h(px(inner_sz))
+            .flex_shrink(0.0)
+            .accessibility_elements_hidden(true),
+    )
+}
+
+/// Returns the cached native SVG [`ImageSrc`] for the Unified Inbox emblem.
+#[must_use]
+pub fn unified_inbox_logo_source() -> ImageSrc {
+    static CACHE: OnceLock<ImageSrc> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            ImageSrc::svg_markup(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><defs><linearGradient id="ui_bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0A84FF"/><stop offset="100%" stop-color="#0055D4"/></linearGradient></defs><rect x="0" y="0" width="24" height="24" rx="5.5" fill="url(#ui_bg)"/><rect x="4.5" y="5.2" width="15" height="2.4" rx="1.2" fill="#FFFFFF" opacity="0.58"/><path fill="#FFFFFF" d="M4.5 9.6c0-.9.72-1.6 1.62-1.6h11.76c.9 0 1.62.7 1.62 1.6v7.1c0 1.15-.95 2.1-2.1 2.1H6.6c-1.15 0-2.1-.95-2.1-2.1V9.6zm2.4 1.2v2.2h2.75c.35 1.1 1.32 1.85 2.35 1.85s2-.75 2.35-1.85h2.75v-2.2H6.9z"/></svg>"##,
+            )
+        })
+        .clone()
+}
+
+/// Renders the Unified Inbox brand tile tightly clipped inside `size_pt x size_pt` (`radius_pt`).
+pub fn unified_inbox_logo_clipped(size_pt: f32, radius_pt: f32) -> View {
+    view()
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .flex_shrink(0.0)
+        .rounded(px(radius_pt))
+        .border_curve(BorderCurve::Continuous)
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .accessibility_elements_hidden(true)
+        .child(
+            svg(unified_inbox_logo_source())
+                .w(px(size_pt))
+                .h(px(size_pt))
+                .flex_shrink(0.0)
+                .accessibility_elements_hidden(true),
+        )
+}
+
+/// Formats an unread count for compact corner badge pills on logo-only account tiles so badges
+/// stay bounded and never collide across an `8px` column gap.
+#[must_use]
+pub fn format_unread_badge(count: usize, format: AccountsBadgeFormat) -> String {
+    match format {
+        AccountsBadgeFormat::Cap99Plus => {
+            if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            }
+        }
+        AccountsBadgeFormat::CompactK => {
+            if count < 1_000 {
+                count.to_string()
+            } else if count < 10_000 {
+                let tenths = count / 100;
+                let whole = tenths / 10;
+                let frac = tenths % 10;
+                if frac == 0 {
+                    format!("{whole}k")
+                } else {
+                    format!("{whole}.{frac}k")
+                }
+            } else if count < 100_000 {
+                format!("{}k", count / 1_000)
+            } else {
+                "99k+".to_owned()
+            }
+        }
+    }
+}
+
+/// Formats an exact integer count with ASCII comma grouping (for example `12840 -> "12,840"`)
+/// for hover cards and accessibility labels.
+#[must_use]
+pub fn format_exact_count(count: usize) -> String {
+    let digits = count.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_badge_compact_k_stays_bounded_for_large_inboxes() {
+        assert_eq!(format_unread_badge(0, AccountsBadgeFormat::CompactK), "0");
+        assert_eq!(format_unread_badge(5, AccountsBadgeFormat::CompactK), "5");
+        assert_eq!(
+            format_unread_badge(999, AccountsBadgeFormat::CompactK),
+            "999"
+        );
+        assert_eq!(
+            format_unread_badge(1_000, AccountsBadgeFormat::CompactK),
+            "1k"
+        );
+        assert_eq!(
+            format_unread_badge(1_240, AccountsBadgeFormat::CompactK),
+            "1.2k"
+        );
+        assert_eq!(
+            format_unread_badge(2_480, AccountsBadgeFormat::CompactK),
+            "2.4k"
+        );
+        assert_eq!(
+            format_unread_badge(9_999, AccountsBadgeFormat::CompactK),
+            "9.9k"
+        );
+        assert_eq!(
+            format_unread_badge(10_000, AccountsBadgeFormat::CompactK),
+            "10k"
+        );
+        assert_eq!(
+            format_unread_badge(12_840, AccountsBadgeFormat::CompactK),
+            "12k"
+        );
+        assert_eq!(
+            format_unread_badge(99_999, AccountsBadgeFormat::CompactK),
+            "99k"
+        );
+        assert_eq!(
+            format_unread_badge(100_000, AccountsBadgeFormat::CompactK),
+            "99k+"
+        );
+        assert_eq!(
+            format_unread_badge(250_000, AccountsBadgeFormat::CompactK),
+            "99k+"
+        );
+    }
+
+    #[test]
+    fn unread_badge_cap_99_plus_caps_above_99() {
+        assert_eq!(
+            format_unread_badge(99, AccountsBadgeFormat::Cap99Plus),
+            "99"
+        );
+        assert_eq!(
+            format_unread_badge(100, AccountsBadgeFormat::Cap99Plus),
+            "99+"
+        );
+        assert_eq!(
+            format_unread_badge(12_840, AccountsBadgeFormat::Cap99Plus),
+            "99+"
+        );
+    }
+
+    #[test]
+    fn exact_count_groups_thousands_cleanly() {
+        assert_eq!(format_exact_count(0), "0");
+        assert_eq!(format_exact_count(42), "42");
+        assert_eq!(format_exact_count(999), "999");
+        assert_eq!(format_exact_count(1_000), "1,000");
+        assert_eq!(format_exact_count(12_840), "12,840");
+        assert_eq!(format_exact_count(1_234_567), "1,234,567");
+    }
 }

@@ -12,8 +12,9 @@
 use std::time::Duration;
 
 use ecclesiamail_core::{
-    AppIconStyle, InboxViewMode, ProviderBrand, UiControlHeight, UiDensity, UiIconPack,
-    UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    AccountsBadgeFormat, AccountsHoverCardStyle, AppIconStyle, DecimalNumber, InboxViewMode,
+    ProviderBrand, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -40,10 +41,11 @@ use crate::theme::{
 };
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
-    dialog_close_button, dismissible_dialog, provider_logo, sized_icon, ui_app_icon_tile, ui_badge,
-    ui_button, ui_card, ui_icon_button, ui_icon_pack_tile, ui_inline_arrow, ui_input, ui_nav_row,
-    ui_progress, ui_section_header, ui_select, ui_separator, ui_spinner, ui_switch, ui_textarea,
+    BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, clean_f32_to_f64,
+    dialog_card, dialog_close_button, dismissible_dialog, format_compact_decimal, provider_logo,
+    sized_icon, ui_app_icon_tile, ui_badge, ui_button, ui_card, ui_icon_button, ui_icon_pack_tile,
+    ui_inline_arrow, ui_input, ui_nav_row, ui_number_input, ui_optional_number_input, ui_progress,
+    ui_section_header, ui_select, ui_separator, ui_spinner, ui_switch, ui_textarea,
     ui_theme_family_preview,
 };
 use crate::updater::{
@@ -504,54 +506,13 @@ fn appearance_tab(store: AppStore) -> View {
         ),
         SelectItem::new(SidebarMode::Hidden.id(), t!("settings.sidebar_mode_hidden")),
     ];
-    const ICON_SIZE_PRESETS: [(&str, f32); 8] = [
-        ("16", 16.0),
-        ("18", 18.0),
-        ("20", 20.0),
-        ("22", 22.0),
-        ("24", 24.0),
-        ("26", 26.0),
-        ("28", 28.0),
-        ("32", 32.0),
-    ];
-    let icon_size_items: Vec<SelectItem> = ICON_SIZE_PRESETS
+    let accounts_badge_items: Vec<SelectItem> = AccountsBadgeFormat::ALL
         .iter()
-        .map(|&(id, _)| SelectItem::new(id, format!("{id} px")))
+        .map(|f| SelectItem::new(f.id(), t!(f.label_key())))
         .collect();
-    const APP_FONT_SIZE_PRESETS: [(&str, f32); 8] = [
-        ("11", 11.0),
-        ("12", 12.0),
-        ("13", 13.0),
-        ("14", 14.0),
-        ("15", 15.0),
-        ("16", 16.0),
-        ("18", 18.0),
-        ("20", 20.0),
-    ];
-    let app_font_size_items: Vec<SelectItem> = APP_FONT_SIZE_PRESETS
+    let accounts_hover_items: Vec<SelectItem> = AccountsHoverCardStyle::ALL
         .iter()
-        .map(|&(id, _)| SelectItem::new(id, format!("{id} px")))
-        .collect();
-    const SCROLLBAR_WIDTH_PRESETS: [(&str, f32); 4] =
-        [("8", 8.0), ("12", 12.0), ("16", 16.0), ("20", 20.0)];
-    let scrollbar_width_items = vec![
-        SelectItem::new("8", t!("settings.scrollbar_slim")),
-        SelectItem::new("12", t!("settings.scrollbar_standard")),
-        SelectItem::new("16", t!("settings.scrollbar_wide")),
-        SelectItem::new("20", t!("settings.scrollbar_extra_wide")),
-    ];
-    const ZOOM_PRESETS: [(&str, f32); 7] = [
-        ("85", 0.85),
-        ("90", 0.90),
-        ("100", 1.00),
-        ("110", 1.10),
-        ("125", 1.25),
-        ("140", 1.40),
-        ("150", 1.50),
-    ];
-    let zoom_items: Vec<SelectItem> = ZOOM_PRESETS
-        .iter()
-        .map(|&(id, _)| SelectItem::new(id, format!("{id}%")))
+        .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
         .collect();
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
@@ -1009,59 +970,19 @@ fn appearance_tab(store: AppStore) -> View {
                 .child(setting_row(
                     move || SharedString::from(t!("settings.icon_size_title")),
                     move || SharedString::from(t!("settings.icon_size_desc")),
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            ui_select(
-                                icon_size_items,
-                                move || {
-                                    let cur = store.ui_icon_size.get().round() as i32;
-                                    let nearest = ICON_SIZE_PRESETS
-                                        .iter()
-                                        .min_by_key(|&&(_, s)| (s as i32 - cur).abs())
-                                        .map_or("26", |&(id, _)| id);
-                                    Some(SharedString::from(nearest))
-                                },
-                                move || {
-                                    SharedString::from(format!(
-                                        "{} px",
-                                        store.ui_icon_size.get().round() as i32
-                                    ))
-                                },
-                                move || Some(SharedString::from(t!("settings.icon_size_title"))),
-                                move |next: &Option<SharedString>| {
-                                    if let Some(id) = next
-                                        && let Some(&(_, sz)) = ICON_SIZE_PRESETS
-                                            .iter()
-                                            .find(|&&(k, _)| k == id.as_ref())
-                                    {
-                                        store.set_ui_icon_size(sz);
-                                    }
-                                },
-                            )
-                            .min_w(px(108.0))
-                            .test_id("settings-ui-icon-size-select"),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Minus,
-                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Md,
-                            || false,
-                            move || {
-                                store.set_ui_icon_size(store.ui_icon_size.get_untracked() - 2.0);
-                            },
-                        ))
-                        .child(ui_icon_button(
-                            UiIcon::Plus,
-                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Md,
-                            || false,
-                            move || {
-                                store.set_ui_icon_size(store.ui_icon_size.get_untracked() + 2.0);
-                            },
-                        )),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.ui_icon_size.get())),
+                        16.0,
+                        36.0,
+                        1.0,
+                        Some("px"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("settings.icon_size_title"))),
+                        move |val| store.set_ui_icon_size(val as f32),
+                    )
+                    .w(px(156.0))
+                    .test_id("settings-ui-icon-size-select"),
                 )),
         )
         .child(
@@ -1200,36 +1121,90 @@ fn appearance_tab(store: AppStore) -> View {
                 ))
                 .child(ui_separator())
                 .child(setting_row(
-                    move || SharedString::from(t!("settings.scrollbar_width_title")),
-                    move || SharedString::from(t!("settings.scrollbar_width_desc")),
+                    move || SharedString::from(t!("settings.accounts_col_gap_title")),
+                    move || SharedString::from(t!("settings.accounts_col_gap_desc")),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.accounts_grid_col_gap.get())),
+                        2.0,
+                        24.0,
+                        1.0,
+                        Some("px"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("settings.accounts_col_gap_title"))),
+                        move |val| store.set_accounts_grid_col_gap(val as f32),
+                    )
+                    .w(px(156.0))
+                    .test_id("settings-accounts-col-gap-input"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.accounts_badge_format_title")),
+                    move || SharedString::from(t!("settings.accounts_badge_format_desc")),
                     ui_select(
-                        scrollbar_width_items,
+                        accounts_badge_items,
+                        move || Some(SharedString::from(store.accounts_badge_format.get().id())),
                         move || {
-                            let cur = store.scrollbar_width.get().round() as i32;
-                            let nearest = SCROLLBAR_WIDTH_PRESETS
-                                .iter()
-                                .min_by_key(|&&(_, w)| (w as i32 - cur).abs())
-                                .map_or("12", |&(id, _)| id);
-                            Some(SharedString::from(nearest))
+                            SharedString::from(t!(store.accounts_badge_format.get().label_key()))
                         },
                         move || {
-                            SharedString::from(format!(
-                                "{} px",
-                                store.scrollbar_width.get().round() as i32
-                            ))
+                            Some(SharedString::from(t!(
+                                "settings.accounts_badge_format_title"
+                            )))
                         },
-                        move || Some(SharedString::from(t!("settings.scrollbar_width_title"))),
                         move |next: &Option<SharedString>| {
-                            if let Some(id) = next
-                                && let Some(&(_, w)) = SCROLLBAR_WIDTH_PRESETS
-                                    .iter()
-                                    .find(|&&(k, _)| k == id.as_ref())
-                            {
-                                store.set_scrollbar_width(w);
+                            if let Some(id) = next {
+                                store.set_accounts_badge_format(AccountsBadgeFormat::from_id(
+                                    id.as_ref(),
+                                ));
                             }
                         },
                     )
                     .min_w(px(184.0))
+                    .test_id("settings-accounts-badge-format-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.accounts_hover_style_title")),
+                    move || SharedString::from(t!("settings.accounts_hover_style_desc")),
+                    ui_select(
+                        accounts_hover_items,
+                        move || Some(SharedString::from(store.accounts_hover_style.get().id())),
+                        move || {
+                            SharedString::from(t!(store.accounts_hover_style.get().label_key()))
+                        },
+                        move || {
+                            Some(SharedString::from(t!(
+                                "settings.accounts_hover_style_title"
+                            )))
+                        },
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_accounts_hover_style(AccountsHoverCardStyle::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-accounts-hover-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.scrollbar_width_title")),
+                    move || SharedString::from(t!("settings.scrollbar_width_desc")),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.scrollbar_width.get())),
+                        6.0,
+                        24.0,
+                        1.0,
+                        Some("px"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("settings.scrollbar_width_title"))),
+                        move |val| store.set_scrollbar_width(val as f32),
+                    )
+                    .w(px(156.0))
                     .test_id("settings-scrollbar-width-select"),
                 ))
                 .child(ui_separator())
@@ -1269,61 +1244,19 @@ fn appearance_tab(store: AppStore) -> View {
                 .child(setting_row(
                     move || SharedString::from(t!("settings.app_font_size_title")),
                     move || SharedString::from(t!("settings.app_font_size_desc")),
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            ui_select(
-                                app_font_size_items,
-                                move || {
-                                    let cur = store.app_font_size.get().round() as i32;
-                                    let nearest = APP_FONT_SIZE_PRESETS
-                                        .iter()
-                                        .min_by_key(|&&(_, s)| (s as i32 - cur).abs())
-                                        .map_or("14", |&(id, _)| id);
-                                    Some(SharedString::from(nearest))
-                                },
-                                move || {
-                                    SharedString::from(format!(
-                                        "{} px",
-                                        store.app_font_size.get().round() as i32
-                                    ))
-                                },
-                                move || {
-                                    Some(SharedString::from(t!("settings.app_font_size_title")))
-                                },
-                                move |next: &Option<SharedString>| {
-                                    if let Some(id) = next
-                                        && let Some(&(_, sz)) = APP_FONT_SIZE_PRESETS
-                                            .iter()
-                                            .find(|&&(k, _)| k == id.as_ref())
-                                    {
-                                        store.set_app_font_size(sz);
-                                    }
-                                },
-                            )
-                            .min_w(px(108.0))
-                            .test_id("settings-app-font-size-select"),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Minus,
-                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Md,
-                            || false,
-                            move || {
-                                store.set_app_font_size(store.app_font_size.get_untracked() - 1.0);
-                            },
-                        ))
-                        .child(ui_icon_button(
-                            UiIcon::Plus,
-                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Md,
-                            || false,
-                            move || {
-                                store.set_app_font_size(store.app_font_size.get_untracked() + 1.0);
-                            },
-                        )),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.app_font_size.get())),
+                        11.0,
+                        22.0,
+                        0.5,
+                        Some("px"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("settings.app_font_size_title"))),
+                        move |val| store.set_app_font_size(val as f32),
+                    )
+                    .w(px(156.0))
+                    .test_id("settings-app-font-size-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -1344,63 +1277,45 @@ fn appearance_tab(store: AppStore) -> View {
                 ))
                 .child(ui_separator())
                 .child(setting_row(
+                    move || SharedString::from(t!("settings.reading_font_size")),
+                    move || SharedString::from(t!("settings.reading_font_size_desc")),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.reading_font_size.get())),
+                        14.0,
+                        24.0,
+                        0.5,
+                        Some("pt"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("settings.reading_font_size"))),
+                        move |val| store.set_reading_font_size(val as f32),
+                    )
+                    .w(px(156.0))
+                    .test_id("settings-reading-font-size-input"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
                     move || {
                         SharedString::from(t!(
                             "settings.ui_zoom",
-                            percent = ((store.ui_zoom.get() * 100.0).round() as i32).to_string()
+                            percent =
+                                format_compact_decimal(f64::from(store.ui_zoom.get()) * 100.0)
                         ))
                     },
                     move || SharedString::from(t!("look.zoom_desc")),
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            ui_select(
-                                zoom_items,
-                                move || {
-                                    let pct = (store.ui_zoom.get() * 100.0).round() as i32;
-                                    let nearest = ZOOM_PRESETS
-                                        .iter()
-                                        .min_by_key(|&&(_, s)| {
-                                            ((s * 100.0).round() as i32 - pct).abs()
-                                        })
-                                        .map_or("100", |&(id, _)| id);
-                                    Some(SharedString::from(nearest))
-                                },
-                                move || {
-                                    SharedString::from(format!(
-                                        "{}%",
-                                        (store.ui_zoom.get() * 100.0).round() as i32
-                                    ))
-                                },
-                                move || Some(SharedString::from(t!("look.zoom_desc"))),
-                                move |next: &Option<SharedString>| {
-                                    if let Some(id) = next
-                                        && let Some(&(_, scale)) =
-                                            ZOOM_PRESETS.iter().find(|&&(k, _)| k == id.as_ref())
-                                    {
-                                        store.set_ui_zoom(scale);
-                                    }
-                                },
-                            )
-                            .min_w(px(108.0))
-                            .test_id("settings-ui-zoom-select"),
-                        )
-                        .child(ui_icon_button(
-                            UiIcon::Minus,
-                            move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
-                            ControlSize::Md,
-                            || false,
-                            move || store.set_ui_zoom(store.ui_zoom.get_untracked() - 0.1),
-                        ))
-                        .child(ui_icon_button(
-                            UiIcon::Plus,
-                            move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                            ControlSize::Md,
-                            || false,
-                            move || store.set_ui_zoom(store.ui_zoom.get_untracked() + 0.1),
-                        )),
+                    ui_number_input(
+                        move || Some(clean_f32_to_f64(store.ui_zoom.get() * 100.0)),
+                        85.0,
+                        150.0,
+                        5.0,
+                        Some("%"),
+                        None,
+                        ControlSize::Md,
+                        move || Some(SharedString::from(t!("look.zoom_desc"))),
+                        move |val| store.set_ui_zoom((val / 100.0) as f32),
+                    )
+                    .w(px(156.0))
+                    .test_id("settings-ui-zoom-select"),
                 )),
         )
 }
@@ -3212,173 +3127,100 @@ fn updates_tab(store: AppStore, close_settings: impl Fn() + Copy + 'static) -> V
         )
 }
 
-fn advanced_opt_px_select(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional numeric override binds bounds, step, suffix, getter, and setter"
+)]
+fn advanced_opt_decimal_input(
     store: AppStore,
     title_key: &'static str,
     desc_key: &'static str,
-    presets: &'static [u16],
+    min_val: f64,
+    max_val: f64,
+    step_val: f64,
+    suffix: Option<&'static str>,
     test_id: &'static str,
-    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> Option<u16> + Copy + 'static,
-    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<u16>) + Copy + 'static,
+    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> Option<DecimalNumber> + Copy + 'static,
+    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<DecimalNumber>)
+    + Copy
+    + 'static,
 ) -> View {
-    let mut items = Vec::with_capacity(presets.len() + 1);
-    items.push(SelectItem::new("auto", t!("settings.advanced_as_style")));
-    for &val in presets {
-        items.push(SelectItem::new(val.to_string(), format!("{val} px")));
-    }
     setting_row(
         move || SharedString::from(t!(title_key)),
         move || SharedString::from(t!(desc_key)),
-        ui_select(
-            items,
-            move || {
-                let current = getter(store.theme_choice.get().look.advanced);
-                Some(SharedString::from(
-                    current.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                ))
-            },
-            move || {
-                let current = getter(store.theme_choice.get().look.advanced);
-                SharedString::from(
-                    current.map_or_else(|| t!("settings.advanced_as_style"), |v| format!("{v} px")),
-                )
-            },
+        ui_optional_number_input(
+            move || getter(store.theme_choice.get().look.advanced).map(DecimalNumber::as_f64),
+            min_val,
+            max_val,
+            step_val,
+            suffix,
+            SharedString::from(t!("settings.advanced_as_style")),
+            move || Some(SharedString::from(t!("look.reset_defaults"))),
             move || Some(SharedString::from(t!(title_key))),
-            move |next: &Option<SharedString>| {
-                if let Some(id) = next {
-                    let parsed = if id.as_ref() == "auto" {
-                        None
-                    } else {
-                        id.as_ref().parse::<u16>().ok()
-                    };
-                    store.update_advanced_theme(|adv| setter(adv, parsed));
-                }
+            test_id,
+            move |val| {
+                store.update_advanced_theme(|adv| {
+                    setter(
+                        adv,
+                        Some(DecimalNumber::from_f64(val.clamp(min_val, max_val))),
+                    )
+                });
             },
-        )
-        .min_w(px(184.0))
-        .test_id(test_id),
+            move || {
+                store.update_advanced_theme(|adv| setter(adv, None));
+            },
+        ),
     )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "sidebar spacing control binds presets, clamp bounds, step, getter, and setter"
+    reason = "sidebar spacing control binds clamp bounds, step, getter, and setter"
 )]
 fn advanced_sidebar_px_stepper(
     store: AppStore,
     title_key: &'static str,
     desc_key: &'static str,
-    presets: &'static [u16],
-    min_px: u16,
-    max_px: u16,
-    step_px: u16,
+    min_px: f64,
+    max_px: f64,
+    step_px: f64,
     test_id: &'static str,
-    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> u16 + Copy + 'static,
-    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<u16>) + Copy + 'static,
+    getter: impl Fn(ecclesiamail_core::AdvancedThemeOverrides) -> f32 + Copy + 'static,
+    setter: impl Fn(&mut ecclesiamail_core::AdvancedThemeOverrides, Option<DecimalNumber>)
+    + Copy
+    + 'static,
 ) -> View {
-    let items: Vec<SelectItem> = presets
-        .iter()
-        .map(|&v| SelectItem::new(v.to_string(), format!("{v} px")))
-        .collect();
     setting_row(
         move || SharedString::from(t!(title_key)),
         move || SharedString::from(t!(desc_key)),
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .child(
-                ui_select(
-                    items,
-                    move || {
-                        let cur = getter(store.theme_choice.get().look.advanced);
-                        let nearest = presets
-                            .iter()
-                            .copied()
-                            .min_by_key(|&p| p.abs_diff(cur))
-                            .unwrap_or(cur);
-                        Some(SharedString::from(nearest.to_string()))
-                    },
-                    move || {
-                        SharedString::from(format!(
-                            "{} px",
-                            getter(store.theme_choice.get().look.advanced)
-                        ))
-                    },
-                    move || Some(SharedString::from(t!(title_key))),
-                    move |next: &Option<SharedString>| {
-                        if let Some(id) = next
-                            && let Ok(v) = id.as_ref().parse::<u16>()
-                        {
-                            store.update_advanced_theme(|adv| {
-                                setter(adv, Some(v.clamp(min_px, max_px)))
-                            });
-                        }
-                    },
-                )
-                .min_w(px(108.0))
-                .test_id(test_id),
-            )
-            .child(
-                ui_icon_button(
-                    UiIcon::Minus,
-                    move || Some(SharedString::from(t!("settings.advanced_decrease"))),
-                    ControlSize::Md,
-                    || false,
-                    move || {
-                        let cur = getter(store.theme_choice.get_untracked().look.advanced);
-                        let next = cur.saturating_sub(step_px).max(min_px);
-                        store.update_advanced_theme(|adv| setter(adv, Some(next)));
-                    },
-                )
-                .test_id(&format!("{test_id}-dec")),
-            )
-            .child(
-                ui_icon_button(
-                    UiIcon::Plus,
-                    move || Some(SharedString::from(t!("settings.advanced_increase"))),
-                    ControlSize::Md,
-                    || false,
-                    move || {
-                        let cur = getter(store.theme_choice.get_untracked().look.advanced);
-                        let next = cur.saturating_add(step_px).min(max_px);
-                        store.update_advanced_theme(|adv| setter(adv, Some(next)));
-                    },
-                )
-                .test_id(&format!("{test_id}-inc")),
-            ),
+        ui_number_input(
+            move || {
+                Some(clean_f32_to_f64(getter(
+                    store.theme_choice.get().look.advanced,
+                )))
+            },
+            min_px,
+            max_px,
+            step_px,
+            Some("px"),
+            None,
+            ControlSize::Md,
+            move || Some(SharedString::from(t!(title_key))),
+            move |val| {
+                store.update_advanced_theme(|adv| {
+                    setter(
+                        adv,
+                        Some(DecimalNumber::from_f64(val.clamp(min_px, max_px))),
+                    )
+                });
+            },
+        )
+        .w(px(156.0))
+        .test_id(test_id),
     )
 }
 
 fn advanced_tab(store: AppStore) -> View {
-    const SIDEBAR_WIDTH_PRESETS: &[u16] = &[
-        180, 188, 196, 204, 212, 220, 228, 236, 244, 252, 260, 268, 276, 284, 292, 300, 308, 316,
-        320,
-    ];
-    const SIDEBAR_ITEM_GAP_PRESETS: &[u16] =
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    const SIDEBAR_SECTION_GAP_PRESETS: &[u16] = &[4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
-    const SIDEBAR_ROW_PAD_PRESETS: &[u16] = &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-    const SIDEBAR_ICON_GAP_PRESETS: &[u16] = &[4, 6, 8, 10, 12, 14, 16, 18, 20];
-
-    const SPACING_PRESETS: &[u16] = &[2, 3, 4, 5, 6];
-    const CARD_PAD_PRESETS: &[u16] = &[8, 12, 14, 16, 20, 24, 28];
-    const CARD_GAP_PRESETS: &[u16] = &[4, 6, 8, 12, 16, 20];
-    const DIALOG_PAD_PRESETS: &[u16] = &[16, 20, 24, 28, 32];
-    const MENU_PAD_PRESETS: &[u16] = &[2, 4, 6, 8, 10];
-    const BTN_PAD_X_PRESETS: &[u16] = &[10, 12, 14, 16, 20, 24];
-    const TABS_PAD_PRESETS: &[u16] = &[0, 2, 3, 4, 6];
-    const TEXT_CTRL_PRESETS: &[u16] = &[12, 13, 14, 15, 16];
-    const CARD_TITLE_PRESETS: &[u16] = &[14, 16, 18, 21, 24];
-    const DIALOG_TITLE_PRESETS: &[u16] = &[16, 18, 20, 24];
-
-    let border_width_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("0", "0 px"),
-        SelectItem::new("10", "1 px"),
-        SelectItem::new("15", "1.5 px"),
-        SelectItem::new("20", "2 px"),
-    ];
     let card_border_items = vec![
         SelectItem::new("auto", t!("settings.advanced_as_style")),
         SelectItem::new("none", t!("settings.advanced_borderless")),
@@ -3399,48 +3241,11 @@ fn advanced_tab(store: AppStore) -> View {
         SelectItem::new("0", t!("settings.advanced_shadow_0")),
         SelectItem::new("1", t!("settings.advanced_shadow_1")),
     ];
-    let ring_width_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("1", "1 px"),
-        SelectItem::new("2", "2 px"),
-        SelectItem::new("3", "3 px"),
-        SelectItem::new("4", "4 px"),
-    ];
-    let icon_stroke_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("125", "1.25"),
-        SelectItem::new("150", "1.5"),
-        SelectItem::new("175", "1.75"),
-        SelectItem::new("200", "2.0"),
-        SelectItem::new("250", "2.5"),
-    ];
     let button_weight_items = vec![
         SelectItem::new("auto", t!("settings.advanced_as_style")),
         SelectItem::new("400", t!("settings.advanced_weight_400")),
         SelectItem::new("500", t!("settings.advanced_weight_500")),
         SelectItem::new("600", t!("settings.advanced_weight_600")),
-    ];
-    let duration_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("0", "0 ms"),
-        SelectItem::new("90", "90 ms"),
-        SelectItem::new("150", "150 ms"),
-        SelectItem::new("220", "220 ms"),
-        SelectItem::new("300", "300 ms"),
-    ];
-    let scale_active_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("100", "1.00"),
-        SelectItem::new("98", "0.98"),
-        SelectItem::new("97", "0.97"),
-        SelectItem::new("95", "0.95"),
-    ];
-    let tooltip_delay_items = vec![
-        SelectItem::new("auto", t!("settings.advanced_as_style")),
-        SelectItem::new("0", "0 ms"),
-        SelectItem::new("200", "200 ms"),
-        SelectItem::new("400", "400 ms"),
-        SelectItem::new("600", "600 ms"),
     ];
     let toast_placement_items = vec![
         SelectItem::new("auto", t!("settings.advanced_as_style")),
@@ -3550,12 +3355,11 @@ fn advanced_tab(store: AppStore) -> View {
                     store,
                     "settings.advanced_sidebar_width",
                     "settings.advanced_sidebar_width_desc",
-                    SIDEBAR_WIDTH_PRESETS,
-                    180,
-                    320,
-                    8,
+                    180.0,
+                    320.0,
+                    8.0,
                     "adv-sidebar-width",
-                    |a| a.effective_sidebar_width().round() as u16,
+                    |a| a.effective_sidebar_width(),
                     |a, v| a.sidebar_width_px = v,
                 ))
                 .child(ui_separator())
@@ -3563,12 +3367,11 @@ fn advanced_tab(store: AppStore) -> View {
                     store,
                     "settings.advanced_sidebar_item_gap",
                     "settings.advanced_sidebar_item_gap_desc",
-                    SIDEBAR_ITEM_GAP_PRESETS,
-                    0,
-                    16,
-                    1,
+                    0.0,
+                    16.0,
+                    1.0,
                     "adv-sidebar-item-gap",
-                    |a| a.effective_sidebar_item_gap().round() as u16,
+                    |a| a.effective_sidebar_item_gap(),
                     |a, v| a.sidebar_item_gap_px = v,
                 ))
                 .child(ui_separator())
@@ -3576,12 +3379,11 @@ fn advanced_tab(store: AppStore) -> View {
                     store,
                     "settings.advanced_sidebar_section_gap",
                     "settings.advanced_sidebar_section_gap_desc",
-                    SIDEBAR_SECTION_GAP_PRESETS,
-                    4,
-                    28,
-                    2,
+                    4.0,
+                    28.0,
+                    2.0,
                     "adv-sidebar-section-gap",
-                    |a| a.effective_sidebar_section_gap().round() as u16,
+                    |a| a.effective_sidebar_section_gap(),
                     |a, v| a.sidebar_section_gap_px = v,
                 ))
                 .child(ui_separator())
@@ -3589,12 +3391,11 @@ fn advanced_tab(store: AppStore) -> View {
                     store,
                     "settings.advanced_sidebar_row_pad",
                     "settings.advanced_sidebar_row_pad_desc",
-                    SIDEBAR_ROW_PAD_PRESETS,
-                    2,
-                    14,
-                    1,
+                    2.0,
+                    14.0,
+                    1.0,
                     "adv-sidebar-row-pad",
-                    |a| a.effective_sidebar_row_pad_y().round() as u16,
+                    |a| a.effective_sidebar_row_pad_y(),
                     |a, v| a.sidebar_row_pad_y_px = v,
                 ))
                 .child(ui_separator())
@@ -3602,12 +3403,11 @@ fn advanced_tab(store: AppStore) -> View {
                     store,
                     "settings.advanced_sidebar_icon_gap",
                     "settings.advanced_sidebar_icon_gap_desc",
-                    SIDEBAR_ICON_GAP_PRESETS,
-                    4,
-                    20,
-                    2,
+                    4.0,
+                    20.0,
+                    2.0,
                     "adv-sidebar-icon-gap",
-                    |a| a.effective_sidebar_icon_gap().round() as u16,
+                    |a| a.effective_sidebar_icon_gap(),
                     |a, v| a.sidebar_icon_gap_px = v,
                 )),
         )
@@ -3620,71 +3420,92 @@ fn advanced_tab(store: AppStore) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
                 )
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_spacing",
                     "settings.advanced_spacing_desc",
-                    SPACING_PRESETS,
+                    2.0,
+                    8.0,
+                    0.5,
+                    Some("px"),
                     "adv-spacing-select",
                     |a| a.spacing_px,
                     |a, v| a.spacing_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_card_padding",
                     "settings.advanced_card_padding_desc",
-                    CARD_PAD_PRESETS,
+                    6.0,
+                    32.0,
+                    1.0,
+                    Some("px"),
                     "adv-card-padding-select",
                     |a| a.card_padding_px,
                     |a, v| a.card_padding_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_card_gap",
                     "settings.advanced_card_gap_desc",
-                    CARD_GAP_PRESETS,
+                    2.0,
+                    24.0,
+                    1.0,
+                    Some("px"),
                     "adv-card-gap-select",
                     |a| a.card_gap_px,
                     |a, v| a.card_gap_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_dialog_padding",
                     "settings.advanced_dialog_padding_desc",
-                    DIALOG_PAD_PRESETS,
+                    12.0,
+                    40.0,
+                    1.0,
+                    Some("px"),
                     "adv-dialog-padding-select",
                     |a| a.dialog_padding_px,
                     |a, v| a.dialog_padding_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_menu_padding",
                     "settings.advanced_menu_padding_desc",
-                    MENU_PAD_PRESETS,
+                    2.0,
+                    14.0,
+                    1.0,
+                    Some("px"),
                     "adv-menu-padding-select",
                     |a| a.menu_padding_px,
                     |a, v| a.menu_padding_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_button_pad_x",
                     "settings.advanced_button_pad_x_desc",
-                    BTN_PAD_X_PRESETS,
+                    8.0,
+                    28.0,
+                    1.0,
+                    Some("px"),
                     "adv-button-pad-x-select",
                     |a| a.button_padding_x_px,
                     |a, v| a.button_padding_x_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_tabs_padding",
                     "settings.advanced_tabs_padding_desc",
-                    TABS_PAD_PRESETS,
+                    0.0,
+                    8.0,
+                    1.0,
+                    Some("px"),
                     "adv-tabs-padding-select",
                     |a| a.tabs_list_padding_px,
                     |a, v| a.tabs_list_padding_px = v,
@@ -3702,38 +3523,30 @@ fn advanced_tab(store: AppStore) -> View {
                 .child(setting_row(
                     move || SharedString::from(t!("settings.advanced_border_width")),
                     move || SharedString::from(t!("settings.advanced_border_width_desc")),
-                    ui_select(
-                        border_width_items,
+                    ui_optional_number_input(
                         move || {
-                            let cur = store.theme_choice.get().look.advanced.border_width_tenths;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
+                            store
+                                .theme_choice
+                                .get()
+                                .look
+                                .advanced
+                                .border_width_tenths
+                                .map(|v| f64::from(v) / 10.0)
                         },
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.border_width_tenths;
-                            SharedString::from(match cur {
-                                None => t!("settings.advanced_as_style"),
-                                Some(0) => "0 px".to_owned(),
-                                Some(10) => "1 px".to_owned(),
-                                Some(15) => "1.5 px".to_owned(),
-                                Some(v) => format!("{:.1} px", f32::from(v) / 10.0),
-                            })
-                        },
+                        0.0,
+                        3.0,
+                        0.5,
+                        Some("px"),
+                        SharedString::from(t!("settings.advanced_as_style")),
+                        move || Some(SharedString::from(t!("look.reset_defaults"))),
                         move || Some(SharedString::from(t!("settings.advanced_border_width"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u8>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.border_width_tenths = parsed);
-                            }
+                        "adv-border-width-select",
+                        move |val| {
+                            let tenths = (val.clamp(0.0, 3.0) * 10.0).round() as u8;
+                            store.update_advanced_theme(|a| a.border_width_tenths = Some(tenths));
                         },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-border-width-select"),
+                        move || store.update_advanced_theme(|a| a.border_width_tenths = None),
+                    ),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -3869,82 +3682,46 @@ fn advanced_tab(store: AppStore) -> View {
                     .test_id("adv-input-shadow-select"),
                 ))
                 .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.advanced_ring_width")),
-                    move || SharedString::from(t!("settings.advanced_ring_width_desc")),
-                    ui_select(
-                        ring_width_items,
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.ring_width_px;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
-                        },
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.ring_width_px;
-                            SharedString::from(cur.map_or_else(
-                                || t!("settings.advanced_as_style"),
-                                |v| format!("{v} px"),
-                            ))
-                        },
-                        move || Some(SharedString::from(t!("settings.advanced_ring_width"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u8>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.ring_width_px = parsed);
-                            }
-                        },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-ring-width-select"),
+                .child(advanced_opt_decimal_input(
+                    store,
+                    "settings.advanced_ring_width",
+                    "settings.advanced_ring_width_desc",
+                    1.0,
+                    4.0,
+                    0.5,
+                    Some("px"),
+                    "adv-ring-width-select",
+                    |a| a.ring_width_px,
+                    |a, v| a.ring_width_px = v,
                 ))
                 .child(ui_separator())
                 .child(setting_row(
                     move || SharedString::from(t!("settings.advanced_icon_stroke")),
                     move || SharedString::from(t!("settings.advanced_icon_stroke_desc")),
-                    ui_select(
-                        icon_stroke_items,
+                    ui_optional_number_input(
                         move || {
-                            let cur = store
+                            store
                                 .theme_choice
                                 .get()
                                 .look
                                 .advanced
-                                .icon_stroke_hundredths;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
+                                .icon_stroke_hundredths
+                                .map(|v| f64::from(v) / 100.0)
                         },
-                        move || {
-                            let cur = store
-                                .theme_choice
-                                .get()
-                                .look
-                                .advanced
-                                .icon_stroke_hundredths;
-                            SharedString::from(cur.map_or_else(
-                                || t!("settings.advanced_as_style"),
-                                |v| format!("{:.2}", f32::from(v) / 100.0),
-                            ))
-                        },
+                        1.0,
+                        3.0,
+                        0.1,
+                        None,
+                        SharedString::from(t!("settings.advanced_as_style")),
+                        move || Some(SharedString::from(t!("look.reset_defaults"))),
                         move || Some(SharedString::from(t!("settings.advanced_icon_stroke"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u16>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.icon_stroke_hundredths = parsed);
-                            }
+                        "adv-icon-stroke-select",
+                        move |val| {
+                            let h = (val.clamp(1.0, 3.0) * 100.0).round() as u16;
+                            store.update_advanced_theme(|a| a.icon_stroke_hundredths = Some(h));
                         },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-icon-stroke-select"),
+                        move || store.update_advanced_theme(|a| a.icon_stroke_hundredths = None),
+                    ),
                 )),
         )
         .child(
@@ -3956,31 +3733,40 @@ fn advanced_tab(store: AppStore) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
                 )
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_text_control",
                     "settings.advanced_text_control_desc",
-                    TEXT_CTRL_PRESETS,
+                    11.0,
+                    18.0,
+                    0.5,
+                    Some("px"),
                     "adv-text-control-select",
                     |a| a.text_control_px,
                     |a, v| a.text_control_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_card_title_size",
                     "settings.advanced_card_title_size_desc",
-                    CARD_TITLE_PRESETS,
+                    13.0,
+                    28.0,
+                    0.5,
+                    Some("px"),
                     "adv-card-title-size-select",
                     |a| a.card_title_font_size_px,
                     |a, v| a.card_title_font_size_px = v,
                 ))
                 .child(ui_separator())
-                .child(advanced_opt_px_select(
+                .child(advanced_opt_decimal_input(
                     store,
                     "settings.advanced_dialog_title_size",
                     "settings.advanced_dialog_title_size_desc",
-                    DIALOG_TITLE_PRESETS,
+                    14.0,
+                    30.0,
+                    0.5,
+                    Some("px"),
                     "adv-dialog-title-size-select",
                     |a| a.dialog_title_font_size_px,
                     |a, v| a.dialog_title_font_size_px = v,
@@ -4023,116 +3809,59 @@ fn advanced_tab(store: AppStore) -> View {
                     .test_id("adv-button-weight-select"),
                 ))
                 .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.advanced_duration")),
-                    move || SharedString::from(t!("settings.advanced_duration_desc")),
-                    ui_select(
-                        duration_items,
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.duration_ms;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
-                        },
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.duration_ms;
-                            SharedString::from(cur.map_or_else(
-                                || t!("settings.advanced_as_style"),
-                                |v| format!("{v} ms"),
-                            ))
-                        },
-                        move || Some(SharedString::from(t!("settings.advanced_duration"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u16>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.duration_ms = parsed);
-                            }
-                        },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-duration-select"),
+                .child(advanced_opt_decimal_input(
+                    store,
+                    "settings.advanced_duration",
+                    "settings.advanced_duration_desc",
+                    0.0,
+                    500.0,
+                    10.0,
+                    Some("ms"),
+                    "adv-duration-select",
+                    |a| a.duration_ms,
+                    |a, v| a.duration_ms = v,
                 ))
                 .child(ui_separator())
                 .child(setting_row(
                     move || SharedString::from(t!("settings.advanced_scale_active")),
                     move || SharedString::from(t!("settings.advanced_scale_active_desc")),
-                    ui_select(
-                        scale_active_items,
+                    ui_optional_number_input(
                         move || {
-                            let cur = store
+                            store
                                 .theme_choice
                                 .get()
                                 .look
                                 .advanced
-                                .scale_active_hundredths;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
+                                .scale_active_hundredths
+                                .map(|v| f64::from(v) / 100.0)
                         },
-                        move || {
-                            let cur = store
-                                .theme_choice
-                                .get()
-                                .look
-                                .advanced
-                                .scale_active_hundredths;
-                            SharedString::from(cur.map_or_else(
-                                || t!("settings.advanced_as_style"),
-                                |v| format!("{:.2}", f32::from(v) / 100.0),
-                            ))
-                        },
+                        0.90,
+                        1.00,
+                        0.01,
+                        None,
+                        SharedString::from(t!("settings.advanced_as_style")),
+                        move || Some(SharedString::from(t!("look.reset_defaults"))),
                         move || Some(SharedString::from(t!("settings.advanced_scale_active"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u16>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.scale_active_hundredths = parsed);
-                            }
+                        "adv-scale-active-select",
+                        move |val| {
+                            let h = (val.clamp(0.90, 1.00) * 100.0).round() as u16;
+                            store.update_advanced_theme(|a| a.scale_active_hundredths = Some(h));
                         },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-scale-active-select"),
+                        move || store.update_advanced_theme(|a| a.scale_active_hundredths = None),
+                    ),
                 ))
                 .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.advanced_tooltip_delay")),
-                    move || SharedString::from(t!("settings.advanced_tooltip_delay_desc")),
-                    ui_select(
-                        tooltip_delay_items,
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.tooltip_delay_ms;
-                            Some(SharedString::from(
-                                cur.map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                            ))
-                        },
-                        move || {
-                            let cur = store.theme_choice.get().look.advanced.tooltip_delay_ms;
-                            SharedString::from(cur.map_or_else(
-                                || t!("settings.advanced_as_style"),
-                                |v| format!("{v} ms"),
-                            ))
-                        },
-                        move || Some(SharedString::from(t!("settings.advanced_tooltip_delay"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let parsed = if id.as_ref() == "auto" {
-                                    None
-                                } else {
-                                    id.as_ref().parse::<u16>().ok()
-                                };
-                                store.update_advanced_theme(|a| a.tooltip_delay_ms = parsed);
-                            }
-                        },
-                    )
-                    .min_w(px(184.0))
-                    .test_id("adv-tooltip-delay-select"),
+                .child(advanced_opt_decimal_input(
+                    store,
+                    "settings.advanced_tooltip_delay",
+                    "settings.advanced_tooltip_delay_desc",
+                    0.0,
+                    1000.0,
+                    50.0,
+                    Some("ms"),
+                    "adv-tooltip-delay-select",
+                    |a| a.tooltip_delay_ms,
+                    |a, v| a.tooltip_delay_ms = v,
                 )),
         )
         .child(

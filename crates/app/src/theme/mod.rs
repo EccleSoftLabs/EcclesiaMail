@@ -307,7 +307,7 @@ pub fn apply_app_font_scale(app_font_size: f32, ui_zoom: f32) {
 /// keeping the thumb whisper-faint when idle and smoothly brightening on hover or active drag at
 /// `width_px` (`6.0..=24.0`, default `12.0`).
 pub fn apply_scrollbar_width(width_px: f32) {
-    let w = width_px.round().clamp(6.0, 24.0);
+    let w = width_px.clamp(6.0, 24.0);
     let pad = if w >= 12.0 { 2.0 } else { 1.0 };
 
     let mut vertical = ScrollbarLook::default();
@@ -663,35 +663,35 @@ mod tests {
 
     #[test]
     fn all_advanced_theme_overrides_parse_without_ignored_tokens() {
-        use ecclesiamail_core::AdvancedThemeOverrides;
+        use ecclesiamail_core::{AdvancedThemeOverrides, DecimalNumber};
 
         let advanced = AdvancedThemeOverrides {
-            sidebar_width_px: Some(260),
-            sidebar_item_gap_px: Some(6),
-            sidebar_section_gap_px: Some(16),
-            sidebar_row_pad_y_px: Some(8),
-            sidebar_icon_gap_px: Some(12),
-            spacing_px: Some(4),
-            card_padding_px: Some(16),
-            card_gap_px: Some(8),
-            dialog_padding_px: Some(24),
-            menu_padding_px: Some(6),
-            button_padding_x_px: Some(14),
-            tabs_list_padding_px: Some(3),
+            sidebar_width_px: Some(DecimalNumber::from_f64(260.5)),
+            sidebar_item_gap_px: Some(DecimalNumber::from(6u16)),
+            sidebar_section_gap_px: Some(DecimalNumber::from(16u16)),
+            sidebar_row_pad_y_px: Some(DecimalNumber::from_f64(7.5)),
+            sidebar_icon_gap_px: Some(DecimalNumber::from(12u16)),
+            spacing_px: Some(DecimalNumber::from_f64(4.5)),
+            card_padding_px: Some(DecimalNumber::from(16u16)),
+            card_gap_px: Some(DecimalNumber::from_f64(8.5)),
+            dialog_padding_px: Some(DecimalNumber::from(24u16)),
+            menu_padding_px: Some(DecimalNumber::from(6u16)),
+            button_padding_x_px: Some(DecimalNumber::from(14u16)),
+            tabs_list_padding_px: Some(DecimalNumber::from(3u16)),
             border_width_tenths: Some(15),
             card_shadow: Some(2),
             popover_shadow: Some(3),
             input_shadow: Some(1),
             card_border_visible: Some(true),
-            ring_width_px: Some(2),
+            ring_width_px: Some(DecimalNumber::from_f64(2.5)),
             icon_stroke_hundredths: Some(175),
-            text_control_px: Some(13),
-            card_title_font_size_px: Some(18),
-            dialog_title_font_size_px: Some(20),
+            text_control_px: Some(DecimalNumber::from_f64(13.5)),
+            card_title_font_size_px: Some(DecimalNumber::from(18u16)),
+            dialog_title_font_size_px: Some(DecimalNumber::from(20u16)),
             button_font_weight: Some(500),
-            duration_ms: Some(120),
+            duration_ms: Some(DecimalNumber::from(120u16)),
             scale_active_hundredths: Some(98),
-            tooltip_delay_ms: Some(200),
+            tooltip_delay_ms: Some(DecimalNumber::from(200u16)),
             menu_item_icon_visible: Some(true),
             menu_group_separator_visible: Some(true),
             menu_shortcut_visible: Some(false),
@@ -713,6 +713,7 @@ mod tests {
             ..ThemeChoice::default()
         });
         assert!(exported.contains("\"card-padding\": \"16px\""));
+        assert!(exported.contains("\"card-gap\": \"8.5px\""));
         assert!(exported.contains("\"toast-placement\": \"2\""));
     }
 }

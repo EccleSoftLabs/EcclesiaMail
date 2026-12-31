@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::state::{AppStore, InspectedUrl};
 use crate::theme::{ReadingFont, paper_dark_fg, paper_light_fg};
-use crate::ui::{ControlSize, UiIcon, ui_icon_button, ui_select, ui_separator};
+use crate::ui::{ControlSize, clean_f32_to_f64, ui_number_input, ui_select, ui_separator};
 
 /// Renders the Mode B `680pt` Editorial Reader surface and its typography toolbar.
 pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: SurfaceMode) -> View {
@@ -72,43 +72,19 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
                             },
                         ))
                         .child(
-                            ui_icon_button(
-                                UiIcon::Minus,
-                                move || Some(SharedString::from(t!("viewport.font_size_decrease"))),
+                            ui_number_input(
+                                move || Some(clean_f32_to_f64(store.reading_font_size.get())),
+                                14.0,
+                                24.0,
+                                0.5,
+                                Some("pt"),
+                                None,
                                 ControlSize::Sm,
-                                || false,
-                                move || {
-                                    store.set_reading_font_size(
-                                        store.reading_font_size.get_untracked() - 2.0,
-                                    );
-                                },
+                                move || Some(SharedString::from(t!("settings.reading_font_size"))),
+                                move |val| store.set_reading_font_size(val as f32),
                             )
-                            .test_id("editorial-font-decrease-btn"),
-                        )
-                        .child(
-                            text(move || {
-                                t!(
-                                    "viewport.font_size",
-                                    size = (store.reading_font_size.get() as i32).to_string()
-                                )
-                            })
-                            .text_xs()
-                            .tabular_nums()
-                            .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            ui_icon_button(
-                                UiIcon::Plus,
-                                move || Some(SharedString::from(t!("viewport.font_size_increase"))),
-                                ControlSize::Sm,
-                                || false,
-                                move || {
-                                    store.set_reading_font_size(
-                                        store.reading_font_size.get_untracked() + 2.0,
-                                    );
-                                },
-                            )
-                            .test_id("editorial-font-increase-btn"),
+                            .w(px(132.0))
+                            .test_id("editorial-font-size-input"),
                         ),
                 ),
         )

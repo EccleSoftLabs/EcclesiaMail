@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AdvancedThemeOverrides, AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode,
-    SidebarAlias, SidebarColor, SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
-    UiMenuStyle, UiRadius, UiStyle,
+    AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides, AppIconStyle,
+    DecimalNumber, FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor,
+    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -198,6 +199,12 @@ pub struct AppSettings {
     pub app_font_size: f32,
     /// Desktop scrollbar thickness in logical points (`12.0` default, `6.0..=24.0`).
     pub scrollbar_width: f32,
+    /// Horizontal inter-column gap between logo-only account tiles (`8.0` default, `2.0..=24.0`).
+    pub accounts_grid_col_gap: f32,
+    /// Unread badge display format for sidebar account tiles (`CompactK` default, `Cap99Plus` optional).
+    pub accounts_badge_format: AccountsBadgeFormat,
+    /// Hover card style for sidebar account tiles (`TopCallout` default, `FloatingGlass` / `RichSplit` optional).
+    pub accounts_hover_style: AccountsHoverCardStyle,
     /// Whether changing the application icon also refreshes Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: bool,
     /// Whether the user dismissed the compact keyboard shortcuts coach tip in the triage list.
@@ -299,6 +306,9 @@ impl Default for AppSettings {
             ui_icon_size: 26.0,
             app_font_size: 14.0,
             scrollbar_width: 12.0,
+            accounts_grid_col_gap: 8.0,
+            accounts_badge_format: AccountsBadgeFormat::CompactK,
+            accounts_hover_style: AccountsHoverCardStyle::TopCallout,
             sync_shell_icon_shortcuts: true,
             tip_dismissed: false,
             auto_check_updates: true,
@@ -903,9 +913,9 @@ mod tests {
             thread_style: "conversational".to_owned(),
             sidebar_mode: "compact".to_owned(),
             advanced_theme: AdvancedThemeOverrides {
-                sidebar_width_px: Some(268),
-                sidebar_item_gap_px: Some(8),
-                card_padding_px: Some(18),
+                sidebar_width_px: Some(DecimalNumber::from_f64(268.5)),
+                sidebar_item_gap_px: Some(DecimalNumber::from_f64(8.2)),
+                card_padding_px: Some(DecimalNumber::from(18u16)),
                 ..Default::default()
             },
             list_density: "compact".to_owned(),
@@ -924,9 +934,12 @@ mod tests {
             app_icon: AppIconStyle::BarnSwallow,
             ui_icon_pack: UiIconPack::Classic,
             colored_icons: false,
-            ui_icon_size: 22.0,
-            app_font_size: 16.0,
-            scrollbar_width: 16.0,
+            ui_icon_size: 26.1,
+            app_font_size: 15.5,
+            scrollbar_width: 12.5,
+            accounts_grid_col_gap: 10.5,
+            accounts_badge_format: AccountsBadgeFormat::Cap99Plus,
+            accounts_hover_style: AccountsHoverCardStyle::RichSplit,
             sync_shell_icon_shortcuts: false,
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
@@ -954,9 +967,27 @@ mod tests {
         assert_eq!(loaded.reading_pane_layout, "bottom");
         assert_eq!(loaded.thread_style, "conversational");
         assert_eq!(loaded.sidebar_mode, "compact");
-        assert_eq!(loaded.advanced_theme.sidebar_width_px, Some(268));
-        assert_eq!(loaded.advanced_theme.sidebar_item_gap_px, Some(8));
-        assert_eq!(loaded.advanced_theme.card_padding_px, Some(18));
+        assert_eq!(
+            loaded.advanced_theme.sidebar_width_px,
+            Some(DecimalNumber::from_f64(268.5))
+        );
+        assert_eq!(
+            loaded.advanced_theme.sidebar_item_gap_px,
+            Some(DecimalNumber::from_f64(8.2))
+        );
+        assert_eq!(
+            loaded.advanced_theme.card_padding_px,
+            Some(DecimalNumber::from(18u16))
+        );
+        assert!((loaded.ui_icon_size - 26.1).abs() < 0.001);
+        assert!((loaded.app_font_size - 15.5).abs() < 0.001);
+        assert!((loaded.scrollbar_width - 12.5).abs() < 0.001);
+        assert!((loaded.accounts_grid_col_gap - 10.5).abs() < 0.001);
+        assert_eq!(loaded.accounts_badge_format, AccountsBadgeFormat::Cap99Plus);
+        assert_eq!(
+            loaded.accounts_hover_style,
+            AccountsHoverCardStyle::RichSplit
+        );
         assert_eq!(loaded.list_density, "compact");
         assert!(loaded.focus_mode);
         assert!(loaded.welcome_dismissed);

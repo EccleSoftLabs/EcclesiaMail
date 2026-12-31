@@ -1533,6 +1533,233 @@ impl UiMenuAccent {
     }
 }
 
+/// Fixed-scale decimal number stored in hundredths (`100` = `1.00`, `2610` = `26.1`) so theme and
+/// geometry overrides accept arbitrary decimal user input (such as `26.1` or `256.5`) while
+/// remaining `Copy + Eq + Hash` and backwards-compatible with existing integer TOML settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct DecimalNumber(i32);
+
+impl DecimalNumber {
+    /// Creates a decimal value rounded to the nearest hundredth.
+    #[must_use]
+    pub fn from_f64(value: f64) -> Self {
+        if !value.is_finite() {
+            return Self(0);
+        }
+        let scaled = (value * 100.0).round();
+        let clamped = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+        Self(clamped as i32)
+    }
+
+    /// Creates a decimal value from an `f32`, rounded to the nearest hundredth.
+    #[must_use]
+    pub fn from_f32(value: f32) -> Self {
+        Self::from_f64(f64::from(value))
+    }
+
+    /// Returns the numeric value as `f32`.
+    #[must_use]
+    pub fn as_f32(self) -> f32 {
+        (f64::from(self.0) / 100.0) as f32
+    }
+
+    /// Returns the numeric value as `f64`.
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+
+    /// Clamps the value within `[min, max]`.
+    #[must_use]
+    pub fn clamp_range(self, min: f64, max: f64) -> Self {
+        Self::from_f64(self.as_f64().clamp(min, max))
+    }
+}
+
+impl From<u16> for DecimalNumber {
+    fn from(value: u16) -> Self {
+        Self(i32::from(value) * 100)
+    }
+}
+
+impl From<u8> for DecimalNumber {
+    fn from(value: u8) -> Self {
+        Self(i32::from(value) * 100)
+    }
+}
+
+impl From<f32> for DecimalNumber {
+    fn from(value: f32) -> Self {
+        Self::from_f32(value)
+    }
+}
+
+impl From<f64> for DecimalNumber {
+    fn from(value: f64) -> Self {
+        Self::from_f64(value)
+    }
+}
+
+impl fmt::Display for DecimalNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let abs = self.0.unsigned_abs();
+        let whole = abs / 100;
+        let frac = abs % 100;
+        if frac == 0 {
+            write!(f, "{sign}{whole}")
+        } else if frac % 10 == 0 {
+            write!(f, "{sign}{whole}.{}", frac / 10)
+        } else {
+            write!(f, "{sign}{whole}.{frac:02}")
+        }
+    }
+}
+
+impl Serialize for DecimalNumber {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.0 % 100 == 0 {
+            serializer.serialize_i64(i64::from(self.0 / 100))
+        } else {
+            serializer.serialize_f64(self.as_f64())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalNumber {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DecimalVisitor;
+
+        impl serde::de::Visitor<'_> for DecimalVisitor {
+            type Value = DecimalNumber;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an integer or floating-point number")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DecimalNumber::from_f64(v as f64))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DecimalNumber::from_f64(v as f64))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DecimalNumber::from_f64(v))
+            }
+        }
+
+        deserializer.deserialize_any(DecimalVisitor)
+    }
+}
+
+/// Unread count badge formatting mode for compact account tiles in the sidebar grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountsBadgeFormat {
+    /// Compact `k` shorthand (`1-999` exact, `1k`/`1.2k`/`12k`, `99k+` at `100,000+`).
+    #[default]
+    CompactK,
+    /// Classic two-digit cap (`1-99` exact, `99+` at `100+`).
+    Cap99Plus,
+}
+
+impl AccountsBadgeFormat {
+    /// All selectable unread badge formats in Settings display order.
+    pub const ALL: [Self; 2] = [Self::CompactK, Self::Cap99Plus];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::CompactK => "compact_k",
+            Self::Cap99Plus => "cap_99_plus",
+        }
+    }
+
+    /// Parses a persisted badge format identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "cap_99_plus" => Self::Cap99Plus,
+            _ => Self::CompactK,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::CompactK => "settings.accounts_badge_compact_k",
+            Self::Cap99Plus => "settings.accounts_badge_cap_99",
+        }
+    }
+}
+
+/// Hover detail card presentation style for logo-only account tiles in the sidebar grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountsHoverCardStyle {
+    /// Option B: Compact callout card anchored cleanly above the hovered logo tile (default).
+    #[default]
+    TopCallout,
+    /// Option A: Translucent floating glass card anchored beside the hovered logo tile.
+    FloatingGlass,
+    /// Option C: Two-zone tinted identity header + action deck anchored beside the hovered tile.
+    RichSplit,
+}
+
+impl AccountsHoverCardStyle {
+    /// All selectable hover card styles in Settings display order.
+    pub const ALL: [Self; 3] = [Self::TopCallout, Self::FloatingGlass, Self::RichSplit];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::TopCallout => "top_callout",
+            Self::FloatingGlass => "floating_glass",
+            Self::RichSplit => "rich_split",
+        }
+    }
+
+    /// Parses a persisted hover card style identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "floating_glass" => Self::FloatingGlass,
+            "rich_split" => Self::RichSplit,
+            _ => Self::TopCallout,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::TopCallout => "settings.accounts_hover_top_callout",
+            Self::FloatingGlass => "settings.accounts_hover_floating_glass",
+            Self::RichSplit => "settings.accounts_hover_rich_split",
+        }
+    }
+}
+
 /// Power-user overrides for `nsh-ui` `theme.json` tokens and main navigation sidebar geometry.
 ///
 /// Every `Option<T>` field defaults to `None`, inheriting the active [`UiStyle`] and color theme
@@ -1540,30 +1767,30 @@ impl UiMenuAccent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedThemeOverrides {
-    /// Expanded left navigation sidebar width in logical pixels (`180..=320`, default `244`).
-    pub sidebar_width_px: Option<u16>,
+    /// Expanded left navigation sidebar width in logical pixels (`180..=320`, default `256`).
+    pub sidebar_width_px: Option<DecimalNumber>,
     /// Vertical gap between rows inside the navigation sidebar in logical pixels (`0..=16`, default `4`).
-    pub sidebar_item_gap_px: Option<u16>,
+    pub sidebar_item_gap_px: Option<DecimalNumber>,
     /// Vertical gap between sidebar groups in logical pixels (`4..=28`, default `12`).
-    pub sidebar_section_gap_px: Option<u16>,
+    pub sidebar_section_gap_px: Option<DecimalNumber>,
     /// Vertical inner padding of each sidebar navigation row in logical pixels (`2..=14`, default `6`).
-    pub sidebar_row_pad_y_px: Option<u16>,
+    pub sidebar_row_pad_y_px: Option<DecimalNumber>,
     /// Horizontal gap between a sidebar row's icon and its text label in logical pixels (`4..=20`, default `10`).
-    pub sidebar_icon_gap_px: Option<u16>,
-    /// Base `nsh-ui` spacing seed (`spacing`, `2..=6` px).
-    pub spacing_px: Option<u16>,
-    /// Card inner padding (`card-padding`, `8..=28` px).
-    pub card_padding_px: Option<u16>,
+    pub sidebar_icon_gap_px: Option<DecimalNumber>,
+    /// Base `nsh-ui` spacing seed (`spacing`, `2..=8` px).
+    pub spacing_px: Option<DecimalNumber>,
+    /// Card inner padding (`card-padding`, `6..=32` px).
+    pub card_padding_px: Option<DecimalNumber>,
     /// Vertical gap between elements inside a card (`card-gap`, `2..=24` px).
-    pub card_gap_px: Option<u16>,
-    /// Dialog inner padding (`dialog-padding`, `16..=36` px).
-    pub dialog_padding_px: Option<u16>,
-    /// Floating menu padding (`menu-padding`, `2..=12` px).
-    pub menu_padding_px: Option<u16>,
-    /// Medium button horizontal padding (`button-padding-x-md`, `8..=24` px).
-    pub button_padding_x_px: Option<u16>,
+    pub card_gap_px: Option<DecimalNumber>,
+    /// Dialog inner padding (`dialog-padding`, `12..=40` px).
+    pub dialog_padding_px: Option<DecimalNumber>,
+    /// Floating menu padding (`menu-padding`, `2..=14` px).
+    pub menu_padding_px: Option<DecimalNumber>,
+    /// Medium button horizontal padding (`button-padding-x-md`, `8..=28` px).
+    pub button_padding_x_px: Option<DecimalNumber>,
     /// Tabs list track padding (`tabs-list-padding`, `0..=8` px).
-    pub tabs_list_padding_px: Option<u16>,
+    pub tabs_list_padding_px: Option<DecimalNumber>,
     /// Hairline border width stored in tenths of a pixel (`border-width`, e.g. `10` = `1px`, `15` = `1.5px`).
     pub border_width_tenths: Option<u8>,
     /// Card elevation shadow level (`card-shadow`, `0..=4`).
@@ -1575,23 +1802,23 @@ pub struct AdvancedThemeOverrides {
     /// Optional card border override (`false` = borderless `transparent`, `true` = `var(--border)`).
     pub card_border_visible: Option<bool>,
     /// Keyboard focus ring width (`ring-width`, `1..=4` px).
-    pub ring_width_px: Option<u8>,
+    pub ring_width_px: Option<DecimalNumber>,
     /// Vector icon stroke width in hundredths (`icon-stroke-width`, e.g. `150` = `1.5`).
     pub icon_stroke_hundredths: Option<u16>,
-    /// Base control text size (`text-control`, `12..=16` px).
-    pub text_control_px: Option<u16>,
-    /// Card title font size (`card-title-font-size`, `14..=24` px).
-    pub card_title_font_size_px: Option<u16>,
-    /// Dialog title font size (`dialog-title-font-size`, `16..=28` px).
-    pub dialog_title_font_size_px: Option<u16>,
-    /// Button label font weight (`button-font-weight`, `400`, `500`, or `600`).
+    /// Base control text size (`text-control`, `11..=18` px).
+    pub text_control_px: Option<DecimalNumber>,
+    /// Card title font size (`card-title-font-size`, `13..=28` px).
+    pub card_title_font_size_px: Option<DecimalNumber>,
+    /// Dialog title font size (`dialog-title-font-size`, `14..=30` px).
+    pub dialog_title_font_size_px: Option<DecimalNumber>,
+    /// Button label font weight (`button-font-weight`, `300..=700`).
     pub button_font_weight: Option<u16>,
-    /// Base transition duration in milliseconds (`duration`, `0..=300`).
-    pub duration_ms: Option<u16>,
+    /// Base transition duration in milliseconds (`duration`, `0..=500`).
+    pub duration_ms: Option<DecimalNumber>,
     /// Active press scale in hundredths (`scale-active`, e.g. `100` = `1`, `97` = `0.97`).
     pub scale_active_hundredths: Option<u16>,
-    /// Tooltip hover delay in milliseconds (`tooltip-delay`, `0..=600`).
-    pub tooltip_delay_ms: Option<u16>,
+    /// Tooltip hover delay in milliseconds (`tooltip-delay`, `0..=1000`).
+    pub tooltip_delay_ms: Option<DecimalNumber>,
     /// Whether menu items show leading icons (`menu-item-icon-visible`).
     pub menu_item_icon_visible: Option<bool>,
     /// Whether menus draw separators between groups (`menu-group-separator-visible`).
@@ -1647,34 +1874,44 @@ impl AdvancedThemeOverrides {
             && self.toast_placement.is_none()
     }
 
-    /// Effective expanded sidebar width in logical points (`180.0..=320.0`, default `244.0`).
+    /// Effective expanded sidebar width in logical points (`180.0..=320.0`, default `256.0`).
     #[must_use]
     pub fn effective_sidebar_width(&self) -> f32 {
-        f32::from(self.sidebar_width_px.unwrap_or(244).clamp(180, 320))
+        self.sidebar_width_px
+            .map_or(256.0, DecimalNumber::as_f32)
+            .clamp(180.0, 320.0)
     }
 
     /// Effective vertical gap between sidebar navigation rows (`0.0..=16.0`, default `4.0`).
     #[must_use]
     pub fn effective_sidebar_item_gap(&self) -> f32 {
-        f32::from(self.sidebar_item_gap_px.unwrap_or(4).clamp(0, 16))
+        self.sidebar_item_gap_px
+            .map_or(4.0, DecimalNumber::as_f32)
+            .clamp(0.0, 16.0)
     }
 
     /// Effective vertical gap between sidebar groups (`4.0..=28.0`, default `12.0`).
     #[must_use]
     pub fn effective_sidebar_section_gap(&self) -> f32 {
-        f32::from(self.sidebar_section_gap_px.unwrap_or(12).clamp(4, 28))
+        self.sidebar_section_gap_px
+            .map_or(12.0, DecimalNumber::as_f32)
+            .clamp(4.0, 28.0)
     }
 
     /// Effective vertical padding inside each sidebar row (`2.0..=14.0`, default `6.0`).
     #[must_use]
     pub fn effective_sidebar_row_pad_y(&self) -> f32 {
-        f32::from(self.sidebar_row_pad_y_px.unwrap_or(6).clamp(2, 14))
+        self.sidebar_row_pad_y_px
+            .map_or(6.0, DecimalNumber::as_f32)
+            .clamp(2.0, 14.0)
     }
 
     /// Effective horizontal gap between sidebar icon and text label (`4.0..=20.0`, default `10.0`).
     #[must_use]
     pub fn effective_sidebar_icon_gap(&self) -> f32 {
-        f32::from(self.sidebar_icon_gap_px.unwrap_or(10).clamp(4, 20))
+        self.sidebar_icon_gap_px
+            .map_or(10.0, DecimalNumber::as_f32)
+            .clamp(4.0, 20.0)
     }
 }
 

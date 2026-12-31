@@ -20,8 +20,8 @@ use crate::find_in_message::DraggedThreadsPayload;
 use crate::state::{AppStore, ListDensity, ThreadRow};
 use crate::theme::vip;
 use crate::ui::{
-    ButtonVariant, ControlSize, UiIcon, icon, provider_logo, sidebar_color_adaptive,
-    ui_avatar_tinted, ui_button, ui_context_menu, ui_empty_state, ui_icon_button_sized,
+    ButtonVariant, ControlSize, UiIcon, icon, provider_logo_clipped, sidebar_color_adaptive,
+    ui_avatar_tinted_rounded, ui_button, ui_context_menu, ui_empty_state, ui_icon_button_sized,
     ui_menu_item, ui_menu_separator, ui_submenu, ui_tooltip, with_row_motion,
 };
 
@@ -44,6 +44,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
     });
 
     let is_compact = computed(move || store.list_density.get() == ListDensity::Compact);
+    let is_unified = computed(move || store.active_account_id.with(Option::is_none));
     // Single list-level hovered thread tracker (zero per-row signals inside recycled cells).
     let hovered_thread_id: Signal<Option<ecclesiamail_core::ThreadId>> = signal(None);
 
@@ -152,93 +153,216 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         })
                         .w_full()
                         .min_w(px(0.0))
-                        .flex_row()
-                        .items_start()
-                        .gap_3()
-                        .ps(px(14.0))
-                        .pe(px(14.0))
-                        .py_3()
-                        .style_when(is_compact, |s| s.py_2().gap_2p5())
+                        .flex_col()
+                        .gap(px(4.0))
+                        .ps(px(10.0))
+                        .pe(px(10.0))
+                        .py(px(8.0))
+                        .style_when(is_compact, |s| s.py(px(6.0)).gap(px(2.0)))
                         .active(|s| s.bg(move || theme().accent.opacity(0.85)))
                         .focus_visible(|s| {
                             s.outline(px(2.0)).outline_color(move || theme().ring)
                         })
-                        // Prominent circular sender avatar rail on the left (upgraded to verified
-                        // DMARC-gated BIMI SVG logo when present).
+                        // Locked 2-line header row: 40px sender avatar (with top-left unread dot
+                        // and 18px / 1.3px receiving-account badge in Unified Inbox) paired with
+                        // Sender + AM/PM timestamp (Line 1) and Subject (Line 2).
                         .child(
                             view()
-                                .pt_0p5()
-                                .flex_shrink(0.0)
-                                .child(dynamic(move || {
-                                    let avatar_sz = if is_compact.get() { 32.0 } else { 38.0 };
-                                    if let Some(badge) = row.with(|r| {
-                                        r.as_ref()
-                                            .and_then(|item| store.bimi_badge_for_thread(&item.thread_id))
-                                    }) {
-                                        let uri = badge.to_data_uri();
-                                        return image(ImageSrc::from(SharedString::from(uri)))
-                                            .w(px(avatar_sz))
-                                            .h(px(avatar_sz))
-                                            .rounded_full()
-                                            .object_fit(ResizeMode::Cover)
-                                            .accessibility_elements_hidden(true)
-                                            .into_element();
-                                    }
-                                    ui_avatar_tinted(
-                                        move || {
-                                            row.with(|r| {
-                                                r.as_ref()
-                                                    .map(|item| initials_for(&item.sender_name))
-                                                    .unwrap_or_else(|| SharedString::from("E"))
-                                            })
-                                        },
-                                        move || row.with(|r| r.as_ref().map_or(0, |i| i.avatar_seed)),
-                                        avatar_sz,
-                                    )
-                                    .into_element()
-                                })),
-                        )
-                        // Aligned 3-line stack: Sender+Star+Time / Subject / Snippet+FolderPill.
-                        .child(
-                            view()
-                                .flex_1()
+                                .w_full()
                                 .min_w(px(0.0))
-                                .gap_1()
-                                .style_when(is_compact, |s| s.gap_0p5())
-                                .child(thread_row_line1(
-                                    row,
-                                    is_selected,
-                                    is_unread,
-                                    is_compact,
-                                    show_quick_actions,
-                                ))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
                                 .child(
-                                    text(move || {
-                                        row.with(|r| {
-                                            r.as_ref()
-                                                .map(|item| item.subject.clone())
-                                                .unwrap_or_default()
-                                        })
-                                    })
-                                    .number_of_lines(1)
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .style_when(is_unread, |s| s.font_weight(FontWeight::BOLD))
-                                    .text_color(move || {
-                                        if is_selected.get() {
-                                            theme().accent_foreground
-                                        } else if is_unread.get() {
-                                            theme().foreground
-                                        } else {
-                                            theme().foreground.opacity(0.84)
-                                        }
-                                    }),
+                                    view()
+                                        .relative()
+                                        .w(move || px(if is_compact.get() { 34.0 } else { 40.0 }))
+                                        .h(move || px(if is_compact.get() { 34.0 } else { 40.0 }))
+                                        .flex_shrink(0.0)
+                                        .child(dynamic(move || {
+                                            let avatar_sz =
+                                                if is_compact.get() { 34.0 } else { 40.0 };
+                                            let radius = if is_compact.get() { 8.5 } else { 10.0 };
+                                            if let Some(badge) = row.with(|r| {
+                                                r.as_ref().and_then(|item| {
+                                                    store.bimi_badge_for_thread(&item.thread_id)
+                                                })
+                                            }) {
+                                                let uri = badge.to_data_uri();
+                                                return image(ImageSrc::from(SharedString::from(
+                                                    uri,
+                                                )))
+                                                .w(px(avatar_sz))
+                                                .h(px(avatar_sz))
+                                                .rounded(px(radius))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .object_fit(ResizeMode::Cover)
+                                                .accessibility_elements_hidden(true)
+                                                .into_element();
+                                            }
+                                            ui_avatar_tinted_rounded(
+                                                move || {
+                                                    row.with(|r| {
+                                                        r.as_ref()
+                                                            .map(|item| {
+                                                                initials_for(&item.sender_name)
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                SharedString::from("E")
+                                                            })
+                                                    })
+                                                },
+                                                move || {
+                                                    row.with(|r| {
+                                                        r.as_ref().map_or(0, |i| i.avatar_seed)
+                                                    })
+                                                },
+                                                avatar_sz,
+                                                radius,
+                                            )
+                                            .into_element()
+                                        }))
+                                        // Top-left unread dot inset cleanly over the sender avatar.
+                                        .child(when(is_unread, move || {
+                                            view()
+                                                .absolute()
+                                                .top(px(-2.0))
+                                                .start(px(-2.0))
+                                                .w(px(9.0))
+                                                .h(px(9.0))
+                                                .rounded_full()
+                                                .bg(move || theme().primary)
+                                                .border(px(2.0))
+                                                .border_color(move || {
+                                                    if is_selected.get() {
+                                                        theme().accent
+                                                    } else {
+                                                        theme().card
+                                                    }
+                                                })
+                                                .accessibility_elements_hidden(true)
+                                        }))
+                                        // Bottom-right receiving-account provider badge (Unified
+                                        // Inbox only: 18px box with 1.3px inset ring).
+                                        .child(when(
+                                            move || {
+                                                is_unified.get()
+                                                    && row.with(|r| {
+                                                        r.as_ref().is_some_and(|item| {
+                                                            item.provider_brand
+                                                                != ProviderBrand::LocalVault
+                                                        })
+                                                    })
+                                            },
+                                            move || {
+                                                view()
+                                                    .test_id("row-unified-account-badge")
+                                                    .absolute()
+                                                    .bottom(px(-3.0))
+                                                    .end(px(-3.0))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(5.2))
+                                                    .border_curve(BorderCurve::Continuous)
+                                                    .border(px(1.3))
+                                                    .border_color(move || {
+                                                        if is_selected.get() {
+                                                            theme().accent
+                                                        } else {
+                                                            theme().card
+                                                        }
+                                                    })
+                                                    .bg(move || {
+                                                        if is_selected.get() {
+                                                            theme().accent
+                                                        } else {
+                                                            theme().card
+                                                        }
+                                                    })
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .tooltip(ui_tooltip(move || {
+                                                        row.with(|r| {
+                                                            r.as_ref()
+                                                                .map(|item| {
+                                                                    if item.account_email.is_empty()
+                                                                    {
+                                                                        SharedString::from(
+                                                                            item.provider_brand
+                                                                                .display_name(),
+                                                                        )
+                                                                    } else {
+                                                                        item.account_email.clone()
+                                                                    }
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }))
+                                                    .child(dynamic(move || {
+                                                        let brand = row.with(|r| {
+                                                            r.as_ref().map_or(
+                                                                ProviderBrand::LocalVault,
+                                                                |i| i.provider_brand,
+                                                            )
+                                                        });
+                                                        provider_logo_clipped(brand, 15.4, 3.9)
+                                                            .into_element()
+                                                    }))
+                                            },
+                                        )),
                                 )
-                                .child(when(
-                                    move || !is_compact.get(),
-                                    move || thread_row_line3(store, row, show_quick_actions),
-                                )),
-                        ),
+                                // Locked 2-line header stack: Line 1 (Sender + AM/PM) and Line 2
+                                // (truncated Subject).
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .min_h(move || {
+                                            px(if is_compact.get() { 34.0 } else { 40.0 })
+                                        })
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(2.0))
+                                        .child(thread_row_line1(
+                                            row,
+                                            is_selected,
+                                            is_unread,
+                                            is_compact,
+                                            show_quick_actions,
+                                        ))
+                                        .child(
+                                            text(move || {
+                                                row.with(|r| {
+                                                    r.as_ref()
+                                                        .map(|item| item.subject.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                            .number_of_lines(1)
+                                            .text_sm()
+                                            .line_height(px(18.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .style_when(is_unread, |s| {
+                                                s.font_weight(FontWeight::BOLD)
+                                            })
+                                            .text_color(move || {
+                                                if is_selected.get() {
+                                                    theme().accent_foreground
+                                                } else if is_unread.get() {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().foreground.opacity(0.84)
+                                                }
+                                            }),
+                                        ),
+                                ),
+                        )
+                        // Full-width Line 3 preview snippet + label/folder pill cleanly separated
+                        // by 4px below the 2-line header.
+                        .child(when(
+                            move || !is_compact.get(),
+                            move || thread_row_line3(store, row, show_quick_actions),
+                        )),
                 ))
                 // Quick row actions anchored cleanly in the Line 3 pill slot (or Line 1 timestamp
                 // slot in Compact density) as a non-nested sibling so subjects never clip.
@@ -458,7 +582,8 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 ))
                 .child(ui_menu_item(
                     move || {
-                        let currently_focused = row.with(|r| r.as_ref().is_some_and(|i| i.is_focused));
+                        let currently_focused =
+                            row.with(|r| r.as_ref().is_some_and(|i| i.is_focused));
                         SharedString::from(if currently_focused {
                             t!("triage.move_to_other")
                         } else {
@@ -539,7 +664,11 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                             None,
                             move || {
                                 if let Some(item) = row.get_untracked() {
-                                    store.sweep_sender(&item.sender_email, MailboxRole::Trash, true);
+                                    store.sweep_sender(
+                                        &item.sender_email,
+                                        MailboxRole::Trash,
+                                        true,
+                                    );
                                 }
                             },
                         )),
@@ -601,7 +730,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     })
-    .estimated_item_size(px(86.0))
+    .estimated_item_size(px(90.0))
     .empty(
         when(
             move || {
@@ -681,6 +810,7 @@ fn thread_row_line1(
                     .min_w(px(0.0))
                     .number_of_lines(1)
                     .text_sm()
+                    .line_height(px(18.0))
                     .font_weight(FontWeight::NORMAL)
                     .style_when(is_unread, |s| s.font_weight(FontWeight::BOLD))
                     .text_color(move || {
@@ -693,55 +823,20 @@ fn thread_row_line1(
                         }
                     }),
                 )
-                // Authentic provider brand origin badge for connected external accounts.
-                .child(when(
-                    move || {
-                        row.with(|r| {
-                            r.as_ref()
-                                .is_some_and(|item| item.provider_brand != ProviderBrand::LocalVault)
-                        })
-                    },
-                    move || {
-                        view()
-                            .flex_shrink(0.0)
-                            .tooltip(ui_tooltip(move || {
-                                row.with(|r| {
-                                    r.as_ref()
-                                        .map(|item| {
-                                            if item.account_email.is_empty() {
-                                                SharedString::from(
-                                                    item.provider_brand.display_name(),
-                                                )
-                                            } else {
-                                                item.account_email.clone()
-                                            }
-                                        })
-                                        .unwrap_or_default()
-                                })
-                            }))
-                            .child(dynamic(move || {
-                                let brand = row.with(|r| {
-                                    r.as_ref()
-                                        .map_or(ProviderBrand::LocalVault, |i| i.provider_brand)
-                                });
-                                provider_logo(brand, 14.0).into_element()
-                            }))
-                    },
-                ))
                 // Pinned badge (Outlook-style Pin to Top).
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.is_pinned)),
-                    move || icon(UiIcon::Pin, 18.0, move || theme().primary),
+                    move || icon(UiIcon::Pin, 16.0, move || theme().primary),
                 ))
                 // Important badge (Gmail-style Important marker).
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)),
-                    move || icon(UiIcon::Bookmark, 18.0, vip),
+                    move || icon(UiIcon::Bookmark, 16.0, vip),
                 ))
                 // Gold star inline right next to sender name when starred.
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)),
-                    move || icon(UiIcon::StarFilled, 20.0, vip),
+                    move || icon(UiIcon::StarFilled, 17.0, vip),
                 ))
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.message_count > 1)),
@@ -762,7 +857,7 @@ fn thread_row_line1(
                 ))
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
-                    move || icon(UiIcon::Paperclip, 19.0, move || theme().muted_foreground),
+                    move || icon(UiIcon::Paperclip, 16.0, move || theme().muted_foreground),
                 )),
         )
         .child(when(
@@ -776,6 +871,7 @@ fn thread_row_line1(
                     })
                 })
                 .flex_shrink(0.0)
+                .whitespace_nowrap()
                 .text_xs()
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground)
