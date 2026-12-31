@@ -47,12 +47,15 @@ jobs:
           ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_ID: ${{ secrets.ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_ID }}
           ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_SECRET: ${{ secrets.ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_SECRET }}
         run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
+      - run: cargo test --release --locked -p ecclesiamail-crypto --lib
+      - run: cargo test --release --locked -p ecclesiamail-protocols --lib
       - run: cargo test --release --locked -p ecclesiamail-protocols --test discovery_and_adapters
+      - run: cargo test --release --locked -p ecclesiamail-protocols --test proton_bridgeless
       - run: cargo test --release --locked -p ecclesiamail-store --lib
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
-      - run: cargo test --release --locked -p ecclesiamail-app --lib -- updater::tests cli_ipc::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib -- updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests
       - name: Build and verify Windows MSI
         shell: pwsh
         run: |

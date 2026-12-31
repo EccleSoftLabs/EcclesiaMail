@@ -16,7 +16,7 @@ use ecclesiamail_core::{
 };
 use ecclesiamail_protocols::aster_direct::{
     ASTER_BRIDGE_DEFAULT_IMAP_PORT, ASTER_BRIDGE_DEFAULT_JMAP_PORT, ASTER_BRIDGE_DEFAULT_SMTP_PORT,
-    AsterDirectAdapter, AsterDirectConfig, DEFAULT_ASTER_API_BASE,
+    AsterDeviceIdentity, AsterDirectAdapter, AsterDirectConfig, DEFAULT_ASTER_API_BASE,
 };
 use ecclesiamail_protocols::discovery::{
     DiscoveredAccountConfig, DiscoveredTransport, IspdbKind, TlsMode,
@@ -223,6 +223,9 @@ pub struct AccountConnectionProfile {
     /// Cached Proton Direct session obtained via SRP-6a.
     #[serde(default)]
     pub proton_session: Option<StoredProtonSession>,
+    /// Paired post-quantum Aster Mail Direct device identity (`Ed25519 + ML-KEM-768 + X25519`).
+    #[serde(default)]
+    pub aster_device_identity: Option<AsterDeviceIdentity>,
     /// Direct vs official localhost desktop bridge transport (`127.0.0.1`) for Proton / Aster.
     #[serde(default)]
     pub bridge_mode: BridgeTransportMode,
@@ -303,6 +306,8 @@ pub struct ManualServerOverrides {
     pub otp_delivery_mode: OtpDeliveryMode,
     /// Optional custom HTTPS API root URL (e.g., self-hosted Aster Mail instance).
     pub api_base_url: Option<String>,
+    /// Optional paired post-quantum Aster Mail Direct device identity.
+    pub aster_device_identity: Option<AsterDeviceIdentity>,
 }
 
 impl AccountConnectionProfile {
@@ -362,6 +367,7 @@ impl AccountConnectionProfile {
                 .map(str::to_owned),
             oauth_tokens: overrides.oauth_tokens.clone(),
             proton_session: None,
+            aster_device_identity: overrides.aster_device_identity.clone(),
             bridge_mode: overrides.bridge_mode,
             bridge_tls_sha256: overrides
                 .bridge_tls_sha256
@@ -909,6 +915,11 @@ fn provider_auth_hint(profile: &AccountConnectionProfile) -> Option<&'static str
             "Tip: iCloud Mail requires an Apple app-specific password generated at account.apple.com.",
         );
     }
+    if domain == "ethermail.io" {
+        return Some(
+            "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, and enter your custom IMAP password with your full 0x...@ethermail.io address.",
+        );
+    }
     None
 }
 
@@ -974,6 +985,8 @@ pub struct SyncAccountOutcome {
     pub discovered_folders: Vec<String>,
     /// Refreshed Proton session tokens to persist when SRP login or refresh ran.
     pub updated_proton_session: Option<StoredProtonSession>,
+    /// Refreshed Aster Mail Direct device identity tokens to persist when device login ran.
+    pub updated_aster_device_identity: Option<AsterDeviceIdentity>,
     /// Silently renewed OAuth2 token bundle to persist when refresh succeeded.
     pub updated_oauth_tokens: Option<OAuthTokenSet>,
     /// Updated POP3 `UIDL` ledger recording only messages actually downloaded in this pass.
@@ -1047,7 +1060,7 @@ fn plain_proton_error(err: &ProtonError) -> String {
                 .to_owned()
         }
         ProtonError::KeyringLocked(detail) => format!(
-            "Proton direct mailbox decryption key is locked ({detail}). Switch this account to Proton Mail Bridge (127.0.0.1:1143) for full decrypted IMAP/SMTP mail."
+            "Could not unlock your Proton Mail OpenPGP mailbox key ({detail}). Check your Proton password (or switch to Proton Mail Bridge if you use Two-Password Mode)."
         ),
         ProtonError::AuthenticationFailed(_) | ProtonError::ServerProofMismatch => {
             let suffix = match err {
@@ -1343,6 +1356,17 @@ fn build_jmap_adapter(
 fn build_aster_direct_adapter(
     profile: &AccountConnectionProfile,
 ) -> Result<AsterDirectAdapter, String> {
+    if let Some(ref device_id) = profile.aster_device_identity
+        && device_id.is_paired()
+    {
+        let cfg = AsterDirectConfig::new_with_device(
+            profile.effective_username(),
+            device_id.clone(),
+            profile.api_base_url.as_deref(),
+        )
+        .map_err(|e| plain_protocol_error(&e))?;
+        return AsterDirectAdapter::new(cfg).map_err(|e| plain_protocol_error(&e));
+    }
     let secret = profile.effective_login_secret();
     let cfg = AsterDirectConfig::new(
         profile.effective_username(),
@@ -1468,8 +1492,15 @@ async fn sync_proton_direct_with_refresh(
     let (session, mut new_stored) = resolve_proton_session(profile).await?;
     let cfg = ProtonDirectConfig::new(session.clone(), profile.api_base_url.as_deref(), None)
         .map_err(|e| plain_proton_error(&e))?;
-    let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
-    match sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await {
+    let mut adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+    let unlock_res = adapter
+        .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+        .await;
+    let first_attempt = match unlock_res {
+        Ok(_) => sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await,
+        Err(err) => Err(plain_proton_error(&err)),
+    };
+    match first_attempt {
         Ok(batch) => Ok((batch, new_stored)),
         Err(first_err) if profile.proton_session.is_some() && !session.refresh_token.is_empty() => {
             // Attempt one seamless token refresh via POST /auth/v4/refresh before surfacing auth failure.
@@ -1483,8 +1514,12 @@ async fn sync_proton_direct_with_refresh(
             let retry_cfg =
                 ProtonDirectConfig::new(refreshed, profile.api_base_url.as_deref(), None)
                     .map_err(|e| plain_proton_error(&e))?;
-            let retry_adapter =
+            let mut retry_adapter =
                 ProtonDirectAdapter::new(retry_cfg).map_err(|e| plain_proton_error(&e))?;
+            retry_adapter
+                .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                .await
+                .map_err(|e| plain_proton_error(&e))?;
             let batch =
                 sync_via_provider(&retry_adapter, account_id, cursors, max_messages, 8).await?;
             Ok((batch, new_stored))
@@ -1510,6 +1545,7 @@ pub async fn sync_account_live(
     let updated_oauth_tokens =
         ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
     let mut updated_proton_session = None;
+    let mut updated_aster_device_identity = None;
     let mut updated_pop3_ledger = None;
     let batch = match account.provider {
         ProviderKind::LocalOnly => ProviderSyncBatch {
@@ -1652,6 +1688,13 @@ pub async fn sync_account_live(
                 }
                 BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
                     let adapter = build_aster_direct_adapter(&effective_profile)?;
+                    if adapter.has_paired_device() {
+                        let refreshed = adapter
+                            .login_device_live()
+                            .await
+                            .map_err(|e| plain_protocol_error(&e))?;
+                        updated_aster_device_identity = Some(refreshed);
+                    }
                     sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
                 }
             }
@@ -1675,6 +1718,7 @@ pub async fn sync_account_live(
         vanished_ids: batch.vanished_ids,
         discovered_folders: batch.discovered_folders,
         updated_proton_session,
+        updated_aster_device_identity,
         updated_oauth_tokens,
         updated_pop3_ledger,
     })
@@ -1784,6 +1828,12 @@ pub async fn push_remote_mutation_live(
                 }
                 BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
                     let adapter = build_aster_direct_adapter(&effective_profile)?;
+                    if adapter.has_paired_device() {
+                        let _ = adapter
+                            .login_device_live()
+                            .await
+                            .map_err(|e| plain_protocol_error(&e))?;
+                    }
                     push_mutation_to_provider(&adapter, mutation).await?;
                 }
             }
@@ -1967,7 +2017,12 @@ pub async fn send_message_live(
                 let (session, _) = resolve_proton_session(profile).await?;
                 let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
                     .map_err(|e| plain_proton_error(&e))?;
-                let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+                let mut adapter =
+                    ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+                adapter
+                    .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                    .await
+                    .map_err(|e| plain_proton_error(&e))?;
                 adapter
                     .send_message(outbound)
                     .await
@@ -1994,6 +2049,12 @@ pub async fn send_message_live(
             }
             BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
                 let adapter = build_aster_direct_adapter(profile)?;
+                if adapter.has_paired_device() {
+                    let _ = adapter
+                        .login_device_live()
+                        .await
+                        .map_err(|e| plain_protocol_error(&e))?;
+                }
                 adapter
                     .send_message(outbound)
                     .await

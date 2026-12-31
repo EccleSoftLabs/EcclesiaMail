@@ -1179,6 +1179,35 @@ pub fn hash_password_v4(password: &[u8], raw_salt: &[u8]) -> ProtonResult<Zeroiz
     )))
 }
 
+/// Derives the exact 31-byte ASCII salted key passphrase (`SaltForKey`) used to unlock Proton
+/// OpenPGP User Keys from `GET /core/v4/keys/salts`.
+///
+/// Matches `ProtonMail/go-proton-api` (`salt_types.go`) and `ProtonMail/go-srp` (`hash.go`):
+/// Base64-decodes the 16-byte `KeySalt` directly (without the SRP `"proton"` suffix), executes
+/// OpenBSD Eksblowfish bcrypt at cost 10, and returns the 31-character custom-base64 hash suffix.
+///
+/// # Errors
+/// Returns [`ProtonError::Srp`] if `key_salt_b64` is invalid Base64 or not 16 bytes.
+pub fn derive_proton_salted_key_passphrase(
+    password: &[u8],
+    key_salt_b64: &str,
+) -> ProtonResult<Zeroizing<Vec<u8>>> {
+    let raw_salt = STANDARD
+        .decode(key_salt_b64.trim().as_bytes())
+        .map_err(|err| ProtonError::Srp(format!("invalid Proton KeySalt base64: {err}")))?;
+    if raw_salt.len() != 16 {
+        return Err(ProtonError::Srp(format!(
+            "Proton KeySalt must decode to 16 bytes, got {} bytes",
+            raw_salt.len()
+        )));
+    }
+    let mut salt16 = [0u8; 16];
+    salt16.copy_from_slice(&raw_salt);
+    let hash_bytes = eksblowfish_bcrypt(10, &salt16, password);
+    let suffix = bcrypt_base64_encode(&hash_bytes[..23]);
+    Ok(Zeroizing::new(suffix.into_bytes()))
+}
+
 /// Derives the 2048-bit SRP secret scalar `x` from `password`, base64 `salt_b64`, and `modulus_le`.
 ///
 /// # Errors

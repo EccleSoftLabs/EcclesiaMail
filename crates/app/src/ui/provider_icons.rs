@@ -54,6 +54,9 @@ fn provider_svg_markup(brand: ProviderBrand) -> String {
         // Aster Mail iconic crisp geometric blue M-wing / star mark
         ProviderBrand::Aster => r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><defs><linearGradient id="am" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#3B82F6"/><stop offset="100%" stop-color="#1D4ED8"/></linearGradient></defs><rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="url(#am)"/><path fill="#FFFFFF" d="M5.2 7.2c0-.7.82-1.12 1.38-.7L12 10.6l5.42-4.1c.56-.42 1.38 0 1.38.7v9.6c0 .66-.54 1.2-1.2 1.2H15.4v-6.1L12 14.5l-3.4-2.6V18H6.4c-.66 0-1.2-.54-1.2-1.2V7.2z"/><circle cx="12" cy="6.2" r="1.35" fill="#93C5FD"/></svg>"##.to_owned(),
 
+        // Official EtherMail geometric violet hexagon + vibrant electric-blue E emblem (ethermail.io)
+        ProviderBrand::EtherMail => r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5.5" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.9"/><g transform="translate(3.0 4.1) scale(0.123)"><path fill="#9D8CF6" d="M-0.35 64.15L36.40 127.76H109.88L146.63 64.11L109.66 0.24H36.17L-0.35 64.15ZM98.81 19.07L124.94 64.15L98.99 109.01H47.29L21.45 64.15L47.01 19.07H98.81Z"/><path fill="#1C64F2" d="M33.03 63.75L52.21 96.96H94.00L103.95 79.72L61.26 79.68L57.06 72.39H108.18L113.18 63.75L108.18 55.09H57.06L61.26 47.80H103.96L94.02 30.57H52.18L33.03 63.75Z"/></g></svg>"##.to_owned(),
+
         // Tuta signature deep crimson stylized wing/envelope emblem
         ProviderBrand::Tuta => wrapped_badge(
             "#B91C1C",

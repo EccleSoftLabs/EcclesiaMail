@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod keyring;
 pub mod mail_api;
+pub mod openpgp_keyring;
 pub mod srp;
 
 use thiserror::Error;
@@ -17,10 +18,11 @@ use thiserror::Error;
 /// Default Proton Mail API root URL.
 pub const DEFAULT_PROTON_API_BASE: &str = "https://mail-api.proton.me";
 
-/// Honest client application version header sent on every Proton API request.
+/// Official Proton API third-party `x-pm-appversion` identifier matching `ProtonMail/go-proton-api`.
 ///
-/// EcclesiaMail NEVER spoofs `web-mail` headers or bypasses account entitlements.
-pub const PROTON_APP_VERSION: &str = "ecclesiamail-desktop@0.5.0";
+/// EcclesiaMail NEVER spoofs `web-mail` headers or bypasses account entitlements; `"Other"` is
+/// Proton's own documented platform identifier for independent API clients (resolving error 2064).
+pub const PROTON_APP_VERSION: &str = "Other";
 
 /// Proton API error code indicating interactive Human Verification is required.
 pub const PROTON_CODE_HUMAN_VERIFICATION: u32 = 9001;
@@ -105,10 +107,16 @@ pub use keyring::{
     UserKeyRecord, seal_address_key_for_user, seal_user_key_record,
 };
 pub use mail_api::{ProtonDirectAdapter, ProtonDirectConfig, ProtonEventBatch};
+pub use openpgp_keyring::{
+    ProtonApiAddress, ProtonApiKey, ProtonApiKeySalt, ProtonOpenPgpKeyring,
+    ProtonRecipientKeyLookup, UnlockedProtonAddress, assemble_proton_rfc5322,
+    parse_proton_addresses_response, parse_proton_key_salts_response,
+    parse_proton_recipient_keys_response, parse_proton_user_keys_response,
+};
 pub use srp::{
     PinnedModulusKey, SrpProofs, SrpVerifier, build_clearsigned_modulus_ed25519,
     compute_srp_proofs, compute_srp_proofs_with_keys, compute_srp_verifier,
-    compute_srp_verifier_with_keys, extract_and_verify_modulus,
-    extract_and_verify_modulus_with_keys, is_probable_safe_prime_2048, openpgp_crc24,
-    rfc5054_2048_safe_prime_le, verify_server_proof,
+    compute_srp_verifier_with_keys, derive_proton_salted_key_passphrase,
+    extract_and_verify_modulus, extract_and_verify_modulus_with_keys, is_probable_safe_prime_2048,
+    openpgp_crc24, rfc5054_2048_safe_prime_le, verify_server_proof,
 };

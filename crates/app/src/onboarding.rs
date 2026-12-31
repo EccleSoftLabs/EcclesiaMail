@@ -12,7 +12,8 @@ use ecclesiamail_core::{
 };
 use ecclesiamail_protocols::aster_direct::{
     ASTER_BRIDGE_DEFAULT_IMAP_PORT, ASTER_BRIDGE_DEFAULT_JMAP_PORT, ASTER_BRIDGE_DEFAULT_SMTP_PORT,
-    ASTER_LINK_DEVICE_URL, DEFAULT_ASTER_API_BASE, build_aster_device_pairing,
+    ASTER_LINK_DEVICE_URL, AsterDeviceIdentity, AsterDirectAdapter, AsterDirectConfig,
+    AsterPairingPollStatus, DEFAULT_ASTER_API_BASE, build_aster_device_pairing,
 };
 use ecclesiamail_protocols::discovery::{
     DiscoveredAccountConfig, DiscoveredTransport, DiscoveryOptions, IspdbKind, OAuthClientOverride,
@@ -266,6 +267,7 @@ fn brand_sample_domain(brand: ProviderBrand) -> Option<&'static str> {
         ProviderBrand::Fastmail => Some("fastmail.com"),
         ProviderBrand::Proton => Some("proton.me"),
         ProviderBrand::Aster => Some("astermail.org"),
+        ProviderBrand::EtherMail => Some("ethermail.io"),
         ProviderBrand::Tuta => Some("tuta.com"),
         ProviderBrand::Zoho => Some("zoho.com"),
         ProviderBrand::Aol => Some("aol.com"),
@@ -306,8 +308,9 @@ const fn provider_subtitle(brand: ProviderBrand) -> &'static str {
         ProviderBrand::Yahoo => "IMAP + SMTP, App password or Password + OTP (2FA)",
         ProviderBrand::ICloud => "Apple IMAP + SMTP, App-specific password",
         ProviderBrand::Fastmail => "Native JMAP + CalDAV/CardDAV, Instant Push",
-        ProviderBrand::Proton => "Direct SRP-6a (No Bridge) + Official Proton Bridge",
-        ProviderBrand::Aster => "Direct HTTPS JMAP (No Bridge) + Aster Bridge",
+        ProviderBrand::Proton => "Direct SRP-6a + OpenPGP (No Bridge) or Proton Bridge",
+        ProviderBrand::Aster => "Direct Post-Quantum Device Link (No Bridge) or Aster Bridge",
+        ProviderBrand::EtherMail => "Web3 Email via mail.ethermail.io IMAP/SMTP (Custom Password)",
         ProviderBrand::Tuta => "Encrypted Provider, Local Gateway / Custom IMAP",
         ProviderBrand::Zoho => "IMAP + SMTP + CalDAV/CardDAV, Password + OTP (2FA)",
         ProviderBrand::Aol => "IMAP + SMTP, App password or Password + OTP (2FA)",
@@ -327,6 +330,7 @@ const fn provider_short_tag(brand: ProviderBrand) -> &'static str {
         ProviderBrand::Gmail | ProviderBrand::Outlook | ProviderBrand::Hotmail => "OAuth2 / IMAP",
         ProviderBrand::Proton => "Direct + 2FA",
         ProviderBrand::Aster => "Direct + Bridge",
+        ProviderBrand::EtherMail => "Web3 IMAP",
         ProviderBrand::Fastmail | ProviderBrand::CustomJmap => "JMAP",
         ProviderBrand::Tuta => "Gateway",
         ProviderBrand::Zoho | ProviderBrand::Posteo | ProviderBrand::MailboxOrg => "IMAP / DAV",
@@ -344,7 +348,15 @@ const fn provider_keywords(brand: ProviderBrand) -> &'static [&'static str] {
         ProviderBrand::ICloud => &["apple", "me.com", "mac.com", "icloud.com"],
         ProviderBrand::Fastmail => &["jmap", "fastmail.com"],
         ProviderBrand::Proton => &["protonmail", "pm.me", "bridge", "srp", "2fa"],
-        ProviderBrand::Aster => &["astermail", "bridge", "jmap"],
+        ProviderBrand::Aster => &["astermail", "bridge", "jmap", "device"],
+        ProviderBrand::EtherMail => &[
+            "ethermail",
+            "ethermail.io",
+            "web3",
+            "ethereum",
+            "wallet",
+            "0x",
+        ],
         ProviderBrand::Tuta => &["tutanota", "tuta.com"],
         ProviderBrand::Zoho => &["zoho.com", "zohomail"],
         ProviderBrand::Aol => &["aim", "verizon", "aol.com"],
@@ -371,6 +383,7 @@ fn provider_dropdown_items() -> Vec<SelectItem> {
             &[
                 ProviderBrand::Proton,
                 ProviderBrand::Aster,
+                ProviderBrand::EtherMail,
                 ProviderBrand::Fastmail,
                 ProviderBrand::Posteo,
                 ProviderBrand::MailboxOrg,
@@ -547,7 +560,13 @@ fn onboarding_body(
     let bridge_mode = signal(init_bridge);
     let bridge_tls_sha256_input = signal(init_bridge_sha);
     let aster_api_base_input = signal(init_aster_base);
+    let init_aster_identity = existing_data
+        .as_ref()
+        .and_then(|(_, prof)| prof.aster_device_identity.clone());
+    let aster_device_identity = signal(init_aster_identity);
     let aster_pairing_code = signal(None::<SharedString>);
+    let aster_pairing_status = signal(None::<SharedString>);
+    let aster_pairing_in_flight = signal(false);
     let bridge_probe_status = signal(None::<SharedString>);
     let bridge_probing = signal(false);
     let inbound_host_input = signal(init_in_host);
@@ -1025,6 +1044,11 @@ fn onboarding_body(
             } else {
                 None
             },
+            aster_device_identity: if chosen_kind == ProviderKind::AsterPack {
+                aster_device_identity.get_untracked()
+            } else {
+                None
+            },
         };
         let profile = AccountConnectionProfile::build(
             &email,
@@ -1074,13 +1098,12 @@ fn onboarding_body(
         } else if matches!(
             proto,
             ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas
-        ) || matches!(
-            brand,
-            Some(ProviderBrand::Outlook | ProviderBrand::Hotmail | ProviderBrand::Microsoft365)
-        ) || matches!(
-            domain,
-            "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
-        ) {
+        ) || matches!(brand, Some(ProviderBrand::Outlook | ProviderBrand::Hotmail))
+            || matches!(
+                domain,
+                "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
+            )
+        {
             Some(OAuthProviderPreset::Microsoft)
         } else if brand == Some(ProviderBrand::Fastmail)
             || domain == "fastmail.com"
@@ -1134,6 +1157,8 @@ fn onboarding_body(
             || matches!(domain, "icloud.com" | "me.com" | "mac.com")
         {
             Some(("iCloud Mail", "https://account.apple.com/account/manage"))
+        } else if brand == Some(ProviderBrand::EtherMail) || domain == "ethermail.io" {
+            Some(("EtherMail", "https://ethermail.io"))
         } else {
             None
         }
@@ -2489,33 +2514,152 @@ fn onboarding_body(
                                                                 .gap_2()
                                                                 .child(ui_button(
                                                                     move || {
-                                                                        SharedString::from(t!(
-                                                                            "onboarding.aster_link_device_btn"
-                                                                        ))
+                                                                        SharedString::from(
+                                                                            if aster_pairing_in_flight.get() {
+                                                                                "Waiting for approval..."
+                                                                                    .to_owned()
+                                                                            } else {
+                                                                                t!("onboarding.aster_link_device_btn")
+                                                                            },
+                                                                        )
                                                                     },
                                                                     ButtonVariant::Outline,
                                                                     ControlSize::Md,
                                                                     Some(UiIcon::ExternalLink),
                                                                     move || {
-                                                                        let pair =
-                                                                            build_aster_device_pairing(
-                                                                                None,
-                                                                            );
-                                                                        aster_pairing_code.set(
-                                                                            Some(
+                                                                        if aster_pairing_in_flight
+                                                                            .get_untracked()
+                                                                        {
+                                                                            return;
+                                                                        }
+                                                                        let api_base = aster_api_base_input
+                                                                            .get_untracked();
+                                                                        let email_hint = email_input
+                                                                            .get_untracked();
+                                                                        let Ok(mut dev_id) =
+                                                                            AsterDeviceIdentity::generate()
+                                                                        else {
+                                                                            let pair =
+                                                                                build_aster_device_pairing(None);
+                                                                            aster_pairing_code.set(Some(
+                                                                                SharedString::from(pair.pairing_code),
+                                                                            ));
+                                                                            return;
+                                                                        };
+                                                                        let Ok(cfg) =
+                                                                            AsterDirectConfig::new_with_device(
+                                                                                email_hint.trim(),
+                                                                                dev_id.clone(),
+                                                                                Some(api_base.trim()),
+                                                                            )
+                                                                        else {
+                                                                            aster_pairing_status.set(Some(
                                                                                 SharedString::from(
-                                                                                    pair.pairing_code,
+                                                                                    "Enter a valid HTTPS Aster Mail server URL.",
                                                                                 ),
+                                                                            ));
+                                                                            return;
+                                                                        };
+                                                                        let Ok(adapter) =
+                                                                            AsterDirectAdapter::new(cfg)
+                                                                        else {
+                                                                            return;
+                                                                        };
+                                                                        aster_pairing_in_flight.set(true);
+                                                                        aster_pairing_status.set(Some(
+                                                                            SharedString::from(
+                                                                                "Requesting live pairing code from Aster Mail...",
                                                                             ),
-                                                                        );
-                                                                        if data_dir().is_some() {
-                                                                            spawn(async move {
-                                                                                let _ = open_url(
-                                                                                    ASTER_LINK_DEVICE_URL
-                                                                                        .to_owned(),
-                                                                                )
-                                                                                .await;
+                                                                        ));
+                                                                        let (code_tx, code_rx) =
+                                                                            tokio::sync::oneshot::channel::<
+                                                                                Result<String, String>,
+                                                                            >();
+                                                                        let (done_tx, done_rx) =
+                                                                            tokio::sync::oneshot::channel::<
+                                                                                Result<AsterDeviceIdentity, String>,
+                                                                            >();
+                                                                        let spawned = store.backend.with(|opt| {
+                                                                            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+                                                                            rt.spawn(async move {
+                                                                                match adapter
+                                                                                    .request_device_pairing("EcclesiaMail Desktop")
+                                                                                    .await
+                                                                                {
+                                                                                    Ok(info) => {
+                                                                                        let code = info.pairing_code.clone();
+                                                                                        let _ = code_tx.send(Ok(code.clone()));
+                                                                                        for _ in 0..60 {
+                                                                                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                                                                            match adapter.poll_device_pairing(&code).await {
+                                                                                                Ok(AsterPairingPollStatus::Confirmed {
+                                                                                                    device_id,
+                                                                                                    vault_passphrase_b64,
+                                                                                                }) => {
+                                                                                                    dev_id.device_id = Some(device_id);
+                                                                                                    dev_id.vault_passphrase_b64 = Some(vault_passphrase_b64);
+                                                                                                    let _ = done_tx.send(Ok(dev_id));
+                                                                                                    return;
+                                                                                                }
+                                                                                                Ok(AsterPairingPollStatus::Expired) => {
+                                                                                                    let _ = done_tx.send(Err("Pairing code expired. Click Link Device to generate a fresh code.".to_owned()));
+                                                                                                    return;
+                                                                                                }
+                                                                                                Ok(AsterPairingPollStatus::ActivationPending { .. }) => {}
+                                                                                                Ok(AsterPairingPollStatus::Pending) => {}
+                                                                                                Err(err) => {
+                                                                                                    let _ = done_tx.send(Err(err.to_string()));
+                                                                                                    return;
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                        let _ = done_tx.send(Err("Timed out waiting for Aster device approval.".to_owned()));
+                                                                                    }
+                                                                                    Err(err) => {
+                                                                                        let msg = err.to_string();
+                                                                                        let _ = code_tx.send(Err(msg.clone()));
+                                                                                        let _ = done_tx.send(Err(msg));
+                                                                                    }
+                                                                                }
                                                                             });
+                                                                            Some(())
+                                                                        });
+                                                                        if spawned.is_some() {
+                                                                            spawn(async move {
+                                                                                if let Ok(Ok(live_code)) = code_rx.await {
+                                                                                    aster_pairing_code.set(Some(
+                                                                                        SharedString::from(live_code),
+                                                                                    ));
+                                                                                    aster_pairing_status.set(Some(
+                                                                                        SharedString::from(
+                                                                                            "Enter this code in Aster Mail -> Settings -> Devices -> Add Device.",
+                                                                                        ),
+                                                                                    ));
+                                                                                    let _ = ecclesiamail_platform::open_external_url(
+                                                                                        ASTER_LINK_DEVICE_URL,
+                                                                                    );
+                                                                                }
+                                                                                match done_rx.await {
+                                                                                    Ok(Ok(paired_id)) => {
+                                                                                        aster_device_identity
+                                                                                            .set(Some(paired_id));
+                                                                                        aster_pairing_status.set(Some(
+                                                                                            SharedString::from(
+                                                                                                "Device paired & encrypted Aster vault key unlocked! Click Verify & save.",
+                                                                                            ),
+                                                                                        ));
+                                                                                    }
+                                                                                    Ok(Err(err)) => {
+                                                                                        aster_pairing_status.set(Some(
+                                                                                            SharedString::from(err),
+                                                                                        ));
+                                                                                    }
+                                                                                    Err(_) => {}
+                                                                                }
+                                                                                aster_pairing_in_flight.set(false);
+                                                                            });
+                                                                        } else {
+                                                                            aster_pairing_in_flight.set(false);
                                                                         }
                                                                     },
                                                                 ))
@@ -2542,6 +2686,31 @@ fn onboarding_body(
                                                                     },
                                                                 )),
                                                         )
+                                                        .child(when(
+                                                            move || {
+                                                                aster_pairing_status
+                                                                    .with(Option::is_some)
+                                                            },
+                                                            move || {
+                                                                text(move || {
+                                                                    aster_pairing_status
+                                                                        .get()
+                                                                        .unwrap_or_default()
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(move || {
+                                                                    if aster_device_identity.with(|d| {
+                                                                        d.as_ref().is_some_and(
+                                                                            AsterDeviceIdentity::is_paired,
+                                                                        )
+                                                                    }) {
+                                                                        success()
+                                                                    } else {
+                                                                        theme().muted_foreground
+                                                                    }
+                                                                })
+                                                            },
+                                                        ))
                                                 },
                                             ))
                                             .child(when(

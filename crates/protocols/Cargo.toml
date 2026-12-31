@@ -12,16 +12,20 @@ description = "Universal bridgeless email protocol adapters and 5-tier zero-conf
 workspace = true
 
 [dependencies]
+aes-gcm = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 chrono = { workspace = true }
+ecclesiamail-crypto = { workspace = true }
 ed25519-dalek = { workspace = true }
+fips203 = { workspace = true }
 flate2 = { workspace = true }
 hickory-resolver = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 num-bigint = { workspace = true }
+p256 = { workspace = true }
 quick-xml = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
@@ -34,6 +38,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 webpki-roots = { workspace = true }
 x25519-dalek = { workspace = true }
 zeroize = { workspace = true }

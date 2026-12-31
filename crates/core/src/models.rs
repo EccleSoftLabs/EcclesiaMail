@@ -2072,6 +2072,8 @@ pub enum ProviderBrand {
     Proton,
     /// Aster Mail (Bridgeless Direct & Aster Bridge).
     Aster,
+    /// EtherMail Web3 email (`@ethermail.io`, IMAP/SMTP via `mail.ethermail.io`).
+    EtherMail,
     /// Tuta (formerly Tutanota).
     Tuta,
     /// Zoho Mail.
@@ -2143,7 +2145,7 @@ impl ProviderBrand {
     ];
 
     /// All recognized provider brands.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Gmail,
         Self::Outlook,
         Self::Hotmail,
@@ -2152,6 +2154,7 @@ impl ProviderBrand {
         Self::Fastmail,
         Self::Proton,
         Self::Aster,
+        Self::EtherMail,
         Self::Tuta,
         Self::Zoho,
         Self::Aol,
@@ -2191,6 +2194,7 @@ impl ProviderBrand {
             Self::Fastmail => "fastmail",
             Self::Proton => "proton",
             Self::Aster => "aster",
+            Self::EtherMail => "ethermail",
             Self::Tuta => "tuta",
             Self::Zoho => "zoho",
             Self::Aol => "aol",
@@ -2231,6 +2235,7 @@ impl ProviderBrand {
             Self::Fastmail => "Fastmail",
             Self::Proton => "Proton Mail",
             Self::Aster => "Aster Mail",
+            Self::EtherMail => "EtherMail",
             Self::Tuta => "Tuta",
             Self::Zoho => "Zoho Mail",
             Self::Aol => "AOL Mail",
@@ -2305,6 +2310,7 @@ impl ProviderBrand {
             }
             "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me" => return Self::Proton,
             "astermail.org" | "aster.me" => return Self::Aster,
+            "ethermail.io" => return Self::EtherMail,
             "tuta.com" | "tuta.io" | "tutanota.com" | "tutanota.de" | "keemail.me" => {
                 return Self::Tuta;
             }
@@ -2357,31 +2363,32 @@ impl ProviderBrand {
             Self::Fastmail => 5,
             Self::Proton => 6,
             Self::Aster => 7,
-            Self::Tuta => 8,
-            Self::Zoho => 9,
-            Self::Aol => 10,
-            Self::Gmx => 11,
-            Self::WebDe => 12,
-            Self::MailCom => 13,
-            Self::Yandex => 14,
-            Self::MailRu => 15,
-            Self::Posteo => 16,
-            Self::MailboxOrg => 17,
-            Self::StartMail => 18,
-            Self::Mailfence => 19,
-            Self::Hushmail => 20,
-            Self::Migadu => 21,
-            Self::Runbox => 22,
-            Self::Purelymail => 23,
-            Self::Disroot => 24,
-            Self::Riseup => 25,
-            Self::QqMail => 26,
-            Self::NetEase => 27,
-            Self::Naver => 28,
-            Self::Orange => 29,
-            Self::CustomImap => 30,
-            Self::CustomJmap => 31,
-            Self::LocalVault => 32,
+            Self::EtherMail => 8,
+            Self::Tuta => 9,
+            Self::Zoho => 10,
+            Self::Aol => 11,
+            Self::Gmx => 12,
+            Self::WebDe => 13,
+            Self::MailCom => 14,
+            Self::Yandex => 15,
+            Self::MailRu => 16,
+            Self::Posteo => 17,
+            Self::MailboxOrg => 18,
+            Self::StartMail => 19,
+            Self::Mailfence => 20,
+            Self::Hushmail => 21,
+            Self::Migadu => 22,
+            Self::Runbox => 23,
+            Self::Purelymail => 24,
+            Self::Disroot => 25,
+            Self::Riseup => 26,
+            Self::QqMail => 27,
+            Self::NetEase => 28,
+            Self::Naver => 29,
+            Self::Orange => 30,
+            Self::CustomImap => 31,
+            Self::CustomJmap => 32,
+            Self::LocalVault => 33,
         }
     }
 }

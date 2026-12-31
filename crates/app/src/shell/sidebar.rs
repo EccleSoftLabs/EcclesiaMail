@@ -2383,6 +2383,7 @@ fn editable_account_row(
                                 .selected(move || is_selected.get())
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex_col()
                                 .items_start()
                                 .justify_center()

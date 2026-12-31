@@ -27,6 +27,7 @@
 
 pub mod enclave;
 pub mod kdf;
+pub mod openpgp_engine;
 pub mod pgp_smime;
 pub mod pqc;
 
@@ -37,6 +38,13 @@ pub use enclave::{
 pub use kdf::{
     Argon2Params, KdfError, MIN_SALT_LEN, VaultSubkeys, derive_db_key_argon2id, derive_subkey,
     derive_vault_subkeys,
+};
+pub use openpgp_engine::{
+    DecryptedOpenPgpMessage, OpenPgpPublicKeyHandle, OpenPgpSecretKeyHandle, SplitEncryptedOpenPgp,
+    decrypt_armored_message, decrypt_binary_message, encrypt_armored_message,
+    encrypt_session_key_packet_b64, encrypt_split_aes256_data_packet,
+    generate_curve25519_keypair_armored, parse_public_key_armored, sign_detached_armored,
+    unlock_secret_key_armored, verify_clearsigned_message, verify_detached_signature_armored,
 };
 pub use pgp_smime::{
     AutocryptHeader, AutocryptPreferEncrypt, CertificateIdentity, CertificateTrustState,

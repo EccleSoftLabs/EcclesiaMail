@@ -17,7 +17,17 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-pub use ecclesiamail_crypto::pgp_smime::{
+pub use ecclesiamail_crypto::openpgp_engine::{
+    OpenPgpPublicKeyHandle, OpenPgpSecretKeyHandle, decrypt_armored_message,
+    parse_public_key_armored, unlock_secret_key_armored, verify_clearsigned_message,
+    verify_detached_signature_armored,
+};
+use ecclesiamail_crypto::openpgp_engine::{
+    OpenPgpPublicKeyHandle, OpenPgpSecretKeyHandle, decrypt_armored_message,
+    parse_public_key_armored, unlock_secret_key_armored, verify_clearsigned_message,
+    verify_detached_signature_armored,
+};
+use ecclesiamail_crypto::pgp_smime::{
     AutocryptHeader, AutocryptPreferEncrypt, CertificateTrustState, OpenPgpPacketSummary,
     SmimeAlgorithm, SmimeSignerInfo, WkdUris,
 };
@@ -208,6 +218,10 @@ pub struct CryptoVerificationContext {
     pub revoked_smime_fingerprints: Vec<[u8; 32]>,
     /// Lowercase hex OpenPGP key fingerprints trusted locally.
     pub trusted_openpgp_fingerprints: Vec<String>,
+    /// ASCII-armored trusted OpenPGP public keys used for real signature verification.
+    pub trusted_openpgp_pubkeys_armored: Vec<String>,
+    /// Optional local OpenPGP secret keys `(armored_private_key, passphrase)` for local decryption.
+    pub own_openpgp_secret_keys: Vec<(String, String)>,
     /// Optional local recipient secret key for decrypting [`CryptoProtocol::EcclesiaPqc`] bodies.
     pub own_pqc_secret_key: Option<HybridKemSecretKey>,
     /// Current Unix timestamp in seconds used for certificate validity window checks.
@@ -535,57 +549,14 @@ pub fn inspect_and_verify_rfc5322(
         && content_type_lower.contains("application/pgp-encrypted")
     {
         let body_text = String::from_utf8_lossy(body_bytes);
-        let status = if body_text.contains(PGP_MESSAGE_BEGIN) && body_text.contains(PGP_MESSAGE_END)
-        {
-            MessageCryptoStatus::EncryptedOnly
-        } else {
-            MessageCryptoStatus::DecryptionFailed(
-                "PGP/MIME encrypted container is missing an OpenPGP message block".to_owned(),
-            )
-        };
-        return MessageCryptoReport {
-            status,
-            protocol: Some(CryptoProtocol::OpenPgp),
-            signer_fingerprint: None,
-            signer_identity: None,
-            trust_state: None,
-            autocrypt,
-            decrypted_plaintext: None,
-            detail: Some(
-                "OpenPGP/MIME encrypted payload detected; local OpenPGP decryption requires Proton Mail Bridge or external GPG"
-                    .to_owned(),
-            ),
-        };
+        return inspect_and_decrypt_openpgp_block(&body_text, ctx, autocrypt, true);
     }
 
     // 4. OpenPGP/MIME `multipart/signed` (`protocol="application/pgp-signature"`).
     if content_type_lower.starts_with("multipart/signed")
         && content_type_lower.contains("application/pgp-signature")
     {
-        let body_text = String::from_utf8_lossy(body_bytes);
-        let detail = if body_text.contains(PGP_SIGNATURE_BEGIN)
-            && body_text.contains(PGP_SIGNATURE_END)
-        {
-            match decode_openpgp_armor(&body_text, PGP_SIGNATURE_BEGIN, PGP_SIGNATURE_END) {
-                    Ok(sig_bytes) if !sig_bytes.is_empty() && (sig_bytes[0] & 0x80) != 0 => {
-                        "OpenPGP/MIME signature detected (unverified; cryptographic OpenPGP verification requires external GPG)"
-                            .to_owned()
-                    }
-                    _ => "OpenPGP/MIME detached signature armor could not be decoded".to_owned(),
-                }
-        } else {
-            "OpenPGP/MIME signed container is missing detached signature armor".to_owned()
-        };
-        return MessageCryptoReport {
-            status: MessageCryptoStatus::UntrustedSignature,
-            protocol: Some(CryptoProtocol::OpenPgp),
-            signer_fingerprint: None,
-            signer_identity: None,
-            trust_state: None,
-            autocrypt,
-            decrypted_plaintext: None,
-            detail: Some(detail),
-        };
+        return verify_openpgp_multipart_signed(&content_type_raw, body_bytes, ctx, autocrypt);
     }
 
     let body_text = String::from_utf8_lossy(body_bytes);
@@ -597,45 +568,12 @@ pub fn inspect_and_verify_rfc5322(
 
     // 6. Inline OpenPGP encrypted message.
     if body_text.contains(PGP_MESSAGE_BEGIN) {
-        let status = match decode_openpgp_armor(&body_text, PGP_MESSAGE_BEGIN, PGP_MESSAGE_END) {
-            Ok(bytes) if !bytes.is_empty() && (bytes[0] & 0x80) != 0 => {
-                MessageCryptoStatus::EncryptedOnly
-            }
-            Ok(_) => MessageCryptoStatus::DecryptionFailed(
-                "inline OpenPGP block does not contain valid packet framing".to_owned(),
-            ),
-            Err(err) => MessageCryptoStatus::DecryptionFailed(err.to_string()),
-        };
-        return MessageCryptoReport {
-            status,
-            protocol: Some(CryptoProtocol::OpenPgp),
-            signer_fingerprint: None,
-            signer_identity: None,
-            trust_state: None,
-            autocrypt,
-            decrypted_plaintext: None,
-            detail: Some(
-                "Inline OpenPGP encrypted payload detected; local OpenPGP decryption requires Proton Mail Bridge or external GPG"
-                    .to_owned(),
-            ),
-        };
+        return inspect_and_decrypt_openpgp_block(&body_text, ctx, autocrypt, false);
     }
 
     // 7. Inline OpenPGP clearsigned message.
     if body_text.contains(PGP_SIGNED_BEGIN) && body_text.contains(PGP_SIGNATURE_BEGIN) {
-        return MessageCryptoReport {
-            status: MessageCryptoStatus::UntrustedSignature,
-            protocol: Some(CryptoProtocol::OpenPgp),
-            signer_fingerprint: None,
-            signer_identity: None,
-            trust_state: None,
-            autocrypt,
-            decrypted_plaintext: None,
-            detail: Some(
-                "Inline OpenPGP clearsigned message detected (unverified; cryptographic OpenPGP verification requires external GPG)"
-                    .to_owned(),
-            ),
-        };
+        return verify_openpgp_clearsigned_block(&body_text, ctx, autocrypt);
     }
 
     MessageCryptoReport {
@@ -1000,6 +938,282 @@ fn inspect_smime_pkcs7_mime(
         autocrypt,
         decrypted_plaintext: None,
         detail: Some("S/MIME enveloped-data encrypted payload detected".to_owned()),
+    }
+}
+
+fn extract_armored_slice<'a>(text: &'a str, begin: &str, end: &str) -> Option<&'a str> {
+    let start = text.find(begin)?;
+    let tail = &text[start..];
+    let end_rel = tail.find(end)?;
+    Some(&tail[..end_rel + end.len()])
+}
+
+fn load_openpgp_verifiers(ctx: &CryptoVerificationContext) -> Vec<OpenPgpPublicKeyHandle> {
+    ctx.trusted_openpgp_pubkeys_armored
+        .iter()
+        .filter_map(|armor| parse_public_key_armored(armor).ok())
+        .collect()
+}
+
+fn load_openpgp_secret_keys(ctx: &CryptoVerificationContext) -> Vec<OpenPgpSecretKeyHandle> {
+    ctx.own_openpgp_secret_keys
+        .iter()
+        .filter_map(|(armor, pass)| unlock_secret_key_armored(armor, pass.as_bytes()).ok())
+        .collect()
+}
+
+fn inspect_and_decrypt_openpgp_block(
+    body_text: &str,
+    ctx: &CryptoVerificationContext,
+    autocrypt: Option<AutocryptHeader>,
+    is_mime: bool,
+) -> MessageCryptoReport {
+    let label = if is_mime {
+        "OpenPGP/MIME"
+    } else {
+        "Inline OpenPGP"
+    };
+    let Some(block) = extract_armored_slice(body_text, PGP_MESSAGE_BEGIN, PGP_MESSAGE_END) else {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::DecryptionFailed(format!(
+                "{label} encrypted container is missing a complete OpenPGP message block"
+            )),
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!("{label} armor block is incomplete or truncated")),
+        };
+    };
+
+    if let Err(err) = decode_openpgp_armor(block, PGP_MESSAGE_BEGIN, PGP_MESSAGE_END) {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::DecryptionFailed(err.to_string()),
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!("{label} armor failed CRC-24 or framing validation")),
+        };
+    }
+
+    let secret_keys = load_openpgp_secret_keys(ctx);
+    if secret_keys.is_empty() {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::EncryptedOnly,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!(
+                "{label} encrypted payload detected; import your OpenPGP private key in Settings -> Privacy & Shield to decrypt locally"
+            )),
+        };
+    }
+
+    let verifiers = load_openpgp_verifiers(ctx);
+    match decrypt_armored_message(block, &secret_keys, &verifiers) {
+        Ok(dec) => {
+            let plaintext = String::from_utf8_lossy(&dec.plaintext).into_owned();
+            if let Some(fp) = dec.verified_signer_fingerprint {
+                MessageCryptoReport {
+                    status: MessageCryptoStatus::VerifiedEncrypted,
+                    protocol: Some(CryptoProtocol::OpenPgp),
+                    signer_fingerprint: Some(fp),
+                    signer_identity: dec.verified_signer_user_id,
+                    trust_state: None,
+                    autocrypt,
+                    decrypted_plaintext: Some(plaintext),
+                    detail: Some(format!(
+                        "Decrypted and verified {label} message locally with pure-Rust rPGP"
+                    )),
+                }
+            } else {
+                MessageCryptoReport {
+                    status: MessageCryptoStatus::EncryptedOnly,
+                    protocol: Some(CryptoProtocol::OpenPgp),
+                    signer_fingerprint: None,
+                    signer_identity: None,
+                    trust_state: None,
+                    autocrypt,
+                    decrypted_plaintext: Some(plaintext),
+                    detail: Some(format!(
+                        "Decrypted {label} message locally with pure-Rust rPGP"
+                    )),
+                }
+            }
+        }
+        Err(err) => MessageCryptoReport {
+            status: MessageCryptoStatus::DecryptionFailed(err.to_string()),
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!(
+                "Could not decrypt {label} payload with available local OpenPGP keys"
+            )),
+        },
+    }
+}
+
+fn verify_openpgp_multipart_signed(
+    content_type_raw: &str,
+    body_bytes: &[u8],
+    ctx: &CryptoVerificationContext,
+    autocrypt: Option<AutocryptHeader>,
+) -> MessageCryptoReport {
+    let body_text = String::from_utf8_lossy(body_bytes);
+    let Some(sig_block) = extract_armored_slice(&body_text, PGP_SIGNATURE_BEGIN, PGP_SIGNATURE_END)
+    else {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(
+                "OpenPGP/MIME signed container is missing detached signature armor".to_owned(),
+            ),
+        };
+    };
+
+    let Some(boundary) = extract_mime_param(content_type_raw, "boundary") else {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some("OpenPGP/MIME multipart/signed header missing boundary".to_owned()),
+        };
+    };
+    let parts = split_multipart_parts(body_bytes, &boundary);
+    if parts.len() < 2 {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some("OpenPGP/MIME multipart/signed body missing signed payload".to_owned()),
+        };
+    }
+
+    let verifiers = load_openpgp_verifiers(ctx);
+    match verify_detached_signature_armored(parts[0], sig_block, &verifiers) {
+        Ok(Some((fp, uid))) => MessageCryptoReport {
+            status: MessageCryptoStatus::VerifiedSigned,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: Some(fp),
+            signer_identity: uid,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(
+                "OpenPGP/MIME detached signature cryptographically verified against trusted key"
+                    .to_owned(),
+            ),
+        },
+        Ok(None) => MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(if verifiers.is_empty() {
+                "OpenPGP/MIME signature detected; import the sender's OpenPGP public key in Settings -> Privacy & Shield to verify"
+                    .to_owned()
+            } else {
+                "OpenPGP/MIME signature did not match any trusted OpenPGP public key".to_owned()
+            }),
+        },
+        Err(err) => MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!("OpenPGP/MIME signature armor invalid: {err}")),
+        },
+    }
+}
+
+fn verify_openpgp_clearsigned_block(
+    body_text: &str,
+    ctx: &CryptoVerificationContext,
+    autocrypt: Option<AutocryptHeader>,
+) -> MessageCryptoReport {
+    let Some(block) = extract_armored_slice(body_text, PGP_SIGNED_BEGIN, PGP_SIGNATURE_END) else {
+        return MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some("Inline OpenPGP clearsigned block is incomplete".to_owned()),
+        };
+    };
+    let verifiers = load_openpgp_verifiers(ctx);
+    match verify_clearsigned_message(block, &verifiers) {
+        Ok((_, Some((fp, uid)))) => MessageCryptoReport {
+            status: MessageCryptoStatus::VerifiedSigned,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: Some(fp),
+            signer_identity: uid,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(
+                "Inline OpenPGP clearsigned message cryptographically verified against trusted key"
+                    .to_owned(),
+            ),
+        },
+        Ok((_, None)) => MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(if verifiers.is_empty() {
+                "Inline OpenPGP clearsigned message detected; import the sender's OpenPGP public key in Settings -> Privacy & Shield to verify"
+                    .to_owned()
+            } else {
+                "Inline OpenPGP clearsigned signature did not match any trusted OpenPGP public key"
+                    .to_owned()
+            }),
+        },
+        Err(err) => MessageCryptoReport {
+            status: MessageCryptoStatus::UntrustedSignature,
+            protocol: Some(CryptoProtocol::OpenPgp),
+            signer_fingerprint: None,
+            signer_identity: None,
+            trust_state: None,
+            autocrypt,
+            decrypted_plaintext: None,
+            detail: Some(format!("Inline OpenPGP clearsigned block invalid: {err}")),
+        },
     }
 }
 
@@ -1495,6 +1709,8 @@ mod tests {
             trusted_smime_fingerprints: vec![fp_arr],
             revoked_smime_fingerprints: Vec::new(),
             trusted_openpgp_fingerprints: Vec::new(),
+            trusted_openpgp_pubkeys_armored: Vec::new(),
+            own_openpgp_secret_keys: Vec::new(),
             own_pqc_secret_key: None,
             now_unix: 1_760_000_050,
         };
@@ -1615,6 +1831,71 @@ mod tests {
         let smime_rep = inspect_and_verify_rfc5322(smime_env.as_bytes(), &ctx);
         assert_eq!(smime_rep.status, MessageCryptoStatus::EncryptedOnly);
         assert_eq!(smime_rep.protocol, Some(CryptoProtocol::Smime));
+    }
+
+    #[test]
+    fn openpgp_mime_decrypt_and_multipart_signed_verify_round_trip() {
+        let (sec_armor, pub_armor) = ecclesiamail_crypto::generate_curve25519_keypair_armored(
+            "Ada Lovelace <ada@example.org>",
+            "test-pgp-pass",
+        )
+        .expect("keygen");
+        let unlocked = ecclesiamail_crypto::unlock_secret_key_armored(&sec_armor, b"test-pgp-pass")
+            .expect("unlock");
+        let pub_handle =
+            ecclesiamail_crypto::parse_public_key_armored(&pub_armor).expect("parse pub");
+
+        // 1. OpenPGP/MIME multipart/encrypted with embedded signature -> VerifiedEncrypted + plaintext!
+        let encrypted_armor = ecclesiamail_crypto::encrypt_armored_message(
+            b"Confidential pure-Rust rPGP body.",
+            &[pub_handle],
+            Some(&unlocked),
+        )
+        .expect("encrypt");
+        let pgp_mime_enc = format!(
+            "From: Ada Lovelace <ada@example.org>\r\n\
+             Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"enc1\"\r\n\r\n\
+             --enc1\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+             --enc1\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted_armor}\r\n--enc1--\r\n"
+        );
+        let ctx = CryptoVerificationContext {
+            trusted_openpgp_pubkeys_armored: vec![pub_armor.clone()],
+            own_openpgp_secret_keys: vec![(sec_armor, "test-pgp-pass".to_owned())],
+            ..CryptoVerificationContext::default()
+        };
+        let enc_rep = inspect_and_verify_rfc5322(pgp_mime_enc.as_bytes(), &ctx);
+        assert_eq!(enc_rep.status, MessageCryptoStatus::VerifiedEncrypted);
+        assert_eq!(enc_rep.protocol, Some(CryptoProtocol::OpenPgp));
+        assert_eq!(
+            enc_rep.decrypted_plaintext.as_deref(),
+            Some("Confidential pure-Rust rPGP body.")
+        );
+        assert_eq!(
+            enc_rep.signer_fingerprint.as_deref(),
+            Some(unlocked.fingerprint_hex())
+        );
+
+        // 2. OpenPGP/MIME multipart/signed detached signature -> VerifiedSigned (and rejects tampered body!).
+        let inner_entity = "Content-Type: text/plain; charset=utf-8\r\n\r\nSigned OpenPGP note.";
+        let sig_armor =
+            ecclesiamail_crypto::sign_detached_armored(inner_entity.as_bytes(), &unlocked)
+                .expect("sign detached");
+        let pgp_mime_signed = format!(
+            "From: Ada Lovelace <ada@example.org>\r\n\
+             Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"sig1\"\r\n\r\n\
+             --sig1\r\n{inner_entity}\r\n\
+             --sig1\r\nContent-Type: application/pgp-signature\r\n\r\n{sig_armor}\r\n--sig1--\r\n"
+        );
+        let sig_rep = inspect_and_verify_rfc5322(pgp_mime_signed.as_bytes(), &ctx);
+        assert_eq!(sig_rep.status, MessageCryptoStatus::VerifiedSigned);
+        assert_eq!(
+            sig_rep.signer_fingerprint.as_deref(),
+            Some(unlocked.fingerprint_hex())
+        );
+
+        let tampered_signed = pgp_mime_signed.replace("Signed OpenPGP note.", "Tampered note.");
+        let tampered_rep = inspect_and_verify_rfc5322(tampered_signed.as_bytes(), &ctx);
+        assert_eq!(tampered_rep.status, MessageCryptoStatus::UntrustedSignature);
     }
 
     #[test]

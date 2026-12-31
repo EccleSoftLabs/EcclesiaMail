@@ -78,12 +78,14 @@ hmac = "0.12"
 hkdf = "0.12"
 argon2 = "0.5"
 aes = "0.8"
+aes-gcm = "0.10"
 ctr = "0.9"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 fips203 = "0.5"
+pgp = { version = "0.22", default-features = false }
 subtle = "2"
 zeroize = { version = "1.8", features = ["derive"] }
 rand = "0.8"

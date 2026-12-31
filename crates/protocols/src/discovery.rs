@@ -1453,6 +1453,22 @@ pub const EMBEDDED_ISPDB: &[IspdbEntry] = &[
         app_password_required: false,
         charset_hint: None,
     },
+    // 61. EtherMail Web3 Email (IMAP/SMTP via mail.ethermail.io; requires custom IMAP password)
+    IspdbEntry {
+        provider_name: "EtherMail",
+        domains: &["ethermail.io"],
+        kind: IspdbKind::ImapSmtp,
+        inbound_host: "mail.ethermail.io",
+        inbound_port: 993,
+        inbound_tls: TlsMode::ImplicitTls,
+        smtp_host: "mail.ethermail.io",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        caldav_url: None,
+        carddav_url: None,
+        app_password_required: true,
+        charset_hint: None,
+    },
 ];
 
 /// Looks up an embedded ISPDB entry by email domain (case-insensitive).
@@ -1523,6 +1539,27 @@ pub fn fingerprint_mx_records(
                     partner_gated: true,
                 },
                 auth: AuthRequirement::SandboxedPackAuth,
+                dav: DavEndpoints::default(),
+                charset_hint: None,
+            });
+        }
+        if host == "mail.ethermail.io" || host.ends_with(".ethermail.io") {
+            return Some(DiscoveredAccountConfig {
+                email: email.to_owned(),
+                domain: domain.to_owned(),
+                provider_name: "EtherMail (Custom Domain)".to_owned(),
+                tier: DiscoveryTier::MxFingerprint,
+                transport: DiscoveredTransport::ImapSmtp {
+                    imap_host: "mail.ethermail.io".to_owned(),
+                    imap_port: 993,
+                    imap_tls: TlsMode::ImplicitTls,
+                    smtp_host: "mail.ethermail.io".to_owned(),
+                    smtp_port: 465,
+                    smtp_tls: TlsMode::ImplicitTls,
+                },
+                auth: AuthRequirement::Password {
+                    app_password_required: true,
+                },
                 dav: DavEndpoints::default(),
                 charset_hint: None,
             });

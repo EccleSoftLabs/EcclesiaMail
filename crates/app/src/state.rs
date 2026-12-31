@@ -112,6 +112,8 @@ const SETTING_OWN_PQC_KEYPAIR_KEY: &str = "crypto.own_pqc_keypair.v1";
 const SETTING_RECIPIENT_PQC_KEYS_KEY: &str = "crypto.recipient_pqc_keys.v1";
 const SETTING_SYNC_CURSORS_KEY: &str = "sync.cursors.v1";
 const SETTING_TRUSTED_OPENPGP_KEYS_KEY: &str = "crypto.trusted_openpgp.v1";
+const SETTING_TRUSTED_OPENPGP_ARMOR_KEY: &str = "crypto.trusted_openpgp_armor.v1";
+const SETTING_OWN_OPENPGP_KEYS_KEY: &str = "crypto.own_openpgp_keys.v1";
 const SETTING_TRUSTED_SMIME_KEYS_KEY: &str = "crypto.trusted_smime.v1";
 const SETTING_DAV_CONFIGS_KEY: &str = "workspace.dav_configs.v1";
 
@@ -4017,6 +4019,12 @@ impl AppStore {
                                 if let Some(new_session) = &outcome.updated_proton_session {
                                     store.persist_proton_session(&outcome.account_id, new_session);
                                 }
+                                if let Some(new_aster) = &outcome.updated_aster_device_identity {
+                                    store.persist_aster_device_identity(
+                                        &outcome.account_id,
+                                        new_aster,
+                                    );
+                                }
                                 if let Some(new_oauth) = &outcome.updated_oauth_tokens {
                                     store.persist_oauth_tokens(&outcome.account_id, new_oauth);
                                 }
@@ -4599,6 +4607,34 @@ impl AppStore {
                 existing.as_ref().map(|z| z.as_slice()),
             );
             profile.proton_session = Some(session.clone());
+            if let Some(encoded) = profile.encode_to_vault_bytes() {
+                let _ = b.pool.upsert_account(&acct, Some(encoded.as_slice()));
+            }
+        });
+    }
+
+    fn persist_aster_device_identity(
+        &self,
+        account_id: &AccountId,
+        identity: &ecclesiamail_protocols::aster_direct::AsterDeviceIdentity,
+    ) {
+        let Some(acct) = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())
+        else {
+            return;
+        };
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let existing = b.pool.get_account_credentials(account_id).ok().flatten();
+            let mut profile = AccountConnectionProfile::decode_from_vault_bytes(
+                &acct.email,
+                acct.provider,
+                existing.as_ref().map(|z| z.as_slice()),
+            );
+            profile.aster_device_identity = Some(identity.clone());
             if let Some(encoded) = profile.encode_to_vault_bytes() {
                 let _ = b.pool.upsert_account(&acct, Some(encoded.as_slice()));
             }
@@ -8097,6 +8133,9 @@ impl AppStore {
                             if let Some(new_session) = &outcome.updated_proton_session {
                                 store.persist_proton_session(&outcome.account_id, new_session);
                             }
+                            if let Some(new_aster) = &outcome.updated_aster_device_identity {
+                                store.persist_aster_device_identity(&outcome.account_id, new_aster);
+                            }
                             if let Some(new_oauth) = &outcome.updated_oauth_tokens {
                                 store.persist_oauth_tokens(&outcome.account_id, new_oauth);
                             }
@@ -11391,10 +11430,26 @@ impl AppStore {
                 .flatten()
                 .and_then(|bytes| HybridKemKeypair::from_secret_bytes(&bytes).ok())
                 .map(|kp| kp.secret_key().clone());
+            let trusted_openpgp_pubkeys_armored: Vec<String> = b
+                .pool
+                .get_setting(SETTING_TRUSTED_OPENPGP_ARMOR_KEY)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+                .unwrap_or_default();
+            let own_openpgp_secret_keys: Vec<(String, String)> = b
+                .pool
+                .get_setting(SETTING_OWN_OPENPGP_KEYS_KEY)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Vec<(String, String)>>(&bytes).ok())
+                .unwrap_or_default();
             let ctx = CryptoVerificationContext {
                 trusted_smime_fingerprints: trusted_smime,
                 revoked_smime_fingerprints: Vec::new(),
                 trusted_openpgp_fingerprints: trusted_pgp,
+                trusted_openpgp_pubkeys_armored,
+                own_openpgp_secret_keys,
                 own_pqc_secret_key: own_pqc_secret,
                 now_unix: Utc::now().timestamp(),
             };
@@ -11426,7 +11481,10 @@ impl AppStore {
                     &fingerprint_hex[..fingerprint_hex.len().min(16)]
                 ))
             }
-            ImportedPublicKey::OpenPgp { summary, .. } => {
+            ImportedPublicKey::OpenPgp {
+                summary,
+                raw_packets,
+            } => {
                 let fp = summary.fingerprint_hex.clone();
                 self.trusted_openpgp_fingerprints.update(|list| {
                     if !list.iter().any(|x| x.eq_ignore_ascii_case(&fp)) {
@@ -11435,6 +11493,26 @@ impl AppStore {
                 });
                 let snapshot = self.trusted_openpgp_fingerprints.get_untracked();
                 self.persist_json_setting(SETTING_TRUSTED_OPENPGP_KEYS_KEY, &snapshot);
+                if let Ok(armored) =
+                    crate::crypto_bridge::export_openpgp_public_key_armor(&raw_packets)
+                {
+                    let mut armors: Vec<String> = self
+                        .backend
+                        .with(|opt| {
+                            opt.as_ref().and_then(|b| {
+                                b.pool
+                                    .get_setting(SETTING_TRUSTED_OPENPGP_ARMOR_KEY)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                            })
+                        })
+                        .unwrap_or_default();
+                    if !armors.iter().any(|existing| existing == &armored) {
+                        armors.push(armored);
+                        self.persist_json_setting(SETTING_TRUSTED_OPENPGP_ARMOR_KEY, &armors);
+                    }
+                }
                 self.cues.play(CueKind::Commit);
                 self.toasts.push(
                     t!("crypto.key_imported_toast", protocol = "OpenPGP"),

@@ -11,6 +11,12 @@ use serde_json::{Value, json};
 
 use super::auth::{ProtonSession, inspect_proton_response_code, validate_honest_app_version};
 use super::keyring::{EncryptedProtonPackage, ProtonKeyring};
+use super::openpgp_keyring::{
+    ProtonApiAddress, ProtonApiKey, ProtonApiKeySalt, ProtonOpenPgpKeyring,
+    ProtonRecipientKeyLookup, assemble_proton_rfc5322, parse_proton_addresses_response,
+    parse_proton_key_salts_response, parse_proton_recipient_keys_response,
+    parse_proton_user_keys_response,
+};
 use super::{DEFAULT_PROTON_API_BASE, PROTON_APP_VERSION, ProtonError, ProtonResult};
 use crate::{
     BoxFuture, EmailAddress, EmailProvider, FlagMutation, FlagSet, IdleEvent, Mailbox, MailboxRole,
@@ -221,6 +227,7 @@ pub struct ProtonDirectAdapter {
     http: Arc<reqwest::Client>,
     account_email: Option<String>,
     keyring: Option<Arc<Mutex<ProtonKeyring>>>,
+    openpgp_keyring: Option<Arc<ProtonOpenPgpKeyring>>,
     recipient_pubkeys: BTreeMap<String, [u8; 32]>,
 }
 
@@ -230,6 +237,7 @@ impl std::fmt::Debug for ProtonDirectAdapter {
             .field("config", &self.config)
             .field("account_email", &self.account_email)
             .field("has_keyring", &self.keyring.is_some())
+            .field("has_openpgp_keyring", &self.openpgp_keyring.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -250,8 +258,128 @@ impl ProtonDirectAdapter {
             http: Arc::new(http),
             account_email: None,
             keyring: None,
+            openpgp_keyring: None,
             recipient_pubkeys: BTreeMap::new(),
         })
+    }
+
+    /// Attaches an unlocked real OpenPGP [`ProtonOpenPgpKeyring`] for native bridgeless Proton
+    /// message decryption and split-package encrypted sending.
+    #[must_use]
+    pub fn with_openpgp_keyring(mut self, keyring: Arc<ProtonOpenPgpKeyring>) -> Self {
+        if self.account_email.is_none()
+            && let Some(primary) = keyring.addresses().first()
+        {
+            self.account_email = Some(primary.email.clone());
+        }
+        self.openpgp_keyring = Some(keyring);
+        self
+    }
+
+    /// Fetches the authenticated user's armored OpenPGP User Keys via `GET /core/v4/users`.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport, API error, or parse failure.
+    pub async fn fetch_user_keys(&self) -> ProtonResult<(String, Vec<ProtonApiKey>)> {
+        let resp = self
+            .attach_headers(self.http.get(self.endpoint("core/v4/users")))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton users GET: {err}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton users body: {err}")))?;
+        parse_proton_user_keys_response(&body)
+    }
+
+    /// Fetches the account's per-key bcrypt `KeySalt` values via `GET /core/v4/keys/salts`.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport, API error, or parse failure.
+    pub async fn fetch_key_salts(&self) -> ProtonResult<Vec<ProtonApiKeySalt>> {
+        let resp = self
+            .attach_headers(self.http.get(self.endpoint("core/v4/keys/salts")))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton key salts GET: {err}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton key salts body: {err}")))?;
+        parse_proton_key_salts_response(&body)
+    }
+
+    /// Fetches the account's addresses and encrypted Address Keys via `GET /core/v4/addresses`.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport, API error, or parse failure.
+    pub async fn fetch_addresses(&self) -> ProtonResult<Vec<ProtonApiAddress>> {
+        let resp = self
+            .attach_headers(self.http.get(self.endpoint("core/v4/addresses")))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton addresses GET: {err}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton addresses body: {err}")))?;
+        parse_proton_addresses_response(&body)
+    }
+
+    /// Queries Proton's public-key directory (`GET /core/v4/keys?Email=...`) to determine whether
+    /// `email` is an internal Proton recipient and retrieve its active OpenPGP encryption key.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport or parse failure.
+    pub async fn fetch_recipient_public_key(
+        &self,
+        email: &str,
+    ) -> ProtonResult<ProtonRecipientKeyLookup> {
+        let resp = self
+            .attach_headers(
+                self.http
+                    .get(self.endpoint("core/v4/keys"))
+                    .query(&[("Email", email.trim())]),
+            )
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton recipient keys GET: {err}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton recipient keys body: {err}")))?;
+        parse_proton_recipient_keys_response(&body)
+    }
+
+    /// Fetches `/core/v4/users`, `/core/v4/keys/salts`, and `/core/v4/addresses`, unlocks all
+    /// User Keys and Address Keys locally with pure-Rust rPGP, and attaches the unlocked keyring
+    /// to this adapter.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] if API calls fail or `mailbox_password` cannot unlock the keys.
+    pub async fn unlock_openpgp_keyring_live(
+        &mut self,
+        mailbox_password: &[u8],
+    ) -> ProtonResult<Arc<ProtonOpenPgpKeyring>> {
+        let (user_email, user_keys) = self.fetch_user_keys().await?;
+        let key_salts = self.fetch_key_salts().await?;
+        let addresses = self.fetch_addresses().await?;
+        let keyring = Arc::new(ProtonOpenPgpKeyring::unlock_from_api_payloads(
+            mailbox_password,
+            &user_keys,
+            &key_salts,
+            &addresses,
+        )?);
+        if self.account_email.is_none() {
+            if let Some(primary) = keyring.addresses().first() {
+                self.account_email = Some(primary.email.clone());
+            } else if !user_email.trim().is_empty() {
+                self.account_email = Some(user_email.trim().to_ascii_lowercase());
+            }
+        }
+        self.openpgp_keyring = Some(Arc::clone(&keyring));
+        Ok(keyring)
     }
 
     /// Attaches an unlocked [`ProtonKeyring`] and account email for E2EE body decryption and
@@ -552,16 +680,24 @@ impl EmailProvider for ProtonDirectAdapter {
             let body_str = msg_obj["Body"].as_str().unwrap_or_default();
 
             let raw_rfc5322 = if body_str.contains("-----BEGIN PGP MESSAGE-----") {
-                let keyring_arc = self.keyring.as_ref().ok_or_else(|| {
-                    ProtonError::KeyringLocked(
-                        "cannot decrypt PGP message body without an unlocked ProtonKeyring"
-                            .to_owned(),
-                    )
-                })?;
-                let keyring = keyring_arc.lock().map_err(|_| {
-                    ProtonError::KeyringLocked("proton keyring lock poisoned".to_owned())
-                })?;
-                keyring.decrypt_message_body(self.account_email.as_deref(), body_str)?
+                if let Some(ref pgp_kr) = self.openpgp_keyring {
+                    let dec =
+                        pgp_kr.decrypt_message_body(msg_obj["AddressID"].as_str(), body_str)?;
+                    assemble_proton_rfc5322(msg_obj, &dec.plaintext)
+                } else {
+                    let keyring_arc = self.keyring.as_ref().ok_or_else(|| {
+                        ProtonError::KeyringLocked(
+                            "cannot decrypt PGP message body without an unlocked Proton keyring"
+                                .to_owned(),
+                        )
+                    })?;
+                    let keyring = keyring_arc.lock().map_err(|_| {
+                        ProtonError::KeyringLocked("proton keyring lock poisoned".to_owned())
+                    })?;
+                    keyring.decrypt_message_body(self.account_email.as_deref(), body_str)?
+                }
+            } else if !body_str.contains("\r\n\r\n") && !body_str.contains("\n\n") {
+                assemble_proton_rfc5322(msg_obj, body_str.as_bytes())
             } else {
                 body_str.as_bytes().to_vec()
             };
@@ -703,6 +839,114 @@ impl EmailProvider for ProtonDirectAdapter {
     ) -> BoxFuture<'_, ProtocolResult<SendReceipt>> {
         let message = message.clone();
         Box::pin(async move {
+            if let Some(ref pgp_kr) = self.openpgp_keyring {
+                let sender_hint = self
+                    .account_email
+                    .as_deref()
+                    .or(Some(message.from.address.as_str()));
+                let sender_addr = pgp_kr.find_address(sender_hint).ok_or_else(|| {
+                    ProtonError::KeyringLocked(
+                        "no unlocked Proton address available to send this message".to_owned(),
+                    )
+                })?;
+                let (mime_type, body_bytes) = extract_proton_body_and_mime(&message.raw_rfc5322);
+                let armored_draft_body =
+                    pgp_kr.encrypt_draft_body(Some(&sender_addr.address_id), &body_bytes)?;
+
+                let to_list: Vec<Value> = message
+                    .recipients
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "Name": r.display_name.as_deref().unwrap_or(&r.address),
+                            "Address": r.address,
+                        })
+                    })
+                    .collect();
+
+                let draft_resp = self
+                    .attach_headers(self.http.post(self.endpoint("mail/v4/messages")))
+                    .json(&json!({
+                        "Message": {
+                            "AddressID": sender_addr.address_id,
+                            "Subject": message.subject,
+                            "Sender": {
+                                "Name": message
+                                    .from
+                                    .display_name
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&sender_addr.display_name),
+                                "Address": sender_addr.email,
+                            },
+                            "ToList": to_list,
+                            "CCList": [],
+                            "BCCList": [],
+                            "Body": armored_draft_body,
+                            "MIMEType": mime_type,
+                            "Unread": 0,
+                        }
+                    }))
+                    .send()
+                    .await
+                    .map_err(|err| ProtonError::Transport(format!("proton draft POST: {err}")))?;
+                let draft_text = draft_resp
+                    .text()
+                    .await
+                    .map_err(|err| ProtonError::Transport(format!("proton draft body: {err}")))?;
+                let draft_root = inspect_proton_response_code(&draft_text)?;
+                let draft_id = draft_root["Message"]["ID"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        ProtocolError::Parse("proton draft create missing ID".to_owned())
+                    })?
+                    .to_owned();
+
+                let mut rcpt_keys = Vec::with_capacity(message.recipients.len());
+                for rcpt in &message.recipients {
+                    let norm = rcpt.address.trim().to_ascii_lowercase();
+                    let pub_opt = match self.fetch_recipient_public_key(&norm).await {
+                        Ok(lookup) if lookup.is_internal => lookup.encryption_key,
+                        _ => None,
+                    };
+                    rcpt_keys.push((norm, pub_opt));
+                }
+
+                let packages = pgp_kr.build_send_packages(
+                    Some(&sender_addr.address_id),
+                    &body_bytes,
+                    &mime_type,
+                    &rcpt_keys,
+                )?;
+
+                let enc_draft_id = percent_encode_path_segment(&draft_id)?;
+                let resp = self
+                    .attach_headers(
+                        self.http
+                            .post(self.endpoint(&format!("mail/v4/messages/{enc_draft_id}"))),
+                    )
+                    .json(&json!({
+                        "Packages": packages
+                    }))
+                    .send()
+                    .await
+                    .map_err(|err| ProtonError::Transport(format!("proton send POST: {err}")))?;
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|err| ProtonError::Transport(format!("proton send body: {err}")))?;
+                let sent_root = inspect_proton_response_code(&text)?;
+                let sent_id = sent_root["Sent"]["ID"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or(draft_id);
+                return Ok(SendReceipt {
+                    provider_message_id: sent_id,
+                    accepted_at: Utc::now(),
+                    transport_used: "proton-direct".to_owned(),
+                });
+            }
+
             let encrypted = self.prepare_encrypted_send(&message)?;
             let draft_resp = self
                 .attach_headers(self.http.post(self.endpoint("mail/v4/messages")))
@@ -776,4 +1020,41 @@ impl EmailProvider for ProtonDirectAdapter {
             }
         })
     }
+}
+
+/// Extracts `(mime_type, body_bytes)` from an outbound RFC 5322 message for Proton's
+/// `CreateDraft` / `SendDraft` endpoints (preserving `text/html` or `text/plain` bodies cleanly).
+fn extract_proton_body_and_mime(raw_rfc5322: &[u8]) -> (String, Vec<u8>) {
+    let raw_str = String::from_utf8_lossy(raw_rfc5322);
+    let Some((headers, body)) = raw_str
+        .split_once("\r\n\r\n")
+        .or_else(|| raw_str.split_once("\n\n"))
+    else {
+        return ("text/plain".to_owned(), raw_rfc5322.to_vec());
+    };
+
+    let headers_lower = headers.to_ascii_lowercase();
+    if headers_lower.contains("multipart/alternative") {
+        // Prefer HTML alternative part if present inside multipart/alternative.
+        if let Some(html_pos) = body.to_ascii_lowercase().find("content-type: text/html")
+            && let Some((_, after_ct)) = body[html_pos..]
+                .split_once("\r\n\r\n")
+                .or_else(|| body[html_pos..].split_once("\n\n"))
+        {
+            let trimmed_part = after_ct
+                .split("\r\n--")
+                .next()
+                .or_else(|| after_ct.split("\n--").next())
+                .unwrap_or(after_ct)
+                .trim_end();
+            return ("text/html".to_owned(), trimmed_part.as_bytes().to_vec());
+        }
+    }
+
+    let mime_type = if headers_lower.contains("content-type: text/html") {
+        "text/html"
+    } else {
+        "text/plain"
+    };
+    (mime_type.to_owned(), body.as_bytes().to_vec())
 }
