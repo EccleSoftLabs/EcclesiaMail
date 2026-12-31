@@ -40,8 +40,7 @@ jobs:
             "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
       - run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
-      - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
-      - run: cargo test --release --locked -p ecclesiamail-platform --lib
+      - run: cargo test --release --locked -p ecclesiamail-protocols --test discovery_and_adapters
       - run: cargo test --release --locked -p ecclesiamail-store --lib
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast

@@ -1218,5 +1218,12 @@
   "onboarding.verify_failed_title": "Could not sign in to this account",
   "onboarding.switch_to_proton_bridge": "Switch to Proton Mail Bridge (127.0.0.1)",
   "onboarding.save_without_testing": "Save without testing",
-  "onboarding.save_account_changes": "Verify & save changes"
+  "onboarding.save_account_changes": "Verify & save changes",
+  "about.whats_new_v0100_title": "Release v0.10.0",
+  "about.whats_new_v0100_date": "Dec 31, 2026",
+  "about.whats_new_v0100_item_1": "Added editable two-line account rows in the sidebar and Settings -> Accounts with spanning provider logos, live connection status badges, inline renaming, context menu actions, and an Edit Account mode that tests credentials live before saving",
+  "about.whats_new_v0100_item_2": "Calibrated Light and Dark icon stroke weights (Classic 1.75/1.65 px, Kubai Line 1.80/1.65 px, Light ink lightness 0.42) and normalized sidebar chevron, sort, and plus icon sizing uniformly across all four icon packs including Kubai Layered",
+  "about.whats_new_v0100_item_3": "Completed all 43 audit reliability fixes: automatic startup sync, Gmail initial full-sync and 404 recovery, two-way remote flag and deletion reconciliation, persistent offline triage mutation replay, startup Outbox retry backoff, lossless Undo Send and 10-second draft autosave, and server Sent copy append",
+  "about.whats_new_v0100_item_4": "Upgraded everyday workflows across all connected accounts: multi-account Undo, Block Sender, Rules, all-mailbox search, full-vault .mbox export with native Save As dialog, HTML-fallback snippets, temp-folder PDF printing, direct HTTPS image loading with privacy warning, and automatic cleanup of sample demo data on first real account",
+  "about.whats_new_v0100_item_5": "Added configurable Quiet Hours start and end hour pickers, persisted trusted S/MIME certificates for signature verification with management in Privacy Settings, honest local-only Snooze and offline Smart Features notices, and automatic cleanup of ephemeral test vault folders"
 }
