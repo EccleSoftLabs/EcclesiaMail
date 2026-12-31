@@ -13,7 +13,9 @@ use std::time::Duration;
 use ecclesiamail_core::{
     DraftAttachment, LintCode, LintError, ProviderBrand, ProviderKind, build_and_lint_rfc5322,
 };
-use nsh_base::rich_editor::view::{RichEditorPastedFiles, rich_editor};
+use nsh_base::rich_editor::view::{
+    RichEditorChange, RichEditorPastedFiles, RichEditorSelection, rich_editor,
+};
 use nsh_base::{SelectItem, theme};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
@@ -943,12 +945,12 @@ fn composer_surface(
                                     ))))
                                     .auto_correct(true)
                                     .bubble_menu(rich_bubble_menu(bubble_ed, rich_rev))
-                                    .on_change(move |_| {
+                                    .on_change(move |_: &RichEditorChange| {
                                         store.draft_html.set(chg_ed.to_html());
                                         store.draft_body.set(chg_ed.to_plain_text());
                                         rich_rev.update(|n| *n += 1);
                                     })
-                                    .on_selection_change(move |_| {
+                                    .on_selection_change(move |_: &RichEditorSelection| {
                                         rich_rev.update(|n| *n += 1);
                                     })
                                     .on_paste_files(move |pasted: &RichEditorPastedFiles| {

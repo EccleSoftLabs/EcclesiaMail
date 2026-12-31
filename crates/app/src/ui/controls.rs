@@ -343,8 +343,8 @@ pub fn ui_switch(
 
 /// Styled dropdown select backed by `nsh_ui::select()` with unified field trigger, trailing
 /// chevron, checkmark selection rows, and anchored popup surface.
-pub fn ui_select(
-    items: impl IntoReactive<Vec<SelectItem>>,
+pub fn ui_select<M>(
+    items: impl nsh_core::element::IntoProp<Vec<SelectItem>, M>,
     selected_value: impl Fn() -> Option<SharedString> + Copy + 'static,
     display_label: impl Fn() -> SharedString + 'static,
     a11y_label: impl Fn() -> Option<SharedString> + 'static,

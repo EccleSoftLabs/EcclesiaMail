@@ -4,7 +4,7 @@
 //! signatures effortlessly using NSH's pure-Rust ProseMirror/Tiptap WYSIWYG editor, one-click
 //! starter templates, inline logo/image picker, and an optional raw HTML source toggle.
 
-use nsh_base::rich_editor::view::rich_editor;
+use nsh_base::rich_editor::view::{RichEditorChange, RichEditorSelection, rich_editor};
 use nsh_base::{SelectItem, theme};
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
@@ -508,13 +508,13 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                                         "signature.builder_title"
                                     ))))
                                     .bubble_menu(rich_bubble_menu(bubble_ed, rev))
-                                    .on_change(move |_| {
+                                    .on_change(move |_: &RichEditorChange| {
                                         let html = on_chg_ed.to_html();
                                         html_source_input.set(html.clone());
                                         on_chg_prev.set_html(&html);
                                         rev.update(|n| *n += 1);
                                     })
-                                    .on_selection_change(move |_| {
+                                    .on_selection_change(move |_: &RichEditorSelection| {
                                         rev.update(|n| *n += 1);
                                     })
                                     .flex_1(),
