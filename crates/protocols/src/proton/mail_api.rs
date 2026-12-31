@@ -336,12 +336,11 @@ impl ProtonDirectAdapter {
         &self,
         email: &str,
     ) -> ProtonResult<ProtonRecipientKeyLookup> {
+        let keys_url =
+            url::Url::parse_with_params(&self.endpoint("core/v4/keys"), &[("Email", email.trim())])
+                .map_err(|err| ProtonError::Parse(format!("proton recipient keys url: {err}")))?;
         let resp = self
-            .attach_headers(
-                self.http
-                    .get(self.endpoint("core/v4/keys"))
-                    .query(&[("Email", email.trim())]),
-            )
+            .attach_headers(self.http.get(keys_url.as_str()))
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton recipient keys GET: {err}")))?;
@@ -858,7 +857,7 @@ impl EmailProvider for ProtonDirectAdapter {
                     .iter()
                     .map(|r| {
                         json!({
-                            "Name": r.display_name.as_deref().unwrap_or(&r.address),
+                            "Name": r.name.as_deref().unwrap_or(&r.address),
                             "Address": r.address,
                         })
                     })
@@ -873,7 +872,7 @@ impl EmailProvider for ProtonDirectAdapter {
                             "Sender": {
                                 "Name": message
                                     .from
-                                    .display_name
+                                    .name
                                     .as_deref()
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(&sender_addr.display_name),

@@ -645,7 +645,7 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> Zeroi
     type HmacSha256 = Hmac<Sha256>;
     let mut u = [0u8; 32];
     let mut out = Zeroizing::new([0u8; 32]);
-    let Ok(mut mac) = HmacSha256::new_from_slice(password) else {
+    let Ok(mut mac) = <HmacSha256 as hmac::Mac>::new_from_slice(password) else {
         return out;
     };
     mac.update(salt);
@@ -654,7 +654,7 @@ fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> Zeroi
     out.copy_from_slice(&u);
 
     for _ in 1..iterations.max(1) {
-        let Ok(mut iter_mac) = HmacSha256::new_from_slice(password) else {
+        let Ok(mut iter_mac) = <HmacSha256 as hmac::Mac>::new_from_slice(password) else {
             break;
         };
         iter_mac.update(&u);
@@ -1222,7 +1222,7 @@ fn assemble_aster_rfc5322(item: &Value, envelope_json: &Value) -> Vec<u8> {
     let chosen_body = body_html.unwrap_or(body_text);
     let mime_type = if is_html { "text/html" } else { "text/plain" };
 
-    let fmt_addr = |a: &EmailAddress| match &a.display_name {
+    let fmt_addr = |a: &EmailAddress| match &a.name {
         Some(n) if !n.is_empty() => format!("\"{}\" <{}>", n.replace('"', "'"), a.address),
         _ => a.address.clone(),
     };
@@ -1397,12 +1397,13 @@ impl AsterDirectAdapter {
         let identity = self.config.device_identity.as_ref().ok_or_else(|| {
             ProtocolError::InvalidInput("AsterDeviceIdentity required to poll pairing".to_owned())
         })?;
+        let status_url = url::Url::parse_with_params(
+            &self.aster_endpoint("core/v1/auth/device/code/status"),
+            &[("code", code.trim())],
+        )
+        .map_err(|err| ProtocolError::Parse(format!("aster code/status url: {err}")))?;
         let resp = self
-            .attach_aster_headers(
-                self.http
-                    .get(self.aster_endpoint("core/v1/auth/device/code/status"))
-                    .query(&[("code", code.trim())]),
-            )
+            .attach_aster_headers(self.http.get(status_url.as_str()))
             .send()
             .await
             .map_err(|err| ProtocolError::Transport(format!("aster code/status GET: {err}")))?;
@@ -1835,12 +1836,13 @@ impl EmailProvider for AsterDirectAdapter {
                 ));
             };
 
+            let list_url = url::Url::parse_with_params(
+                &self.aster_endpoint("bridge/v1/messages"),
+                &[("folder", cursor.mailbox_id.as_str()), ("limit", "50")],
+            )
+            .map_err(|err| ProtocolError::Parse(format!("aster messages url: {err}")))?;
             let resp = self
-                .attach_aster_headers(
-                    self.http
-                        .get(self.aster_endpoint("bridge/v1/messages"))
-                        .query(&[("folder", cursor.mailbox_id.as_str()), ("limit", "50")]),
-                )
+                .attach_aster_headers(self.http.get(list_url.as_str()))
                 .bearer_auth(sess.access_token.as_str())
                 .send()
                 .await
@@ -2086,7 +2088,7 @@ impl EmailProvider for AsterDirectAdapter {
             if is_html {
                 payload["body_html"] = Value::String(body.to_owned());
             }
-            if let Some(ref name) = message.from.display_name
+            if let Some(ref name) = message.from.name
                 && !name.trim().is_empty()
             {
                 payload["sender_display_name"] = Value::String(name.trim().to_owned());
