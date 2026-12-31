@@ -12644,13 +12644,15 @@ fn format_day_divider(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> 
     }
 }
 
-fn format_clock_time(dt: chrono::DateTime<Local>) -> String {
-    let meridiem = if dt.hour() < 12 {
-        t!("date.am")
-    } else {
-        t!("date.pm")
-    };
+fn format_clock_time_with_meridiem(dt: chrono::DateTime<Local>, am: &str, pm: &str) -> String {
+    let meridiem = if dt.hour() < 12 { am } else { pm };
     format!("{} {meridiem}", dt.format("%-I:%M"))
+}
+
+fn format_clock_time(dt: chrono::DateTime<Local>) -> String {
+    let am = t!("date.am");
+    let pm = t!("date.pm");
+    format_clock_time_with_meridiem(dt, &am, &pm)
 }
 
 fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> (String, String) {
@@ -13493,11 +13495,21 @@ mod tests {
             .single()
             .expect("valid afternoon");
 
-        let am = t!("date.am");
-        let pm = t!("date.pm");
-        assert_eq!(format_clock_time(midnight), format!("12:15 {am}"));
-        assert_eq!(format_clock_time(morning), format!("8:30 {am}"));
-        assert_eq!(format_clock_time(noon), format!("12:00 {pm}"));
-        assert_eq!(format_clock_time(afternoon), format!("4:42 {pm}"));
+        assert_eq!(
+            format_clock_time_with_meridiem(midnight, "AM", "PM"),
+            "12:15 AM"
+        );
+        assert_eq!(
+            format_clock_time_with_meridiem(morning, "AM", "PM"),
+            "8:30 AM"
+        );
+        assert_eq!(
+            format_clock_time_with_meridiem(noon, "AM", "PM"),
+            "12:00 PM"
+        );
+        assert_eq!(
+            format_clock_time_with_meridiem(afternoon, "AM", "PM"),
+            "4:42 PM"
+        );
     }
 }

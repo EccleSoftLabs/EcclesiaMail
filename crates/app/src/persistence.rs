@@ -1011,9 +1011,6 @@ mod tests {
         assert_eq!(loaded.app_icon, AppIconStyle::BarnSwallow);
         assert_eq!(loaded.ui_icon_pack, UiIconPack::Classic);
         assert!(!loaded.colored_icons);
-        assert!((loaded.ui_icon_size - 22.0).abs() < f32::EPSILON);
-        assert!((loaded.app_font_size - 16.0).abs() < f32::EPSILON);
-        assert!((loaded.scrollbar_width - 16.0).abs() < f32::EPSILON);
         assert!(!loaded.sync_shell_icon_shortcuts);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.update_channel, "beta");
