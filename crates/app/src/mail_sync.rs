@@ -1,6 +1,7 @@
 //! Real multi-protocol network bridge connecting `crates/app` to `crates/protocols`
-//! (`ImapAdapter`, `send_via_esmtp_tls13`, `JmapAdapter`, `GmailRestAdapter`,
-//! `GraphEwsEasAdapter`, `Pop3Adapter`, and bridgeless `ProtonDirectAdapter`).
+//! (`ImapAdapter`, `send_via_esmtp_with_tls_config`, `JmapAdapter`, `GmailRestAdapter`,
+//! `GraphEwsEasAdapter`, `Pop3Adapter`, bridgeless `ProtonDirectAdapter`, bridgeless
+//! `AsterDirectAdapter`, and localhost Proton Mail Bridge / Aster Bridge transports).
 //!
 //! All credentials are stored AEAD-encrypted inside `VaultPool`'s `accounts.credentials_enc`
 //! column as JSON-encoded [`AccountConnectionProfile`] records, zeroized on drop, and redacted
@@ -8,11 +9,18 @@
 
 use std::fmt;
 
-use ecclesiamail_core::{AccountId, AccountRecord, MailboxRole, MessageFlags, ProviderKind};
-use ecclesiamail_protocols::discovery::{
-    DiscoveredAccountConfig, DiscoveredTransport, IspdbKind, TlsMode, extract_domain, lookup_ispdb,
+use ecclesiamail_core::{
+    AccountId, AccountRecord, BridgeTransportMode, MailboxRole, MessageFlags, ProviderKind,
 };
-use ecclesiamail_protocols::dispatch::{EsmtpConfig, SmtpAuth, send_via_esmtp_tls13};
+use ecclesiamail_protocols::aster_direct::{
+    ASTER_BRIDGE_DEFAULT_IMAP_PORT, ASTER_BRIDGE_DEFAULT_JMAP_PORT, ASTER_BRIDGE_DEFAULT_SMTP_PORT,
+    AsterDirectAdapter, AsterDirectConfig, DEFAULT_ASTER_API_BASE,
+};
+use ecclesiamail_protocols::discovery::{
+    DiscoveredAccountConfig, DiscoveredTransport, IspdbKind, TlsMode,
+    build_loopback_bridge_tls_config, extract_domain, is_loopback_host, lookup_ispdb,
+};
+use ecclesiamail_protocols::dispatch::{EsmtpConfig, SmtpAuth, send_via_esmtp_with_tls_config};
 use ecclesiamail_protocols::gmail::{DEFAULT_GMAIL_API_BASE, GmailConfig, GmailRestAdapter};
 use ecclesiamail_protocols::graph_ews_eas::{
     DEFAULT_GRAPH_API_BASE, GraphEwsEasAdapter, GraphEwsEasConfig,
@@ -144,6 +152,15 @@ pub struct AccountConnectionProfile {
     /// Cached Proton Direct session obtained via SRP-6a.
     #[serde(default)]
     pub proton_session: Option<StoredProtonSession>,
+    /// Direct vs official localhost desktop bridge transport (`127.0.0.1`) for Proton / Aster.
+    #[serde(default)]
+    pub bridge_mode: BridgeTransportMode,
+    /// Optional pinned SHA-256 certificate fingerprint for a localhost bridge (`127.0.0.1`).
+    #[serde(default)]
+    pub bridge_tls_sha256: Option<String>,
+    /// Ephemeral 6-digit 2FA TOTP code used only during initial Proton Direct sign-in (never stored).
+    #[serde(skip_serializing, default)]
+    pub two_factor_code: Option<String>,
 }
 
 impl fmt::Debug for AccountConnectionProfile {
@@ -151,12 +168,17 @@ impl fmt::Debug for AccountConnectionProfile {
         f.debug_struct("AccountConnectionProfile")
             .field("email", &self.email)
             .field("provider", &self.provider)
+            .field("bridge_mode", &self.bridge_mode)
             .field("inbound_host", &self.inbound_host)
             .field("inbound_port", &self.inbound_port)
             .field("smtp_host", &self.smtp_host)
             .field("smtp_port", &self.smtp_port)
             .field("jmap_session_url", &self.jmap_session_url)
             .field("secret", &"[REDACTED]")
+            .field(
+                "two_factor_code",
+                &self.two_factor_code.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("use_xoauth2", &self.use_xoauth2)
             .finish_non_exhaustive()
     }
@@ -165,6 +187,9 @@ impl fmt::Debug for AccountConnectionProfile {
 impl Drop for AccountConnectionProfile {
     fn drop(&mut self) {
         self.secret.zeroize();
+        if let Some(code) = &mut self.two_factor_code {
+            code.zeroize();
+        }
     }
 }
 
@@ -183,6 +208,14 @@ pub struct ManualServerOverrides {
     pub oauth_client_id: Option<String>,
     /// Whether the provided credential should be treated as an OAuth2 bearer token.
     pub use_xoauth2: bool,
+    /// Direct vs official localhost desktop bridge mode (`127.0.0.1`).
+    pub bridge_mode: BridgeTransportMode,
+    /// Optional SHA-256 certificate fingerprint for localhost bridges.
+    pub bridge_tls_sha256: Option<String>,
+    /// Optional 6-digit TOTP 2FA code for Proton Direct login.
+    pub two_factor_code: Option<String>,
+    /// Optional custom HTTPS API root URL (e.g., self-hosted Aster Mail instance).
+    pub api_base_url: Option<String>,
 }
 
 impl AccountConnectionProfile {
@@ -225,12 +258,51 @@ impl AccountConnectionProfile {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             proton_session: None,
+            bridge_mode: overrides.bridge_mode,
+            bridge_tls_sha256: overrides
+                .bridge_tls_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            two_factor_code: overrides
+                .two_factor_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         };
 
         if let Some(cfg) = discovered {
             profile.apply_discovered_transport(&cfg.transport);
         } else if let Some(entry) = lookup_ispdb(&domain) {
             profile.apply_ispdb_entry(entry);
+        }
+
+        // Apply official localhost Bridge defaults when the user chooses a Bridge transport.
+        match overrides.bridge_mode {
+            BridgeTransportMode::AsterBridgeJmap => {
+                profile.jmap_session_url = Some(format!(
+                    "https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap"
+                ));
+            }
+            BridgeTransportMode::AsterBridgeImap => {
+                profile.inbound_host = Some("127.0.0.1".to_owned());
+                profile.inbound_port = Some(ASTER_BRIDGE_DEFAULT_IMAP_PORT);
+                profile.inbound_tls = Some(TlsMode::StartTls);
+                profile.smtp_host = Some("127.0.0.1".to_owned());
+                profile.smtp_port = Some(ASTER_BRIDGE_DEFAULT_SMTP_PORT);
+                profile.smtp_tls = Some(TlsMode::StartTls);
+            }
+            BridgeTransportMode::ProtonBridge => {
+                profile.inbound_host = Some("127.0.0.1".to_owned());
+                profile.inbound_port = Some(1143);
+                profile.inbound_tls = Some(TlsMode::StartTls);
+                profile.smtp_host = Some("127.0.0.1".to_owned());
+                profile.smtp_port = Some(1025);
+                profile.smtp_tls = Some(TlsMode::StartTls);
+            }
+            BridgeTransportMode::Direct => {}
         }
 
         // Fill sensible domain defaults when IMAP/POP3 hosts were not discovered.
@@ -272,7 +344,21 @@ impl AccountConnectionProfile {
             ProviderKind::MicrosoftGraph if profile.api_base_url.is_none() => {
                 profile.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
             }
+            ProviderKind::AsterPack if profile.bridge_mode == BridgeTransportMode::Direct => {
+                if profile.api_base_url.is_none() {
+                    profile.api_base_url = Some(DEFAULT_ASTER_API_BASE.to_owned());
+                }
+            }
             _ => {}
+        }
+
+        if let Some(base) = overrides
+            .api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            profile.api_base_url = Some(base.to_owned());
         }
 
         // Apply explicit manual user overrides last.
@@ -282,7 +368,10 @@ impl AccountConnectionProfile {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if profile.provider == ProviderKind::Jmap && host.starts_with("https://") {
+            if (profile.provider == ProviderKind::Jmap
+                || profile.bridge_mode == BridgeTransportMode::AsterBridgeJmap)
+                && (host.starts_with("https://") || host.starts_with("http://"))
+            {
                 profile.jmap_session_url = Some(host.to_owned());
             } else {
                 profile.inbound_host = Some(host.to_owned());
@@ -290,11 +379,15 @@ impl AccountConnectionProfile {
         }
         if let Some(port) = overrides.inbound_port.filter(|&p| p > 0) {
             profile.inbound_port = Some(port);
-            profile.inbound_tls = Some(if port == 143 || port == 110 {
+            profile.inbound_tls = Some(if matches!(port, 143 | 110 | 1143) {
                 TlsMode::StartTls
             } else {
                 TlsMode::ImplicitTls
             });
+            if profile.bridge_mode == BridgeTransportMode::AsterBridgeJmap {
+                profile.jmap_session_url =
+                    Some(format!("https://127.0.0.1:{port}/.well-known/jmap"));
+            }
         }
         if let Some(host) = overrides
             .smtp_host
@@ -306,7 +399,7 @@ impl AccountConnectionProfile {
         }
         if let Some(port) = overrides.smtp_port.filter(|&p| p > 0) {
             profile.smtp_port = Some(port);
-            profile.smtp_tls = Some(if port == 587 || port == 25 {
+            profile.smtp_tls = Some(if matches!(port, 587 | 25 | 1025) {
                 TlsMode::StartTls
             } else {
                 TlsMode::ImplicitTls
@@ -473,8 +566,8 @@ pub const fn provider_display_label(provider: ProviderKind) -> &'static str {
         ProviderKind::ExchangeEas => "Exchange (ActiveSync)",
         ProviderKind::Pop3 => "POP3 + SMTP",
         ProviderKind::ProtonDirect => "Proton Mail",
-        ProviderKind::AsterPack => "Aster Mail (Add-on)",
-        ProviderKind::TutaPack => "Tuta (Add-on)",
+        ProviderKind::AsterPack => "Aster Mail",
+        ProviderKind::TutaPack => "Tuta",
     }
 }
 
@@ -625,7 +718,13 @@ fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter,
         .filter(|h| !h.trim().is_empty())
         .ok_or_else(|| "Missing IMAP server host for this account.".to_owned())?;
     let port = profile.inbound_port.unwrap_or(993);
-    let tls_mode = profile.inbound_tls.unwrap_or(TlsMode::ImplicitTls);
+    let tls_mode = profile
+        .inbound_tls
+        .unwrap_or(if matches!(port, 143 | 1143) {
+            TlsMode::StartTls
+        } else {
+            TlsMode::ImplicitTls
+        });
     if profile.secret.is_empty() {
         return Err("Missing password or token for this account.".to_owned());
     }
@@ -640,13 +739,56 @@ fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter,
             password: Zeroizing::new(profile.secret.clone()),
         }
     };
-    Ok(ImapAdapter::new(ImapConfig {
-        host,
+    let mut adapter = ImapAdapter::new(ImapConfig {
+        host: host.clone(),
         port,
         tls_mode,
         auth,
         enable_compress_deflate: true,
-    }))
+    });
+    if is_loopback_host(&host) {
+        let bridge_tls =
+            build_loopback_bridge_tls_config(&host, profile.bridge_tls_sha256.as_deref())
+                .map_err(|e| plain_protocol_error(&e))?;
+        adapter = adapter.with_tls_config(bridge_tls);
+    }
+    Ok(adapter)
+}
+
+fn build_jmap_adapter(
+    profile: &AccountConnectionProfile,
+    session_url: String,
+) -> Result<JmapAdapter, String> {
+    if profile.secret.is_empty() {
+        return Err("Missing JMAP API token or Bridge password for this account.".to_owned());
+    }
+    let cfg = JmapConfig {
+        session_url: session_url.clone(),
+        bearer_token: Zeroizing::new(profile.secret.clone()),
+        account_id: None,
+    };
+    let is_local = url::Url::parse(&session_url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    if is_local {
+        JmapAdapter::new_for_loopback_bridge(cfg).map_err(|e| plain_protocol_error(&e))
+    } else {
+        JmapAdapter::new(cfg).map_err(|e| plain_protocol_error(&e))
+    }
+}
+
+fn build_aster_direct_adapter(
+    profile: &AccountConnectionProfile,
+) -> Result<AsterDirectAdapter, String> {
+    let cfg = AsterDirectConfig::new(
+        profile.effective_username(),
+        profile.secret.as_str(),
+        profile.api_base_url.as_deref(),
+        profile.jmap_session_url.clone(),
+    )
+    .map_err(|e| plain_protocol_error(&e))?;
+    AsterDirectAdapter::new(cfg).map_err(|e| plain_protocol_error(&e))
 }
 
 fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig, String> {
@@ -656,11 +798,13 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
         .filter(|h| !h.trim().is_empty())
         .ok_or_else(|| "Missing SMTP server host for this account.".to_owned())?;
     let port = profile.smtp_port.unwrap_or(465);
-    let tls_mode = profile.smtp_tls.unwrap_or(if port == 587 {
-        TlsMode::StartTls
-    } else {
-        TlsMode::ImplicitTls
-    });
+    let tls_mode = profile
+        .smtp_tls
+        .unwrap_or(if matches!(port, 587 | 25 | 1025) {
+            TlsMode::StartTls
+        } else {
+            TlsMode::ImplicitTls
+        });
     if profile.secret.is_empty() {
         return Err("Missing SMTP password or token for this account.".to_owned());
     }
@@ -694,6 +838,24 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
     })
 }
 
+async fn send_esmtp_for_profile(
+    profile: &AccountConnectionProfile,
+    outbound: &OutboundMessage,
+) -> Result<SendReceipt, String> {
+    let smtp = build_esmtp_config(profile)?;
+    let custom_tls = if is_loopback_host(&smtp.host) {
+        Some(
+            build_loopback_bridge_tls_config(&smtp.host, profile.bridge_tls_sha256.as_deref())
+                .map_err(|e| plain_protocol_error(&e))?,
+        )
+    } else {
+        None
+    };
+    send_via_esmtp_with_tls_config(&smtp, outbound, custom_tls)
+        .await
+        .map_err(|e| plain_protocol_error(&e))
+}
+
 async fn resolve_proton_session(
     profile: &AccountConnectionProfile,
 ) -> Result<(ProtonSession, Option<StoredProtonSession>), String> {
@@ -705,7 +867,7 @@ async fn resolve_proton_session(
     }
     let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
         .map_err(|e| plain_proton_error(&e))?;
-    let session = auth_client
+    let mut session = auth_client
         .login_srp(
             &profile.effective_username(),
             profile.secret.as_bytes(),
@@ -713,8 +875,56 @@ async fn resolve_proton_session(
         )
         .await
         .map_err(|e| plain_proton_error(&e))?;
+    if session.two_factor_pending {
+        let Some(code) = profile
+            .two_factor_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            return Err(
+                "Proton Mail two-factor authentication (2FA) is enabled. Enter your 6-digit authenticator code and try again."
+                    .to_owned(),
+            );
+        };
+        auth_client
+            .submit_totp(&mut session, code)
+            .await
+            .map_err(|e| plain_proton_error(&e))?;
+    }
     let stored = StoredProtonSession::from(&session);
     Ok((session, Some(stored)))
+}
+
+async fn sync_proton_direct_with_refresh(
+    profile: &AccountConnectionProfile,
+    max_messages: usize,
+) -> Result<(Vec<FetchedRemoteMessage>, Option<StoredProtonSession>), String> {
+    let (session, mut new_stored) = resolve_proton_session(profile).await?;
+    let cfg = ProtonDirectConfig::new(session.clone(), profile.api_base_url.as_deref(), None)
+        .map_err(|e| plain_proton_error(&e))?;
+    let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+    match sync_via_provider(&adapter, max_messages).await {
+        Ok(fetched) => Ok((fetched, new_stored)),
+        Err(first_err) if profile.proton_session.is_some() && !session.refresh_token.is_empty() => {
+            // Attempt one seamless token refresh via POST /auth/v4/refresh before surfacing auth failure.
+            let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
+                .map_err(|_| first_err.clone())?;
+            let refreshed = auth_client
+                .refresh_session(&session)
+                .await
+                .map_err(|_| first_err.clone())?;
+            new_stored = Some(StoredProtonSession::from(&refreshed));
+            let retry_cfg =
+                ProtonDirectConfig::new(refreshed, profile.api_base_url.as_deref(), None)
+                    .map_err(|e| plain_proton_error(&e))?;
+            let retry_adapter =
+                ProtonDirectAdapter::new(retry_cfg).map_err(|e| plain_proton_error(&e))?;
+            let fetched = sync_via_provider(&retry_adapter, max_messages).await?;
+            Ok((fetched, new_stored))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Synchronizes one connected external account over its real protocol adapter.
@@ -738,15 +948,7 @@ pub async fn sync_account_live(
                 .jmap_session_url
                 .clone()
                 .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
-            if profile.secret.is_empty() {
-                return Err("Missing JMAP API token for this account.".to_owned());
-            }
-            let adapter = JmapAdapter::new(JmapConfig {
-                session_url,
-                bearer_token: Zeroizing::new(profile.secret.clone()),
-                account_id: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
+            let adapter = build_jmap_adapter(profile, session_url)?;
             sync_via_provider(&adapter, max_messages).await?
         }
         ProviderKind::Gmail => {
@@ -789,9 +991,9 @@ pub async fn sync_account_live(
             if profile.secret.is_empty() {
                 return Err("Missing POP3 password for this account.".to_owned());
             }
-            let adapter = Pop3Adapter::new(
+            let mut adapter = Pop3Adapter::new(
                 Pop3Config {
-                    host,
+                    host: host.clone(),
                     port: profile.inbound_port.unwrap_or(995),
                     tls_mode: profile.inbound_tls.unwrap_or(TlsMode::ImplicitTls),
                     username: profile.effective_username(),
@@ -800,19 +1002,45 @@ pub async fn sync_account_live(
                 },
                 Pop3UidlLedger::new(),
             );
+            if is_loopback_host(&host) {
+                let bridge_tls =
+                    build_loopback_bridge_tls_config(&host, profile.bridge_tls_sha256.as_deref())
+                        .map_err(|e| plain_protocol_error(&e))?;
+                adapter = adapter.with_tls_config(bridge_tls);
+            }
             sync_via_provider(&adapter, max_messages).await?
         }
         ProviderKind::ProtonDirect => {
-            let (session, new_stored) = resolve_proton_session(profile).await?;
-            updated_proton_session = new_stored;
-            let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
-                .map_err(|e| plain_proton_error(&e))?;
-            let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
-            sync_via_provider(&adapter, max_messages).await?
+            if profile.bridge_mode == BridgeTransportMode::ProtonBridge {
+                let adapter = build_imap_adapter(profile)?;
+                sync_via_provider(&adapter, max_messages).await?
+            } else {
+                let (msgs, new_stored) =
+                    sync_proton_direct_with_refresh(profile, max_messages).await?;
+                updated_proton_session = new_stored;
+                msgs
+            }
         }
-        ProviderKind::AsterPack | ProviderKind::TutaPack => {
+        ProviderKind::AsterPack => match profile.bridge_mode {
+            BridgeTransportMode::AsterBridgeJmap => {
+                let session_url = profile.jmap_session_url.clone().unwrap_or_else(|| {
+                    format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
+                });
+                let adapter = build_jmap_adapter(profile, session_url)?;
+                sync_via_provider(&adapter, max_messages).await?
+            }
+            BridgeTransportMode::AsterBridgeImap => {
+                let adapter = build_imap_adapter(profile)?;
+                sync_via_provider(&adapter, max_messages).await?
+            }
+            BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                let adapter = build_aster_direct_adapter(profile)?;
+                sync_via_provider(&adapter, max_messages).await?
+            }
+        },
+        ProviderKind::TutaPack => {
             return Err(
-                "This provider requires its signed add-on pack, which is not yet enabled in this release."
+                "Tuta uses a closed proprietary protocol without public IMAP/JMAP access. Connect a local IMAP gateway via Custom IMAP, or await official Tuta partner API access."
                     .to_owned(),
             );
         }
@@ -836,26 +1064,13 @@ pub async fn send_message_live(
     outbound: &OutboundMessage,
 ) -> Result<SendReceipt, String> {
     match account.provider {
-        ProviderKind::Imap | ProviderKind::Pop3 => {
-            let smtp = build_esmtp_config(profile)?;
-            send_via_esmtp_tls13(&smtp, outbound)
-                .await
-                .map_err(|e| plain_protocol_error(&e))
-        }
+        ProviderKind::Imap | ProviderKind::Pop3 => send_esmtp_for_profile(profile, outbound).await,
         ProviderKind::Jmap => {
             let session_url = profile
                 .jmap_session_url
                 .clone()
                 .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
-            if profile.secret.is_empty() {
-                return Err("Missing JMAP API token for this account.".to_owned());
-            }
-            let adapter = JmapAdapter::new(JmapConfig {
-                session_url,
-                bearer_token: Zeroizing::new(profile.secret.clone()),
-                account_id: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
+            let adapter = build_jmap_adapter(profile, session_url)?;
             adapter
                 .send_message(outbound)
                 .await
@@ -900,17 +1115,41 @@ pub async fn send_message_live(
                 .map_err(|e| plain_protocol_error(&e))
         }
         ProviderKind::ProtonDirect => {
-            let (session, _) = resolve_proton_session(profile).await?;
-            let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
-                .map_err(|e| plain_proton_error(&e))?;
-            let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
-            adapter
-                .send_message(outbound)
-                .await
-                .map_err(|e| plain_protocol_error(&e))
+            if profile.bridge_mode == BridgeTransportMode::ProtonBridge {
+                send_esmtp_for_profile(profile, outbound).await
+            } else {
+                let (session, _) = resolve_proton_session(profile).await?;
+                let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
+                    .map_err(|e| plain_proton_error(&e))?;
+                let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
+            }
         }
-        ProviderKind::AsterPack | ProviderKind::TutaPack => Err(
-            "This provider requires its signed add-on pack, which is not yet enabled in this release."
+        ProviderKind::AsterPack => match profile.bridge_mode {
+            BridgeTransportMode::AsterBridgeJmap => {
+                let session_url = profile.jmap_session_url.clone().unwrap_or_else(|| {
+                    format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
+                });
+                let adapter = build_jmap_adapter(profile, session_url)?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
+            }
+            BridgeTransportMode::AsterBridgeImap => send_esmtp_for_profile(profile, outbound).await,
+            BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                let adapter = build_aster_direct_adapter(profile)?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
+            }
+        },
+        ProviderKind::TutaPack => Err(
+            "Tuta uses a closed proprietary protocol without public SMTP/JMAP submission. Use Custom IMAP/SMTP with a local gateway or await official Tuta partner access."
                 .to_owned(),
         ),
         ProviderKind::LocalOnly => Err(
@@ -948,21 +1187,67 @@ pub async fn test_account_connection(
                 .jmap_session_url
                 .clone()
                 .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
-            if profile.secret.is_empty() {
-                return Err("Missing JMAP API token.".to_owned());
-            }
-            let adapter = JmapAdapter::new(JmapConfig {
-                session_url,
-                bearer_token: Zeroizing::new(profile.secret.clone()),
-                account_id: None,
-            })
-            .map_err(|e| plain_protocol_error(&e))?;
+            let adapter = build_jmap_adapter(profile, session_url)?;
             let session = adapter
                 .fetch_session()
                 .await
                 .map_err(|e| plain_protocol_error(&e))?;
             Ok(format!("Connected as {} via JMAP.", session.username))
         }
+        ProviderKind::ProtonDirect if profile.bridge_mode == BridgeTransportMode::ProtonBridge => {
+            let adapter = build_imap_adapter(profile)?;
+            let caps = adapter
+                .connect_and_probe_capabilities()
+                .await
+                .map_err(|e| plain_protocol_error(&e))?;
+            let rev = if caps.imap4rev2 {
+                "IMAP4rev2"
+            } else {
+                "IMAP4rev1"
+            };
+            Ok(format!(
+                "Connected to Proton Mail Bridge on 127.0.0.1 ({rev})."
+            ))
+        }
+        ProviderKind::AsterPack => match profile.bridge_mode {
+            BridgeTransportMode::AsterBridgeJmap => {
+                let session_url = profile.jmap_session_url.clone().unwrap_or_else(|| {
+                    format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
+                });
+                let adapter = build_jmap_adapter(profile, session_url)?;
+                let session = adapter
+                    .fetch_session()
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))?;
+                Ok(format!(
+                    "Connected to Aster Bridge JMAP on 127.0.0.1 as {}.",
+                    session.username
+                ))
+            }
+            BridgeTransportMode::AsterBridgeImap => {
+                let adapter = build_imap_adapter(profile)?;
+                let caps = adapter
+                    .connect_and_probe_capabilities()
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))?;
+                let rev = if caps.imap4rev2 {
+                    "IMAP4rev2"
+                } else {
+                    "IMAP4rev1"
+                };
+                Ok(format!("Connected to Aster Bridge IMAP on 127.0.0.1 ({rev})."))
+            }
+            BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                let adapter = build_aster_direct_adapter(profile)?;
+                let identity = adapter
+                    .verify_direct_session()
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))?;
+                Ok(format!(
+                    "Connected directly to Aster Mail as {identity} (no bridge required)."
+                ))
+            }
+        },
         ProviderKind::Gmail
         | ProviderKind::MicrosoftGraph
         | ProviderKind::ExchangeEws
@@ -976,8 +1261,9 @@ pub async fn test_account_connection(
                 outcome.fetched.len()
             ))
         }
-        ProviderKind::AsterPack | ProviderKind::TutaPack => {
-            Err("Signed add-on pack is required before connecting this provider.".to_owned())
-        }
+        ProviderKind::TutaPack => Err(
+            "Tuta uses a closed proprietary protocol without public IMAP/JMAP access. Use Custom IMAP/SMTP with a local gateway or await official Tuta partner access."
+                .to_owned(),
+        ),
     }
 }

@@ -8,7 +8,9 @@ pub mod slash;
 
 use std::time::Duration;
 
-use ecclesiamail_core::{DraftAttachment, LintCode, LintError, build_and_lint_rfc5322};
+use ecclesiamail_core::{
+    DraftAttachment, LintCode, LintError, ProviderBrand, ProviderKind, build_and_lint_rfc5322,
+};
 use nsh_base::rich_editor::view::rich_editor;
 use nsh_base::{SelectItem, theme};
 use nsh_core::prelude::*;
@@ -19,8 +21,8 @@ use crate::theme::warning;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DIALOG_CORNER_RADIUS, DialogPlacement, UiIcon,
     dialog_body, dialog_card, dialog_close_button, dialog_header, dismissible_dialog, icon,
-    ui_badge, ui_button, ui_icon_button, ui_input, ui_input_spellcheck, ui_menu, ui_menu_item,
-    ui_menu_separator, ui_select, ui_separator, ui_textarea,
+    provider_logo, ui_badge, ui_button, ui_icon_button, ui_input, ui_input_spellcheck, ui_menu,
+    ui_menu_item, ui_menu_separator, ui_select, ui_separator, ui_textarea,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,6 +458,16 @@ fn composer_surface(
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground),
                         )
+                .child(dynamic(move || {
+                    let from_addr = store.draft_from.get();
+                    let matched_provider = store.accounts.with(|accs| {
+                        accs.iter()
+                            .find(|a| a.email.eq_ignore_ascii_case(&from_addr))
+                            .map_or(ProviderKind::LocalOnly, |a| a.provider)
+                    });
+                    let brand = ProviderBrand::detect(&from_addr, matched_provider);
+                    provider_logo(brand, 20.0).into_element()
+                }))
                 .child(ui_select(
                     from_items,
                     move || Some(SharedString::from(store.draft_from.get())),

@@ -64,6 +64,9 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         // Drafts, favorites, daytime & schedule: warm Amber Gold
         UiIcon::Star
         | UiIcon::StarFilled
+        | UiIcon::Pin
+        | UiIcon::Bookmark
+        | UiIcon::Zap
         | UiIcon::Draft
         | UiIcon::Compose
         | UiIcon::Sun
@@ -103,9 +106,12 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::ReplyAll
         | UiIcon::Forward => pair(199.0, 0.86, 0.43, 0.63),
         // Rules, collaboration, newsletters & tags: warm Tangerine / Rose-Orange
-        UiIcon::Sliders | UiIcon::MessageSquare | UiIcon::Tag | UiIcon::MailOpen | UiIcon::Undo => {
-            pair(20.0, 0.88, 0.48, 0.64)
-        }
+        UiIcon::Sliders
+        | UiIcon::Filter
+        | UiIcon::MessageSquare
+        | UiIcon::Tag
+        | UiIcon::MailOpen
+        | UiIcon::Undo => pair(20.0, 0.88, 0.48, 0.64),
         // System utilities, settings & navigation controls: crisp Indigo-Slate
         UiIcon::Settings
         | UiIcon::Search
@@ -295,11 +301,19 @@ pub enum UiIcon {
     Layers,
     /// Visible eye (restore hidden sidebar items or sections).
     Eye,
+    /// Pin conversation to top of Inbox (Outlook-style pinning).
+    Pin,
+    /// Important marker / bookmark badge (Gmail-style importance).
+    Bookmark,
+    /// Inbox mode / rule filter funnel.
+    Filter,
+    /// Quick Sweep / instant sender automation bolt.
+    Zap,
 }
 
 impl UiIcon {
     /// Total number of registered icons.
-    const COUNT: usize = 80;
+    const COUNT: usize = 84;
 
     const fn index(self) -> usize {
         match self {
@@ -383,6 +397,10 @@ impl UiIcon {
             Self::AtSign => 77,
             Self::Layers => 78,
             Self::Eye => 79,
+            Self::Pin => 80,
+            Self::Bookmark => 81,
+            Self::Filter => 82,
+            Self::Zap => 83,
         }
     }
 
@@ -612,6 +630,12 @@ impl UiIcon {
             Self::Eye => {
                 r#"<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#
             }
+            Self::Pin => {
+                r#"<line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>"#
+            }
+            Self::Bookmark => r#"<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>"#,
+            Self::Filter => r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#,
+            Self::Zap => r#"<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>"#,
         }
     }
 
@@ -698,6 +722,10 @@ impl UiIcon {
             Self::AtSign => line::at_sign(),
             Self::Layers => line::layers(),
             Self::Eye => line::eye(),
+            Self::Pin => line::pin(),
+            Self::Bookmark => line::bookmark(),
+            Self::Filter => line::filter(),
+            Self::Zap => line::zap(),
         }
     }
 
@@ -781,6 +809,10 @@ impl UiIcon {
             Self::AtSign => duotone::at_sign(),
             Self::Layers => duotone::layers(),
             Self::Eye => duotone::eye(),
+            Self::Pin => duotone::pin(),
+            Self::Bookmark => duotone::bookmark(),
+            Self::Filter => duotone::filter(),
+            Self::Zap => duotone::zap(),
         }
     }
 
@@ -866,6 +898,10 @@ impl UiIcon {
             Self::AtSign => layered::at_sign(),
             Self::Layers => layered::layers(),
             Self::Eye => layered::eye(),
+            Self::Pin => layered::pin(),
+            Self::Bookmark => layered::bookmark(),
+            Self::Filter => layered::filter(),
+            Self::Zap => layered::zap(),
         }
     }
 

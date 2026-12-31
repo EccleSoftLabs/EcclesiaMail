@@ -7,18 +7,20 @@ pub mod keymap;
 pub mod palette;
 pub mod thread_list;
 
-use ecclesiamail_core::{MailboxRole, SenderDecision, StreamCategory};
+use ecclesiamail_core::{
+    FocusedTab, GmailCategory, InboxViewMode, MailboxRole, SenderDecision, StreamCategory,
+};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
 
-use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout};
+use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout, WorkspaceSection};
 use crate::triage::keymap::{CommandAction, execute_command};
 use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_badge_reactive, ui_button,
     ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu, ui_menu_item,
-    ui_separator, ui_tab, ui_tabs, ui_tooltip,
+    ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_tooltip,
 };
 
 /// Renders the persistent Outbox list when `MailboxRole::Outbox` or `MailFilterScope::Scheduled`
@@ -209,6 +211,9 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
         let _ = store.active_custom_folder.get();
         let _ = store.active_mail_scope.get();
         let _ = store.thread_labels.get();
+        let _ = store.inbox_view_mode.get();
+        let _ = store.active_focused_tab.get();
+        let _ = store.active_gmail_category.get();
         if initial_mount.with(|first| {
             let was = *first;
             *first = false;
@@ -482,7 +487,7 @@ fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
         .active(|s| s.bg(move || theme().accent))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .tooltip(ui_tooltip(move || {
-            SharedString::from(t!("triage.more_streams"))
+            SharedString::from(t!("triage.inbox_mode_tooltip"))
         }))
         .child(icon(UiIcon::MoreHorizontal, 22.0, move || {
             theme().foreground
@@ -500,24 +505,79 @@ fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.0))
                 .fading_edge_length(move || FadingEdge::both(px(18.0)))
-                .child(ui_tabs().children(STREAMS.iter().map(|&(stream, key)| {
-                    ui_tab(
-                        move || SharedString::from(t!(key)),
-                        move || store.active_stream.get() == stream,
-                        move || store.active_stream.set(stream),
-                    )
-                    .px_2p5()
-                }))),
+                .child(dynamic(move || match store.inbox_view_mode.get() {
+                    InboxViewMode::Streams => ui_tabs()
+                        .children(STREAMS.iter().map(|&(stream, key)| {
+                            ui_tab(
+                                move || SharedString::from(t!(key)),
+                                move || store.active_stream.get() == stream,
+                                move || store.active_stream.set(stream),
+                            )
+                            .px_2p5()
+                        }))
+                        .into_element(),
+                    InboxViewMode::OutlookFocused => ui_tabs()
+                        .children(FocusedTab::ALL.iter().map(|&tab| {
+                            ui_tab(
+                                move || SharedString::from(t!(tab.label_key())),
+                                move || store.active_focused_tab.get() == tab,
+                                move || store.select_focused_tab(tab),
+                            )
+                            .px_3()
+                        }))
+                        .into_element(),
+                    InboxViewMode::GmailCategories => ui_tabs()
+                        .children(GmailCategory::ALL.iter().map(|&cat| {
+                            ui_tab(
+                                move || SharedString::from(t!(cat.label_key())),
+                                move || store.active_gmail_category.get() == cat,
+                                move || store.select_gmail_category(cat),
+                            )
+                            .px_2p5()
+                        }))
+                        .child(
+                            ui_tab(
+                                move || SharedString::from(t!("nav.unsubscribe")),
+                                || false,
+                                move || store.active_section.set(WorkspaceSection::Unsubscribe),
+                            )
+                            .px_2p5(),
+                        )
+                        .into_element(),
+                })),
         )
         .child(
-            ui_menu(more_trigger).children(STREAMS.iter().map(|&(stream, key)| {
-                ui_menu_item(
-                    move || SharedString::from(t!(key)),
-                    Some(UiIcon::Tag),
+            ui_menu(more_trigger)
+                .child(ui_menu_item(
+                    move || SharedString::from(t!("triage.mode_streams")),
+                    Some(UiIcon::Layers),
                     None,
-                    move || store.active_stream.set(stream),
-                )
-            })),
+                    move || store.set_inbox_view_mode(InboxViewMode::Streams),
+                ))
+                .child(ui_menu_item(
+                    move || SharedString::from(t!("triage.mode_outlook_focused")),
+                    Some(UiIcon::Filter),
+                    None,
+                    move || store.set_inbox_view_mode(InboxViewMode::OutlookFocused),
+                ))
+                .child(ui_menu_item(
+                    move || SharedString::from(t!("triage.mode_gmail_categories")),
+                    Some(UiIcon::Inbox),
+                    None,
+                    move || store.set_inbox_view_mode(InboxViewMode::GmailCategories),
+                ))
+                .child(ui_menu_separator())
+                .children(STREAMS.iter().map(|&(stream, key)| {
+                    ui_menu_item(
+                        move || SharedString::from(t!(key)),
+                        Some(UiIcon::Tag),
+                        None,
+                        move || {
+                            store.set_inbox_view_mode(InboxViewMode::Streams);
+                            store.active_stream.set(stream);
+                        },
+                    )
+                })),
         )
 }
 
@@ -564,6 +624,21 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                         move || store.toggle_multi_select_current(),
                     )
                     .test_id("toolbar-select-btn"),
+                )
+                .child(
+                    ui_icon_button_sized(
+                        UiIcon::Pin,
+                        21.0,
+                        move || Some(SharedString::from(t!("command.pin"))),
+                        ControlSize::Sm,
+                        move || {
+                            store.selected_thread_id.get().is_some_and(|sel| {
+                                store.pinned_threads.with(|set| set.contains(&sel))
+                            })
+                        },
+                        move || execute_command(store, CommandAction::TogglePin),
+                    )
+                    .test_id("toolbar-pin-btn"),
                 )
                 .child(
                     ui_icon_button_sized(

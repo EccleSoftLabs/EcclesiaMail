@@ -37,6 +37,8 @@ pub enum CommandAction {
     Trash,
     /// Toggle star on selected thread(s) (`s`).
     ToggleStar,
+    /// Toggle Outlook-style Pin to Top on selected thread(s) (`p`).
+    TogglePin,
     /// Toggle read/unread state on selected thread(s).
     ToggleRead,
     /// Undo last archive, snooze, spam, trash, or active Undo-Send (`u`).
@@ -87,7 +89,7 @@ pub enum CommandAction {
 
 /// Complete ordered list of commands exposed in the Command Palette and Shortcuts Settings tab,
 /// grouped contiguously by palette section (`Triage`, `Preferences`, `View`, `Workspace`).
-pub const ALL_COMMANDS: [CommandAction; 33] = [
+pub const ALL_COMMANDS: [CommandAction; 34] = [
     // Triage
     CommandAction::Compose,
     CommandAction::Reply,
@@ -98,6 +100,7 @@ pub const ALL_COMMANDS: [CommandAction; 33] = [
     CommandAction::MoveToFolder,
     CommandAction::ReportSpam,
     CommandAction::Trash,
+    CommandAction::TogglePin,
     CommandAction::ToggleStar,
     CommandAction::ToggleRead,
     CommandAction::Undo,
@@ -141,6 +144,7 @@ impl CommandAction {
             Self::MoveToFolder => "move_to_folder",
             Self::ReportSpam => "report_spam",
             Self::Trash => "trash",
+            Self::TogglePin => "pin",
             Self::ToggleStar => "star",
             Self::ToggleRead => "mark_unread",
             Self::Undo => "undo",
@@ -187,6 +191,7 @@ impl CommandAction {
             Self::MoveToFolder => "triage.move_to",
             Self::ReportSpam => "triage.report_spam",
             Self::Trash => "command.delete",
+            Self::TogglePin => "command.pin",
             Self::ToggleStar => "command.star",
             Self::ToggleRead => "command.mark_unread",
             Self::Undo => "command.undo",
@@ -227,6 +232,7 @@ impl CommandAction {
             Self::MoveToFolder => "v",
             Self::ReportSpam => "!",
             Self::Trash => "#",
+            Self::TogglePin => "p",
             Self::ToggleStar => "s",
             Self::Undo => "u",
             Self::FocusSearch => "/",
@@ -272,6 +278,7 @@ impl CommandAction {
             | Self::MoveToFolder
             | Self::ReportSpam
             | Self::Trash
+            | Self::TogglePin
             | Self::ToggleStar
             | Self::ToggleRead
             | Self::Undo => "palette.group_triage",
@@ -314,6 +321,7 @@ pub fn execute_command(store: AppStore, action: CommandAction) {
         CommandAction::MoveToFolder => store.open_move_to(),
         CommandAction::ReportSpam => store.report_spam_selected(),
         CommandAction::Trash => store.move_selected_thread(MailboxRole::Trash),
+        CommandAction::TogglePin => store.toggle_pin_selected(),
         CommandAction::ToggleStar => store.toggle_star_selected(),
         CommandAction::ToggleRead => store.toggle_read_selected(),
         CommandAction::Undo => store.undo_last(),
@@ -489,6 +497,11 @@ pub fn bind_workspace_shortcuts(store: AppStore, search_ref: ComponentRef<nsh_ui
     on_key_with("s", not_editing, move |_| {
         if can_triage() {
             execute_command(store, CommandAction::ToggleStar);
+        }
+    });
+    on_key_with("p", not_editing, move |_| {
+        if can_triage() {
+            execute_command(store, CommandAction::TogglePin);
         }
     });
     // `#` on US layout is `shift+3`.

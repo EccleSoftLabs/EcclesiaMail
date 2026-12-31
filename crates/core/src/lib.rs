@@ -44,11 +44,12 @@ pub use linter::{
 };
 pub use models::{
     AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
-    BlobHash, CanonicalMessageId, ContactId, EmailAddress, EventId, FolderSortOrder,
-    ICON_VARIANT_COUNT, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags,
-    MessageId, MessageRecord, MutationId, ParseEnumError, ProviderKind, RuleId, SenderDecision,
-    SidebarAlias, SidebarColor, SidebarLabel, StreamCategory, ThreadId, ThreadSummary,
-    UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    BlobHash, BridgeTransportMode, CanonicalMessageId, ContactId, EmailAddress, EventId,
+    FocusedTab, FolderSortOrder, GmailCategory, ICON_VARIANT_COUNT, InboxViewMode, MailboxId,
+    MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
+    ParseEnumError, ProviderBrand, ProviderKind, RuleId, SenderDecision, SidebarAlias,
+    SidebarColor, SidebarLabel, StreamCategory, ThreadId, ThreadSummary, UiControlHeight,
+    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 pub use rules::{
     AutomationEngine, MAX_RULES_PER_EVALUATION, Rule, RuleAction, RuleCondition, RuleEvalOutcome,

@@ -612,6 +612,33 @@ impl JmapAdapter {
         })
     }
 
+    /// Creates a [`JmapAdapter`] strictly for a localhost desktop bridge (`127.0.0.1`, `::1`, or
+    /// `localhost`, such as Aster Bridge port `1080`) that serves a local self-signed certificate.
+    ///
+    /// # Errors
+    /// Refuses any non-loopback `session_url` so public internet TLS validation is never weakened.
+    pub fn new_for_loopback_bridge(config: JmapConfig) -> ProtocolResult<Self> {
+        let parsed = url::Url::parse(&config.session_url)
+            .map_err(|err| ProtocolError::InvalidInput(format!("invalid JMAP URL: {err}")))?;
+        let host = parsed.host_str().unwrap_or_default();
+        if !crate::discovery::is_loopback_host(host) {
+            return Err(ProtocolError::Transport(
+                "loopback bridge JMAP trust is restricted strictly to 127.0.0.1 / localhost"
+                    .to_owned(),
+            ));
+        }
+        crate::discovery::ensure_rustls_ring_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .danger_accept_invalid_certs(true)
+            .build()
+            .map_err(|err| ProtocolError::Transport(format!("jmap bridge http init: {err}")))?;
+        Ok(Self {
+            config,
+            http: Arc::new(http),
+        })
+    }
+
     /// Fetches and parses the JMAP session document from `session_url`.
     ///
     /// # Errors

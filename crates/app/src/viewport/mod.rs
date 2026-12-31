@@ -11,7 +11,7 @@ pub mod url_hover;
 
 use std::collections::BTreeSet;
 
-use ecclesiamail_core::MailboxRole;
+use ecclesiamail_core::{MailboxRole, ProviderBrand};
 use ecclesiamail_sync::dossier::RelationshipCadence;
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -22,9 +22,10 @@ use crate::state::{
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, animate_structural_layout,
     dialog_body, dialog_card, dialog_close_button, dialog_header, dismissible_dialog, dynamic_icon,
-    icon, opaque_canvas, ui_avatar_tinted, ui_badge, ui_button, ui_button_icon_sized,
-    ui_empty_state, ui_hover_card, ui_icon_button, ui_icon_button_sized, ui_menu, ui_menu_item,
-    ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_textarea, ui_tooltip, with_row_motion,
+    icon, opaque_canvas, provider_logo, ui_avatar_tinted, ui_badge, ui_button,
+    ui_button_icon_sized, ui_empty_state, ui_hover_card, ui_icon_button, ui_icon_button_sized,
+    ui_menu, ui_menu_item, ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_textarea,
+    ui_tooltip, with_row_motion,
 };
 
 use self::attachment_preview::{attachment_preview_sheet, attachment_strip};
@@ -118,16 +119,58 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD),
                         );
-                        if conv.len() > 1 {
-                            subject_block = subject_block.child(
-                                text(t!(
-                                    "viewport.conversation_messages",
-                                    count = conv.len().to_string()
-                                ))
-                                .text_xs()
-                                .tabular_nums()
-                                .text_color(move || theme().muted_foreground),
-                            );
+                        let row_brand = row_meta
+                            .as_ref()
+                            .map_or(ProviderBrand::LocalVault, |r| r.provider_brand);
+                        let row_account_email = row_meta
+                            .as_ref()
+                            .map(|r| r.account_email.clone())
+                            .unwrap_or_default();
+                        let row_is_pinned = row_meta.as_ref().is_some_and(|r| r.is_pinned);
+                        if conv.len() > 1 || row_brand != ProviderBrand::LocalVault || row_is_pinned
+                        {
+                            let mut meta_bar = view().flex_row().flex_wrap().items_center().gap_2();
+                            if row_brand != ProviderBrand::LocalVault {
+                                meta_bar = meta_bar.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(999.0))
+                                        .bg(move || theme().muted.opacity(0.65))
+                                        .child(provider_logo(row_brand, 14.0))
+                                        .child(
+                                            text(if row_account_email.is_empty() {
+                                                SharedString::from(row_brand.display_name())
+                                            } else {
+                                                row_account_email
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                        ),
+                                );
+                            }
+                            if row_is_pinned {
+                                meta_bar = meta_bar.child(ui_badge(
+                                    move || SharedString::from(t!("triage.pinned_badge")),
+                                    BadgeTone::Primary,
+                                    Some(UiIcon::Pin),
+                                ));
+                            }
+                            if conv.len() > 1 {
+                                meta_bar = meta_bar.child(
+                                    text(t!(
+                                        "viewport.conversation_messages",
+                                        count = conv.len().to_string()
+                                    ))
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                                );
+                            }
+                            subject_block = subject_block.child(meta_bar);
                         }
 
                         // Full metadata for the latest message in the conversation.

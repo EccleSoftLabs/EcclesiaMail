@@ -2089,6 +2089,187 @@ pub(crate) fn ensure_rustls_ring_provider() {
     });
 }
 
+/// Returns `true` strictly when `host` resolves to a local loopback interface (`127.0.0.1`,
+/// `::1`, or `localhost`), preventing local bridge certificate policies from ever weakening
+/// public internet TLS validation.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+fn parse_sha256_hex_fingerprint(raw: &str) -> ProtocolResult<[u8; 32]> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ':' | ' ' | '-' | '\t' | '\r' | '\n'))
+        .collect();
+    if cleaned.len() != 64 {
+        return Err(ProtocolError::InvalidInput(
+            "expected a 64-character SHA-256 hex certificate fingerprint".to_owned(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in cleaned.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk)
+            .map_err(|_| ProtocolError::InvalidInput("invalid UTF-8 in fingerprint".to_owned()))?;
+        out[idx] = u8::from_str_radix(pair, 16).map_err(|_| {
+            ProtocolError::InvalidInput("invalid hex byte in fingerprint".to_owned())
+        })?;
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct LoopbackBridgeCertVerifier {
+    expected_sha256: Option<[u8; 32]>,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for LoopbackBridgeCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let is_local = match server_name {
+            ServerName::DnsName(dns) => is_loopback_host(dns.as_ref()),
+            ServerName::IpAddress(ip) => std::net::IpAddr::from(*ip).is_loopback(),
+            _ => false,
+        };
+        if !is_local {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ));
+        }
+        if let Some(expected) = self.expected_sha256 {
+            let actual = Sha256::digest(end_entity.as_ref());
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(actual.as_slice(), &expected)) {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Builds a `rustls::ClientConfig` strictly for local desktop mail bridges (`127.0.0.1`, `::1`,
+/// or `localhost`, such as Proton Mail Bridge and Aster Bridge) that present a machine-generated
+/// self-signed TLS certificate, with optional SHA-256 certificate fingerprint pinning.
+///
+/// # Errors
+/// Refuses any non-loopback host or invalid SHA-256 fingerprint.
+#[expect(
+    deprecated,
+    reason = "workspace uses ring TLS provider to avoid aws-lc-rs CMake/NASM build dependency"
+)]
+pub fn build_loopback_bridge_tls_config(
+    host: &str,
+    expected_sha256_hex: Option<&str>,
+) -> ProtocolResult<Arc<rustls::ClientConfig>> {
+    if !is_loopback_host(host) {
+        return Err(ProtocolError::Transport(
+            "loopback bridge TLS trust is restricted strictly to 127.0.0.1 / localhost".to_owned(),
+        ));
+    }
+    let expected_sha256 = match expected_sha256_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex) => Some(parse_sha256_hex_fingerprint(hex)?),
+        None => None,
+    };
+    ensure_rustls_ring_provider();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(LoopbackBridgeCertVerifier {
+        expected_sha256,
+        algs: provider.signature_verification_algorithms,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|err| ProtocolError::Transport(format!("bridge tls config failed: {err}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Local bridge ports detected listening on `127.0.0.1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectedLocalBridge {
+    /// Active local JMAP port (typically `1080` for Aster Bridge).
+    pub jmap_port: Option<u16>,
+    /// Active local IMAP STARTTLS port (typically `1143` for Proton Bridge / Aster Bridge).
+    pub imap_starttls_port: Option<u16>,
+    /// Active local IMAP Implicit TLS port (typically `1993` for Aster Bridge).
+    pub imap_implicit_port: Option<u16>,
+    /// Active local SMTP STARTTLS port (typically `1025` for Proton Bridge / Aster Bridge).
+    pub smtp_starttls_port: Option<u16>,
+    /// Active local CalDAV/CardDAV port (typically `1081` for Aster Bridge).
+    pub dav_port: Option<u16>,
+}
+
+impl DetectedLocalBridge {
+    /// Returns `true` if any known local bridge mail port is currently listening on `127.0.0.1`.
+    #[must_use]
+    pub const fn any_found(&self) -> bool {
+        self.jmap_port.is_some()
+            || self.imap_starttls_port.is_some()
+            || self.imap_implicit_port.is_some()
+            || self.smtp_starttls_port.is_some()
+    }
+}
+
+/// Concurrently probes default Proton Mail Bridge and Aster Bridge loopback ports (`127.0.0.1`)
+/// within a fast `350ms` budget so Onboarding can auto-configure active local bridges in one click.
+pub async fn probe_local_bridge_ports() -> DetectedLocalBridge {
+    let budget = Duration::from_millis(350);
+    let check = |port: u16| async move {
+        let addr = format!("127.0.0.1:{port}");
+        timeout(budget, TcpStream::connect(&addr))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|_| port)
+    };
+    let (jmap_port, imap_starttls_port, imap_implicit_port, smtp_starttls_port, dav_port) = tokio::join!(
+        check(1080),
+        check(1143),
+        check(1993),
+        check(1025),
+        check(1081),
+    );
+    DetectedLocalBridge {
+        jmap_port,
+        imap_starttls_port,
+        imap_implicit_port,
+        smtp_starttls_port,
+        dav_port,
+    }
+}
+
 /// Builds a shared `rustls::ClientConfig` preferring TLS 1.3 while permitting TLS 1.2
 /// interoperability with enterprise mail servers, backed by WebPKI root certificates.
 ///

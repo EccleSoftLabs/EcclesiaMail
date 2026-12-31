@@ -26,10 +26,11 @@ use ecclesiamail_cli::pst_import::parse_pst_messages;
 use ecclesiamail_core::{
     AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,
     AutomationEngine, BlobHash, CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress,
-    FolderSortOrder, LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags,
-    MessageId, MessageRecord, MutationId, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
-    RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
-    ThreadId, UiIconPack, build_and_lint_rfc5322,
+    FocusedTab, FolderSortOrder, GmailCategory, InboxViewMode, LintError, MailboxId, MailboxLink,
+    MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId, ProviderBrand,
+    ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode, SenderDecision,
+    SidebarAlias, SidebarColor, SidebarLabel, StreamCategory, ThreadId, UiIconPack,
+    build_and_lint_rfc5322,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -756,6 +757,18 @@ pub struct ThreadRow {
     pub labels: Vec<SharedString>,
     /// Deterministic hash seed derived from sender identity for harmonious avatar tinting.
     pub avatar_seed: u64,
+    /// Whether this conversation is pinned to the top of the thread list (Outlook-style Pin).
+    pub is_pinned: bool,
+    /// Whether this conversation carries a Gmail-style Important marker.
+    pub is_important: bool,
+    /// Authentic provider brand of the owning account (used for origin badges in Unified Inbox).
+    pub provider_brand: ProviderBrand,
+    /// Owning account email address (for tooltips and multi-account badges).
+    pub account_email: SharedString,
+    /// Assigned Gmail category (`Primary`, `Social`, `Promotions`, `Updates`, `Forums`).
+    pub gmail_category: GmailCategory,
+    /// Whether this conversation belongs to Outlook `Focused` (`true`) vs `Other` (`false`).
+    pub is_focused: bool,
 }
 
 /// First-contact sender awaiting a Sender Gate decision.
@@ -1982,6 +1995,20 @@ pub struct AppStore {
     pub active_mailbox: Signal<MailboxRole>,
     /// Active Stream Tab category.
     pub active_stream: Signal<StreamCategory>,
+    /// Active Inbox organization mode (`Streams`, `OutlookFocused`, or `GmailCategories`).
+    pub inbox_view_mode: Signal<InboxViewMode>,
+    /// Active Outlook tab (`Focused` or `Other`) when `inbox_view_mode == OutlookFocused`.
+    pub active_focused_tab: Signal<FocusedTab>,
+    /// Active Gmail category (`Primary`..`Forums`) when `inbox_view_mode == GmailCategories`.
+    pub active_gmail_category: Signal<GmailCategory>,
+    /// Pinned conversation IDs kept locked at the very top of the thread list.
+    pub pinned_threads: Signal<BTreeSet<ThreadId>>,
+    /// Conversations marked Important (Gmail-style priority marker).
+    pub important_threads: Signal<BTreeSet<ThreadId>>,
+    /// Learned per-sender Gmail category overrides (`lowercase email -> GmailCategory`).
+    pub sender_category_overrides: Signal<BTreeMap<String, GmailCategory>>,
+    /// Learned per-sender Focused/Other overrides (`lowercase email -> true for Focused`).
+    pub sender_focused_overrides: Signal<BTreeMap<String, bool>>,
     /// Desktop left navigation sidebar mode (`Expanded` -> `Compact` icon rail -> `Hidden`).
     pub sidebar_mode: Signal<SidebarMode>,
     /// Live connectivity / background sync status pill.
@@ -2429,6 +2456,21 @@ impl AppStore {
             .iter()
             .map(|(k, v)| (ThreadId::new(k.clone()), SharedString::from(v.clone())))
             .collect();
+        let initial_pinned_threads: BTreeSet<ThreadId> = loaded_settings
+            .pinned_threads
+            .iter()
+            .cloned()
+            .map(ThreadId::new)
+            .collect();
+        let initial_important_threads: BTreeSet<ThreadId> = loaded_settings
+            .important_threads
+            .iter()
+            .cloned()
+            .map(ThreadId::new)
+            .collect();
+        let initial_inbox_view_mode = loaded_settings.inbox_view_mode;
+        let initial_sender_category_overrides = loaded_settings.sender_category_overrides.clone();
+        let initial_sender_focused_overrides = loaded_settings.sender_focused_overrides.clone();
         let initial_recovery_backed_up = loaded_settings.recovery_key_backed_up;
         let initial_notifications = loaded_settings.notifications_enabled;
         let initial_quiet_hours = loaded_settings.quiet_hours_enabled;
@@ -2465,6 +2507,13 @@ impl AppStore {
             active_account_id: signal(None),
             active_mailbox: signal(MailboxRole::Inbox),
             active_stream: signal(StreamCategory::All),
+            inbox_view_mode: signal(initial_inbox_view_mode),
+            active_focused_tab: signal(FocusedTab::Focused),
+            active_gmail_category: signal(GmailCategory::Primary),
+            pinned_threads: signal(initial_pinned_threads),
+            important_threads: signal(initial_important_threads),
+            sender_category_overrides: signal(initial_sender_category_overrides),
+            sender_focused_overrides: signal(initial_sender_focused_overrides),
             sidebar_mode: signal(initial_sidebar_mode),
             sync_status: signal(SyncStatus::Synced),
             inbox_unread_count: signal(0),
@@ -3601,6 +3650,13 @@ impl AppStore {
             self.active_mail_scope.get_untracked()
         };
         let snoozed_map = self.snoozed_threads.get_untracked();
+        let pinned_set = self.pinned_threads.get_untracked();
+        let important_set = self.important_threads.get_untracked();
+        let inbox_mode = self.inbox_view_mode.get_untracked();
+        let focused_tab = self.active_focused_tab.get_untracked();
+        let gmail_cat_tab = self.active_gmail_category.get_untracked();
+        let cat_overrides = self.sender_category_overrides.get_untracked();
+        let focused_overrides = self.sender_focused_overrides.get_untracked();
         let folder_map = self.thread_folders.get_untracked();
         let labels_map = self.thread_labels.get_untracked();
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
@@ -3611,46 +3667,96 @@ impl AppStore {
                 return (Vec::new(), None, 0usize);
             };
 
-            let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox);
-            let mb_id = if is_standard_mailbox {
-                b.mailbox_ids.get(&mailbox).cloned()
-            } else {
-                None
+            let all_accounts = b.pool.list_accounts().unwrap_or_default();
+            let account_brand_map: HashMap<AccountId, (ProviderBrand, String)> = all_accounts
+                .iter()
+                .map(|acc| {
+                    (
+                        acc.id.clone(),
+                        (
+                            ProviderBrand::detect(&acc.email, acc.provider),
+                            acc.email.clone(),
+                        ),
+                    )
+                })
+                .collect();
+            let target_accounts: Vec<AccountId> = match account_filter.clone() {
+                Some(id) => vec![id],
+                None if !all_accounts.is_empty() => {
+                    all_accounts.iter().map(|a| a.id.clone()).collect()
+                }
+                None => vec![b.primary_account_id.clone()],
             };
-            let stream_filter = if stream == StreamCategory::All || !is_standard_mailbox {
+
+            let resolve_mb_for = |acc_id: &AccountId, role: MailboxRole| -> Option<MailboxId> {
+                if acc_id == &b.primary_account_id {
+                    b.mailbox_ids.get(&role).cloned()
+                } else {
+                    b.pool
+                        .list_mailboxes(acc_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|m| m.role == role)
+                        .map(|m| m.id)
+                }
+            };
+
+            let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox);
+            let stream_filter = if stream == StreamCategory::All
+                || !is_standard_mailbox
+                || inbox_mode != InboxViewMode::Streams
+            {
                 None
             } else {
                 Some(stream)
             };
-            let query_account = account_filter.unwrap_or_else(|| b.primary_account_id.clone());
 
-            let summaries = b
-                .pool
-                .list_threads_virtualized(&ThreadListQuery {
-                    account_id: query_account.clone(),
-                    mailbox_id: mb_id.clone(),
-                    stream_category: stream_filter,
-                    limit: 500,
-                    offset: 0,
-                })
-                .unwrap_or_default();
+            let mut summaries: Vec<ecclesiamail_core::ThreadSummary> = Vec::new();
+            let mut seen_thread_ids: BTreeSet<ThreadId> = BTreeSet::new();
+            for acc_id in &target_accounts {
+                let mb_id = if is_standard_mailbox {
+                    resolve_mb_for(acc_id, mailbox)
+                } else {
+                    None
+                };
+                if is_standard_mailbox && mb_id.is_none() {
+                    continue;
+                }
+                for s in b
+                    .pool
+                    .list_threads_virtualized(&ThreadListQuery {
+                        account_id: acc_id.clone(),
+                        mailbox_id: mb_id,
+                        stream_category: stream_filter,
+                        limit: 500,
+                        offset: 0,
+                    })
+                    .unwrap_or_default()
+                {
+                    if seen_thread_ids.insert(s.thread_id.clone()) {
+                        summaries.push(s);
+                    }
+                }
+            }
 
             let mut excluded_trash_spam = BTreeSet::new();
             if matches!(scope, MailFilterScope::AllMail) {
-                for excluded_role in [MailboxRole::Trash, MailboxRole::Spam] {
-                    if let Some(ex_mb) = b.mailbox_ids.get(&excluded_role).cloned() {
-                        for t in b
-                            .pool
-                            .list_threads_virtualized(&ThreadListQuery {
-                                account_id: query_account.clone(),
-                                mailbox_id: Some(ex_mb),
-                                stream_category: None,
-                                limit: 500,
-                                offset: 0,
-                            })
-                            .unwrap_or_default()
-                        {
-                            excluded_trash_spam.insert(t.thread_id);
+                for acc_id in &target_accounts {
+                    for excluded_role in [MailboxRole::Trash, MailboxRole::Spam] {
+                        if let Some(ex_mb) = resolve_mb_for(acc_id, excluded_role) {
+                            for t in b
+                                .pool
+                                .list_threads_virtualized(&ThreadListQuery {
+                                    account_id: acc_id.clone(),
+                                    mailbox_id: Some(ex_mb),
+                                    stream_category: None,
+                                    limit: 500,
+                                    offset: 0,
+                                })
+                                .unwrap_or_default()
+                            {
+                                excluded_trash_spam.insert(t.thread_id);
+                            }
                         }
                     }
                 }
@@ -3692,19 +3798,27 @@ impl AppStore {
                     .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
                     .count()
             } else {
-                let inbox_mb_id = b.mailbox_ids.get(&MailboxRole::Inbox).cloned();
-                b.pool
-                    .list_threads_virtualized(&ThreadListQuery {
-                        account_id: query_account.clone(),
-                        mailbox_id: inbox_mb_id,
-                        stream_category: None,
-                        limit: 500,
-                        offset: 0,
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
-                    .count()
+                let mut total_unread = 0usize;
+                for acc_id in &target_accounts {
+                    if let Some(inbox_mb_id) = resolve_mb_for(acc_id, MailboxRole::Inbox) {
+                        total_unread += b
+                            .pool
+                            .list_threads_virtualized(&ThreadListQuery {
+                                account_id: acc_id.clone(),
+                                mailbox_id: Some(inbox_mb_id),
+                                stream_category: None,
+                                limit: 500,
+                                offset: 0,
+                            })
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|t| {
+                                t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id)
+                            })
+                            .count();
+                    }
+                }
+                total_unread
             };
 
             let mut matched_thread_ids: Option<BTreeSet<ThreadId>> = None;
@@ -3742,6 +3856,29 @@ impl AppStore {
                 let folder_label = folder_map.get(&s.thread_id).cloned();
                 let labels = labels_map.get(&s.thread_id).cloned().unwrap_or_default();
                 let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
+                let is_pinned = pinned_set.contains(&s.thread_id);
+                let is_important = important_set.contains(&s.thread_id);
+                let (provider_brand, account_email) = account_brand_map
+                    .get(&s.account_id)
+                    .cloned()
+                    .unwrap_or_else(|| (ProviderBrand::LocalVault, String::new()));
+                let gmail_category = classify_gmail_category(
+                    &sender_email,
+                    &s.subject,
+                    &s.snippet,
+                    s.stream_category,
+                    &cat_overrides,
+                );
+                let is_focused = classify_is_focused(
+                    &sender_email,
+                    &s.subject,
+                    &s.snippet,
+                    s.stream_category,
+                    s.is_flagged,
+                    is_pinned,
+                    is_important,
+                    &focused_overrides,
+                );
                 ThreadRow {
                     thread_id: s.thread_id,
                     latest_message_id: s.latest_message_id,
@@ -3764,6 +3901,12 @@ impl AppStore {
                     folder_label,
                     labels,
                     avatar_seed,
+                    is_pinned,
+                    is_important,
+                    provider_brand,
+                    account_email: account_email.into(),
+                    gmail_category,
+                    is_focused,
                 }
             };
 
@@ -3808,8 +3951,24 @@ impl AppStore {
                     }
                     MailFilterScope::Scheduled => return false,
                     MailFilterScope::Mailbox => {
-                        if mailbox == MailboxRole::Inbox && trimmed_q.is_empty() && r.is_snoozed {
-                            return false;
+                        if mailbox == MailboxRole::Inbox && trimmed_q.is_empty() {
+                            if r.is_snoozed {
+                                return false;
+                            }
+                            match inbox_mode {
+                                InboxViewMode::Streams => {}
+                                InboxViewMode::OutlookFocused => {
+                                    let want_focused = focused_tab == FocusedTab::Focused;
+                                    if r.is_focused != want_focused {
+                                        return false;
+                                    }
+                                }
+                                InboxViewMode::GmailCategories => {
+                                    if r.gmail_category != gmail_cat_tab {
+                                        return false;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3823,29 +3982,20 @@ impl AppStore {
             };
 
             let mut list: Vec<ThreadRow> = summaries
-                .into_iter()
+                .iter()
                 .filter(|s| {
                     matched_thread_ids
                         .as_ref()
                         .is_none_or(|ids| ids.contains(&s.thread_id))
                 })
+                .cloned()
                 .map(to_row)
                 .filter(&row_matches_filters)
                 .collect();
 
             if !trimmed_q.is_empty() && list.is_empty() {
                 let needle = trimmed_q.to_ascii_lowercase();
-                let all_mb = b
-                    .pool
-                    .list_threads_virtualized(&ThreadListQuery {
-                        account_id: query_account,
-                        mailbox_id: mb_id,
-                        stream_category: stream_filter,
-                        limit: 500,
-                        offset: 0,
-                    })
-                    .unwrap_or_default();
-                list = all_mb
+                list = summaries
                     .into_iter()
                     .filter(|s| {
                         s.subject.to_ascii_lowercase().contains(&needle)
@@ -3861,6 +4011,14 @@ impl AppStore {
                     .filter(&row_matches_filters)
                     .collect();
             }
+
+            // Outlook-native pinning: pinned conversations float cleanly to the very top, then
+            // chronological newest-first within each group.
+            list.sort_by(|a, b| {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| b.timestamp_ms.cmp(&a.timestamp_ms))
+            });
 
             (list, compiled_note, inbox_unread)
         });
@@ -4106,10 +4264,6 @@ impl AppStore {
             let Some(b) = opt.as_ref() else {
                 return;
             };
-            let from_mb = b.mailbox_ids.get(&prev_mailbox);
-            let Some(to_mb) = b.mailbox_ids.get(&destination) else {
-                return;
-            };
             let tombstone = if destination == MailboxRole::Trash {
                 TombstoneKind::Deleted
             } else {
@@ -4117,6 +4271,29 @@ impl AppStore {
             };
             let now_ms = Utc::now().timestamp_millis();
             for row in &targets {
+                let (from_mb, to_mb) = if row.account_id == b.primary_account_id {
+                    (
+                        b.mailbox_ids.get(&prev_mailbox).cloned(),
+                        b.mailbox_ids.get(&destination).cloned(),
+                    )
+                } else {
+                    let mbs = b.pool.list_mailboxes(&row.account_id).unwrap_or_default();
+                    let f = mbs
+                        .iter()
+                        .find(|m| m.role == prev_mailbox)
+                        .map(|m| m.id.clone());
+                    let t = mbs
+                        .iter()
+                        .find(|m| m.role == destination)
+                        .map(|m| m.id.clone());
+                    (
+                        f.or_else(|| b.mailbox_ids.get(&prev_mailbox).cloned()),
+                        t.or_else(|| b.mailbox_ids.get(&destination).cloned()),
+                    )
+                };
+                let Some(to_mb) = to_mb else {
+                    continue;
+                };
                 let thread_msgs = b
                     .pool
                     .get_thread_messages(&row.thread_id)
@@ -4127,11 +4304,11 @@ impl AppStore {
                     thread_msgs.into_iter().map(|m| m.id).collect()
                 };
                 for mid in msg_ids {
-                    let _ = b.pool.ui_move_message(&mid, from_mb, to_mb);
+                    let _ = b.pool.ui_move_message(&mid, from_mb.as_ref(), &to_mb);
                     moved_pairs.push((row.thread_id.clone(), mid));
                 }
                 let _ = b.pool.record_tombstone(
-                    &b.primary_account_id,
+                    &row.account_id,
                     &CanonicalMessageId::new(format!(
                         "{}@ecclesiamail.local",
                         row.latest_message_id
@@ -4275,6 +4452,298 @@ impl AppStore {
             }
         });
         self.cues.play(CueKind::Toggle);
+        self.reload_threads();
+    }
+
+    /// Resolves the authentic [`ProviderBrand`] for `account_id`.
+    #[must_use]
+    pub fn account_brand(&self, account_id: &AccountId) -> ProviderBrand {
+        self.accounts.with_untracked(|accs| {
+            accs.iter()
+                .find(|a| &a.id == account_id)
+                .map_or(ProviderBrand::LocalVault, |a| {
+                    ProviderBrand::detect(&a.email, a.provider)
+                })
+        })
+    }
+
+    /// Switches the Inbox organization style (`Streams`, `OutlookFocused`, or `GmailCategories`)
+    /// and persists the choice immediately to `settings.toml`.
+    pub fn set_inbox_view_mode(&self, mode: InboxViewMode) {
+        self.inbox_view_mode.set(mode);
+        self.update_and_persist_settings(|s| s.inbox_view_mode = mode);
+        self.cues.play(CueKind::Toggle);
+        self.reload_threads();
+    }
+
+    /// Selects Outlook `Focused` or `Other` tab inside `InboxViewMode::OutlookFocused`.
+    pub fn select_focused_tab(&self, tab: FocusedTab) {
+        self.active_focused_tab.set(tab);
+        self.reload_threads();
+    }
+
+    /// Selects a Gmail category tab (`Primary`, `Social`, `Promotions`, `Updates`, `Forums`).
+    pub fn select_gmail_category(&self, category: GmailCategory) {
+        self.active_gmail_category.set(category);
+        self.reload_threads();
+    }
+
+    /// Toggles Outlook-style Pin to Top on a specific conversation and persists to `settings.toml`.
+    pub fn toggle_pin_thread(&self, thread_id: ThreadId) {
+        let mut pinned_now = false;
+        self.pinned_threads.update(|set| {
+            if set.contains(&thread_id) {
+                set.remove(&thread_id);
+                pinned_now = false;
+            } else {
+                set.insert(thread_id.clone());
+                pinned_now = true;
+            }
+        });
+        let snapshot: Vec<String> = self
+            .pinned_threads
+            .with_untracked(|s| s.iter().map(|id| id.as_str().to_owned()).collect());
+        self.update_and_persist_settings(|s| s.pinned_threads = snapshot);
+        self.cues.play(CueKind::Toggle);
+        self.toasts.push(
+            if pinned_now {
+                t!("triage.pinned_toast")
+            } else {
+                t!("triage.unpinned_toast")
+            },
+            Duration::from_secs(2),
+        );
+        self.reload_threads();
+    }
+
+    /// Toggles Outlook-style Pin to Top across the active or bulk-selected conversations (`p`).
+    pub fn toggle_pin_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let all_pinned = targets.iter().all(|r| r.is_pinned);
+        self.pinned_threads.update(|set| {
+            for row in &targets {
+                if all_pinned {
+                    set.remove(&row.thread_id);
+                } else {
+                    set.insert(row.thread_id.clone());
+                }
+            }
+        });
+        let snapshot: Vec<String> = self
+            .pinned_threads
+            .with_untracked(|s| s.iter().map(|id| id.as_str().to_owned()).collect());
+        self.update_and_persist_settings(|s| s.pinned_threads = snapshot);
+        self.cues.play(CueKind::Toggle);
+        self.toasts.push(
+            if all_pinned {
+                t!("triage.unpinned_toast")
+            } else {
+                t!("triage.pinned_toast")
+            },
+            Duration::from_secs(2),
+        );
+        self.reload_threads();
+    }
+
+    /// Toggles Gmail-style Important priority marker on a specific conversation.
+    pub fn toggle_important_thread(&self, thread_id: ThreadId) {
+        let mut important_now = false;
+        self.important_threads.update(|set| {
+            if set.contains(&thread_id) {
+                set.remove(&thread_id);
+                important_now = false;
+            } else {
+                set.insert(thread_id.clone());
+                important_now = true;
+            }
+        });
+        let snapshot: Vec<String> = self
+            .important_threads
+            .with_untracked(|s| s.iter().map(|id| id.as_str().to_owned()).collect());
+        self.update_and_persist_settings(|s| s.important_threads = snapshot);
+        self.cues.play(CueKind::Toggle);
+        self.toasts.push(
+            if important_now {
+                t!("triage.important_marked_toast")
+            } else {
+                t!("triage.important_cleared_toast")
+            },
+            Duration::from_secs(2),
+        );
+        self.reload_threads();
+    }
+
+    /// Toggles Gmail-style Important marker on the currently selected conversation(s).
+    pub fn toggle_important_selected(&self) {
+        let targets = self.target_rows_for_action();
+        if targets.is_empty() {
+            return;
+        }
+        let all_important = targets.iter().all(|r| r.is_important);
+        self.important_threads.update(|set| {
+            for row in &targets {
+                if all_important {
+                    set.remove(&row.thread_id);
+                } else {
+                    set.insert(row.thread_id.clone());
+                }
+            }
+        });
+        let snapshot: Vec<String> = self
+            .important_threads
+            .with_untracked(|s| s.iter().map(|id| id.as_str().to_owned()).collect());
+        self.update_and_persist_settings(|s| s.important_threads = snapshot);
+        self.cues.play(CueKind::Toggle);
+        self.reload_threads();
+    }
+
+    /// Trains Outlook Focused Inbox routing for `sender_email` (`true` = Focused, `false` = Other)
+    /// and persists the override to `settings.toml`.
+    pub fn set_sender_focused_override(&self, sender_email: &str, focused: bool) {
+        let key = sender_email.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        self.sender_focused_overrides.update(|map| {
+            map.insert(key.clone(), focused);
+        });
+        let snapshot = self.sender_focused_overrides.get_untracked();
+        self.update_and_persist_settings(|s| s.sender_focused_overrides = snapshot);
+        self.cues.play(CueKind::Toggle);
+        self.toasts.push(
+            if focused {
+                t!("triage.moved_to_focused_toast", sender = key)
+            } else {
+                t!("triage.moved_to_other_toast", sender = key)
+            },
+            Duration::from_secs(3),
+        );
+        self.reload_threads();
+    }
+
+    /// Trains Gmail category routing for `sender_email` and persists the override to `settings.toml`.
+    pub fn set_sender_category_override(&self, sender_email: &str, category: GmailCategory) {
+        let key = sender_email.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        self.sender_category_overrides.update(|map| {
+            map.insert(key.clone(), category);
+        });
+        let snapshot = self.sender_category_overrides.get_untracked();
+        self.update_and_persist_settings(|s| s.sender_category_overrides = snapshot);
+        self.cues.play(CueKind::Toggle);
+        let cat_label = t!(category.label_key());
+        self.toasts.push(
+            t!(
+                "triage.moved_to_category_toast",
+                sender = key,
+                category = cat_label
+            ),
+            Duration::from_secs(3),
+        );
+        self.reload_threads();
+    }
+
+    /// Outlook-style **Sweep sender**: moves all current inbox threads from `sender_email` into
+    /// `destination` (`Archive` or `Trash`), optionally persisting an automatic future rule.
+    pub fn sweep_sender(&self, sender_email: &str, destination: MailboxRole, create_rule: bool) {
+        let needle = sender_email.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let matching_rows: Vec<ThreadRow> = self.threads.with_untracked(|rows| {
+            rows.iter()
+                .filter(|r| r.sender_email.as_ref().eq_ignore_ascii_case(&needle))
+                .cloned()
+                .collect()
+        });
+        let prev_mailbox = self.active_mailbox.get_untracked();
+        let mut moved_pairs = Vec::new();
+        let mut target_mb_for_rule: Option<MailboxId> = None;
+
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            target_mb_for_rule = b.mailbox_ids.get(&destination).cloned();
+            for row in &matching_rows {
+                let (from_mb, to_mb) = if row.account_id == b.primary_account_id {
+                    (
+                        b.mailbox_ids.get(&prev_mailbox).cloned(),
+                        b.mailbox_ids.get(&destination).cloned(),
+                    )
+                } else {
+                    let mbs = b.pool.list_mailboxes(&row.account_id).unwrap_or_default();
+                    let f = mbs
+                        .iter()
+                        .find(|m| m.role == prev_mailbox)
+                        .map(|m| m.id.clone());
+                    let t = mbs
+                        .iter()
+                        .find(|m| m.role == destination)
+                        .map(|m| m.id.clone());
+                    (
+                        f.or_else(|| b.mailbox_ids.get(&prev_mailbox).cloned()),
+                        t.or_else(|| b.mailbox_ids.get(&destination).cloned()),
+                    )
+                };
+                let Some(to_mb) = to_mb else {
+                    continue;
+                };
+                let msgs = b
+                    .pool
+                    .get_thread_messages(&row.thread_id)
+                    .unwrap_or_default();
+                for m in msgs {
+                    let _ = b.pool.ui_move_message(&m.id, from_mb.as_ref(), &to_mb);
+                    moved_pairs.push((row.thread_id.clone(), m.id));
+                }
+            }
+        });
+
+        if !moved_pairs.is_empty() {
+            self.undo_stack.with(|stack| {
+                stack.push(UndoAction::MoveThreads {
+                    items: moved_pairs,
+                    previous_mailbox: prev_mailbox,
+                    new_mailbox: destination,
+                });
+            });
+        }
+
+        if create_rule && let Some(mb_id) = target_mb_for_rule {
+            let dest_label = if destination == MailboxRole::Trash {
+                "Trash"
+            } else {
+                "Archive"
+            };
+            let rule = Rule {
+                id: RuleId::new(format!("rule-sweep-{}", Uuid::new_v4())),
+                name: format!("Sweep {needle} -> {dest_label}"),
+                enabled: true,
+                priority: 5,
+                match_mode: RuleMatchMode::All,
+                conditions: vec![RuleCondition::FromContains(needle.clone())],
+                actions: vec![RuleAction::MoveToMailbox(mb_id)],
+            };
+            self.rules.update(|list| list.push(rule));
+            let snapshot = self.rules.get_untracked();
+            self.persist_json_setting(SETTING_RULES_KEY, &snapshot);
+        }
+
+        self.cues.play(CueKind::Archive);
+        self.toasts.push(
+            t!(
+                "triage.swept_sender_toast",
+                sender = needle,
+                count = matching_rows.len().to_string()
+            ),
+            Duration::from_secs(4),
+        );
         self.reload_threads();
     }
 
@@ -8161,6 +8630,40 @@ impl AppStore {
                         .thread_labels
                         .with_untracked(|map| map.get(&s.thread_id).cloned().unwrap_or_default());
                     let avatar_seed = avatar_seed_for(&sender_email, &sender_name);
+                    let is_pinned = self
+                        .pinned_threads
+                        .with_untracked(|set| set.contains(&s.thread_id));
+                    let is_important = self
+                        .important_threads
+                        .with_untracked(|set| set.contains(&s.thread_id));
+                    let provider_brand = self.account_brand(&s.account_id);
+                    let account_email = self.accounts.with_untracked(|accs| {
+                        accs.iter()
+                            .find(|a| a.id == s.account_id)
+                            .map(|a| a.email.clone())
+                            .unwrap_or_default()
+                    });
+                    let gmail_category = self.sender_category_overrides.with_untracked(|ov| {
+                        classify_gmail_category(
+                            &sender_email,
+                            &s.subject,
+                            &s.snippet,
+                            s.stream_category,
+                            ov,
+                        )
+                    });
+                    let is_focused = self.sender_focused_overrides.with_untracked(|ov| {
+                        classify_is_focused(
+                            &sender_email,
+                            &s.subject,
+                            &s.snippet,
+                            s.stream_category,
+                            s.is_flagged,
+                            is_pinned,
+                            is_important,
+                            ov,
+                        )
+                    });
                     ThreadRow {
                         thread_id: s.thread_id,
                         latest_message_id: s.latest_message_id,
@@ -8183,6 +8686,12 @@ impl AppStore {
                         folder_label,
                         labels,
                         avatar_seed,
+                        is_pinned,
+                        is_important,
+                        provider_brand,
+                        account_email: account_email.into(),
+                        gmail_category,
+                        is_focused,
                     }
                 })
                 .collect()
@@ -9220,6 +9729,137 @@ fn fetch_remote_images_via_ohttp(
     Ok(loaded)
 }
 
+/// Deterministically classifies a thread into a Gmail inbox category (`Primary`, `Social`,
+/// `Promotions`, `Updates`, or `Forums`), honoring learned per-sender user overrides first.
+#[must_use]
+pub fn classify_gmail_category(
+    sender_email: &str,
+    subject: &str,
+    snippet: &str,
+    stream: StreamCategory,
+    overrides: &BTreeMap<String, GmailCategory>,
+) -> GmailCategory {
+    let sender = sender_email.trim().to_ascii_lowercase();
+    if let Some(&forced) = overrides.get(&sender) {
+        return forced;
+    }
+    let domain = sender.rsplit_once('@').map_or("", |(_, d)| d);
+    let text = format!(
+        "{} {}",
+        subject.to_ascii_lowercase(),
+        snippet.to_ascii_lowercase()
+    );
+
+    if matches!(
+        domain,
+        "linkedin.com"
+            | "facebookmail.com"
+            | "facebook.com"
+            | "instagram.com"
+            | "twitter.com"
+            | "x.com"
+            | "tiktok.com"
+            | "youtube.com"
+            | "redditmail.com"
+            | "reddit.com"
+            | "discord.com"
+            | "pinterest.com"
+            | "bsky.social"
+            | "mastodon.social"
+    ) || text.contains("mentioned you")
+        || text.contains("new follower")
+        || text.contains("replied to your comment")
+    {
+        return GmailCategory::Social;
+    }
+
+    if domain.starts_with("lists.")
+        || domain.contains("googlegroups.com")
+        || domain.contains("discourse")
+        || sender == "notifications@github.com"
+        || sender == "noreply@github.com"
+        || text.contains("mailing list")
+        || text.contains("[list]")
+    {
+        return GmailCategory::Forums;
+    }
+
+    if stream == StreamCategory::Newsletters
+        || sender.contains("promo")
+        || sender.contains("newsletter")
+        || sender.contains("marketing")
+        || sender.contains("offers")
+        || sender.contains("deals")
+        || sender.contains("dispatch")
+        || text.contains("% off")
+        || text.contains("voucher")
+        || text.contains("unsubscribe")
+        || text.contains("coupon")
+    {
+        return GmailCategory::Promotions;
+    }
+
+    if stream == StreamCategory::Receipts
+        || sender.contains("receipt")
+        || sender.contains("billing")
+        || sender.contains("invoice")
+        || sender.contains("no-reply")
+        || sender.contains("noreply")
+        || sender.contains("alerts@")
+        || text.contains("boarding pass")
+        || text.contains("receipt")
+        || text.contains("invoice")
+        || text.contains("verify")
+        || text.contains("statement")
+        || text.contains("order #")
+    {
+        return GmailCategory::Updates;
+    }
+
+    GmailCategory::Primary
+}
+
+/// Deterministically classifies whether a thread belongs to Outlook `Focused` (`true`) or `Other`
+/// (`false`), honoring explicit per-sender overrides, pins, stars, and importance markers first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure inbox classifier evaluates thread signals without heap allocation"
+)]
+#[must_use]
+pub fn classify_is_focused(
+    sender_email: &str,
+    subject: &str,
+    snippet: &str,
+    stream: StreamCategory,
+    flagged: bool,
+    is_pinned: bool,
+    is_important: bool,
+    overrides: &BTreeMap<String, bool>,
+) -> bool {
+    let sender = sender_email.trim().to_ascii_lowercase();
+    if let Some(&forced) = overrides.get(&sender) {
+        return forced;
+    }
+    if flagged
+        || is_pinned
+        || is_important
+        || matches!(
+            stream,
+            StreamCategory::Vip | StreamCategory::NeedsReply | StreamCategory::Team
+        )
+    {
+        return true;
+    }
+    if matches!(
+        stream,
+        StreamCategory::Newsletters | StreamCategory::Receipts | StreamCategory::ReadingStream
+    ) {
+        return false;
+    }
+    let empty = BTreeMap::new();
+    classify_gmail_category(&sender, subject, snippet, stream, &empty) == GmailCategory::Primary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9355,5 +9995,123 @@ mod tests {
         let dbg = format!("{sup:?}");
         assert!(dbg.contains("SyncSupervisor"));
         assert!(dbg.contains("runtime_started: false"));
+    }
+
+    #[test]
+    fn classifies_gmail_categories_and_respects_user_overrides() {
+        let empty = BTreeMap::new();
+        assert_eq!(
+            classify_gmail_category(
+                "alice@example.org",
+                "Project sync tomorrow",
+                "Can we meet at 10?",
+                StreamCategory::All,
+                &empty,
+            ),
+            GmailCategory::Primary
+        );
+        assert_eq!(
+            classify_gmail_category(
+                "dispatch@studio.example.org",
+                "Weekly Typography Digest",
+                "Read this week's issue",
+                StreamCategory::Newsletters,
+                &empty,
+            ),
+            GmailCategory::Promotions
+        );
+        assert_eq!(
+            classify_gmail_category(
+                "receipts@meridian.example.org",
+                "Boarding Pass Gate B14",
+                "Total paid $284",
+                StreamCategory::Receipts,
+                &empty,
+            ),
+            GmailCategory::Updates
+        );
+        assert_eq!(
+            classify_gmail_category(
+                "notify@linkedin.com",
+                "You have a new follower",
+                "Connect now",
+                StreamCategory::All,
+                &empty,
+            ),
+            GmailCategory::Social
+        );
+        assert_eq!(
+            classify_gmail_category(
+                "notifications@github.com",
+                "PR #42 merged",
+                "CI passed",
+                StreamCategory::All,
+                &empty,
+            ),
+            GmailCategory::Forums
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "dispatch@studio.example.org".to_owned(),
+            GmailCategory::Primary,
+        );
+        assert_eq!(
+            classify_gmail_category(
+                "dispatch@studio.example.org",
+                "Weekly Typography Digest",
+                "Read this week's issue",
+                StreamCategory::Newsletters,
+                &overrides,
+            ),
+            GmailCategory::Primary
+        );
+    }
+
+    #[test]
+    fn classifies_outlook_focused_and_respects_pins_and_overrides() {
+        let empty = BTreeMap::new();
+        assert!(classify_is_focused(
+            "alice@example.org",
+            "Quick question",
+            "Are you free?",
+            StreamCategory::All,
+            false,
+            false,
+            false,
+            &empty,
+        ));
+        assert!(!classify_is_focused(
+            "dispatch@studio.example.org",
+            "Newsletter",
+            "Weekly tips",
+            StreamCategory::Newsletters,
+            false,
+            false,
+            false,
+            &empty,
+        ));
+        // Pinning promotes an item to Focused unless explicitly overridden to Other.
+        assert!(classify_is_focused(
+            "dispatch@studio.example.org",
+            "Newsletter",
+            "Weekly tips",
+            StreamCategory::Newsletters,
+            false,
+            true,
+            false,
+            &empty,
+        ));
+        let mut overrides = BTreeMap::new();
+        overrides.insert("dispatch@studio.example.org".to_owned(), true);
+        assert!(classify_is_focused(
+            "dispatch@studio.example.org",
+            "Newsletter",
+            "Weekly tips",
+            StreamCategory::Newsletters,
+            false,
+            false,
+            false,
+            &overrides,
+        ));
     }
 }

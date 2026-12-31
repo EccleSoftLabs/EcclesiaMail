@@ -1868,6 +1868,524 @@ pub struct SidebarAlias {
     pub hidden: bool,
 }
 
+/// Active inbox tab organization mode (adaptable per email provider or chosen globally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxViewMode {
+    /// EcclesiaMail smart triage streams (`All`, `VIP`, `Needs Reply`, `Newsletters`, `Receipts`, `Team`).
+    #[default]
+    Streams,
+    /// Outlook-style two-tab `Focused` and `Other` inbox filtering.
+    OutlookFocused,
+    /// Gmail-style `Primary`, `Social`, `Promotions`, `Updates`, and `Forums` category tabs.
+    GmailCategories,
+}
+
+impl InboxViewMode {
+    /// All selectable inbox view modes.
+    pub const ALL: [Self; 3] = [Self::Streams, Self::OutlookFocused, Self::GmailCategories];
+
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Streams => "streams",
+            Self::OutlookFocused => "outlook_focused",
+            Self::GmailCategories => "gmail_categories",
+        }
+    }
+
+    /// Localization key describing this inbox view mode.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Streams => "triage.mode_streams",
+            Self::OutlookFocused => "triage.mode_outlook_focused",
+            Self::GmailCategories => "triage.mode_gmail_categories",
+        }
+    }
+
+    /// Parses a persisted inbox view mode identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "outlook_focused" | "focused" | "outlook" => Self::OutlookFocused,
+            "gmail_categories" | "categories" | "gmail" => Self::GmailCategories,
+            _ => Self::Streams,
+        }
+    }
+}
+
+/// Active tab inside [`InboxViewMode::OutlookFocused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusedTab {
+    /// High-signal personal and work conversations.
+    #[default]
+    Focused,
+    /// Newsletters, automated alerts, receipts, and bulk mail.
+    Other,
+}
+
+impl FocusedTab {
+    /// All Outlook Focused Inbox tabs in display order.
+    pub const ALL: [Self; 2] = [Self::Focused, Self::Other];
+
+    /// Localization key for this tab.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Focused => "triage.focused_tab",
+            Self::Other => "triage.other_tab",
+        }
+    }
+}
+
+/// Category tab inside [`InboxViewMode::GmailCategories`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GmailCategory {
+    /// Primary personal and direct work correspondence.
+    #[default]
+    Primary,
+    /// Social networks, messaging notifications, and media sharing.
+    Social,
+    /// Marketing, deals, newsletters, and promotional offers.
+    Promotions,
+    /// Transactional confirmations, receipts, statements, and security alerts.
+    Updates,
+    /// Mailing lists, developer discussions, and online forums.
+    Forums,
+}
+
+impl GmailCategory {
+    /// All Gmail category tabs in standard display order.
+    pub const ALL: [Self; 5] = [
+        Self::Primary,
+        Self::Social,
+        Self::Promotions,
+        Self::Updates,
+        Self::Forums,
+    ];
+
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Social => "social",
+            Self::Promotions => "promotions",
+            Self::Updates => "updates",
+            Self::Forums => "forums",
+        }
+    }
+
+    /// Localization key for this category tab.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Primary => "triage.cat_primary",
+            Self::Social => "triage.cat_social",
+            Self::Promotions => "triage.cat_promotions",
+            Self::Updates => "triage.cat_updates",
+            Self::Forums => "triage.cat_forums",
+        }
+    }
+
+    /// Parses a persisted Gmail category identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "social" => Self::Social,
+            "promotions" | "promo" => Self::Promotions,
+            "updates" => Self::Updates,
+            "forums" => Self::Forums,
+            _ => Self::Primary,
+        }
+    }
+}
+
+/// Transport mode for encrypted providers that support both bridgeless direct connections and
+/// official localhost desktop bridges (`127.0.0.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeTransportMode {
+    /// Direct in-process connection to the provider's remote API without any local bridge.
+    #[default]
+    Direct,
+    /// Official Aster Bridge local JMAP endpoint (`127.0.0.1:1080`) + CalDAV/CardDAV (`1081`).
+    AsterBridgeJmap,
+    /// Official Aster Bridge local IMAP (`127.0.0.1:1143`/`1993`) + SMTP (`127.0.0.1:1025`).
+    AsterBridgeImap,
+    /// Official Proton Mail Bridge local IMAP (`127.0.0.1:1143`) + SMTP (`127.0.0.1:1025`).
+    ProtonBridge,
+}
+
+impl BridgeTransportMode {
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::AsterBridgeJmap => "aster_bridge_jmap",
+            Self::AsterBridgeImap => "aster_bridge_imap",
+            Self::ProtonBridge => "proton_bridge",
+        }
+    }
+
+    /// Returns `true` when this mode connects through a localhost bridge on `127.0.0.1`.
+    #[must_use]
+    pub const fn is_bridge(self) -> bool {
+        !matches!(self, Self::Direct)
+    }
+
+    /// Parses a persisted bridge transport mode identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "aster_bridge_jmap" => Self::AsterBridgeJmap,
+            "aster_bridge_imap" => Self::AsterBridgeImap,
+            "proton_bridge" => Self::ProtonBridge,
+            _ => Self::Direct,
+        }
+    }
+}
+
+/// Authentic brand identity for every supported email provider so accounts, unified inbox rows,
+/// onboarding tiles, composer sender pickers, and settings cards display recognizable logos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderBrand {
+    /// Google Gmail / Google Workspace.
+    Gmail,
+    /// Microsoft Outlook / Microsoft 365 / Exchange.
+    Outlook,
+    /// Microsoft Hotmail / Live / MSN.
+    Hotmail,
+    /// Yahoo Mail / YMail / Rocketmail.
+    Yahoo,
+    /// Apple iCloud Mail (`@icloud.com`, `@me.com`, `@mac.com`).
+    ICloud,
+    /// Fastmail (JMAP).
+    Fastmail,
+    /// Proton Mail (Bridgeless Direct & Proton Mail Bridge).
+    Proton,
+    /// Aster Mail (Bridgeless Direct & Aster Bridge).
+    Aster,
+    /// Tuta (formerly Tutanota).
+    Tuta,
+    /// Zoho Mail.
+    Zoho,
+    /// AOL Mail / AIM / Verizon.
+    Aol,
+    /// GMX Mail.
+    Gmx,
+    /// WEB.DE Mail.
+    WebDe,
+    /// Mail.com.
+    MailCom,
+    /// Yandex Mail.
+    Yandex,
+    /// Mail.ru.
+    MailRu,
+    /// Posteo.
+    Posteo,
+    /// Mailbox.org.
+    MailboxOrg,
+    /// StartMail.
+    StartMail,
+    /// Mailfence.
+    Mailfence,
+    /// Hushmail.
+    Hushmail,
+    /// Migadu.
+    Migadu,
+    /// Runbox.
+    Runbox,
+    /// Purelymail.
+    Purelymail,
+    /// Disroot.
+    Disroot,
+    /// Riseup.
+    Riseup,
+    /// QQ Mail / Foxmail.
+    QqMail,
+    /// NetEase 163 / 126 Mail.
+    NetEase,
+    /// Naver Mail.
+    Naver,
+    /// Orange Mail.
+    Orange,
+    /// Generic IMAP / POP3 server.
+    CustomImap,
+    /// Generic JMAP server.
+    CustomJmap,
+    /// Local-only EcclesiaMail encrypted vault.
+    #[default]
+    LocalVault,
+}
+
+impl ProviderBrand {
+    /// Featured providers shown in the Onboarding one-click provider strip.
+    pub const QUICK_PICK: [Self; 12] = [
+        Self::Gmail,
+        Self::Outlook,
+        Self::Hotmail,
+        Self::Yahoo,
+        Self::ICloud,
+        Self::Fastmail,
+        Self::Proton,
+        Self::Aster,
+        Self::Tuta,
+        Self::Zoho,
+        Self::Aol,
+        Self::CustomImap,
+    ];
+
+    /// All recognized provider brands.
+    pub const ALL: [Self; 33] = [
+        Self::Gmail,
+        Self::Outlook,
+        Self::Hotmail,
+        Self::Yahoo,
+        Self::ICloud,
+        Self::Fastmail,
+        Self::Proton,
+        Self::Aster,
+        Self::Tuta,
+        Self::Zoho,
+        Self::Aol,
+        Self::Gmx,
+        Self::WebDe,
+        Self::MailCom,
+        Self::Yandex,
+        Self::MailRu,
+        Self::Posteo,
+        Self::MailboxOrg,
+        Self::StartMail,
+        Self::Mailfence,
+        Self::Hushmail,
+        Self::Migadu,
+        Self::Runbox,
+        Self::Purelymail,
+        Self::Disroot,
+        Self::Riseup,
+        Self::QqMail,
+        Self::NetEase,
+        Self::Naver,
+        Self::Orange,
+        Self::CustomImap,
+        Self::CustomJmap,
+        Self::LocalVault,
+    ];
+
+    /// Stable serialized identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Gmail => "gmail",
+            Self::Outlook => "outlook",
+            Self::Hotmail => "hotmail",
+            Self::Yahoo => "yahoo",
+            Self::ICloud => "icloud",
+            Self::Fastmail => "fastmail",
+            Self::Proton => "proton",
+            Self::Aster => "aster",
+            Self::Tuta => "tuta",
+            Self::Zoho => "zoho",
+            Self::Aol => "aol",
+            Self::Gmx => "gmx",
+            Self::WebDe => "web_de",
+            Self::MailCom => "mail_com",
+            Self::Yandex => "yandex",
+            Self::MailRu => "mail_ru",
+            Self::Posteo => "posteo",
+            Self::MailboxOrg => "mailbox_org",
+            Self::StartMail => "startmail",
+            Self::Mailfence => "mailfence",
+            Self::Hushmail => "hushmail",
+            Self::Migadu => "migadu",
+            Self::Runbox => "runbox",
+            Self::Purelymail => "purelymail",
+            Self::Disroot => "disroot",
+            Self::Riseup => "riseup",
+            Self::QqMail => "qq_mail",
+            Self::NetEase => "netease",
+            Self::Naver => "naver",
+            Self::Orange => "orange",
+            Self::CustomImap => "custom_imap",
+            Self::CustomJmap => "custom_jmap",
+            Self::LocalVault => "local_vault",
+        }
+    }
+
+    /// Short canonical brand name for tooltips and provider pickers.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Gmail => "Gmail",
+            Self::Outlook => "Outlook",
+            Self::Hotmail => "Hotmail",
+            Self::Yahoo => "Yahoo Mail",
+            Self::ICloud => "iCloud Mail",
+            Self::Fastmail => "Fastmail",
+            Self::Proton => "Proton Mail",
+            Self::Aster => "Aster Mail",
+            Self::Tuta => "Tuta",
+            Self::Zoho => "Zoho Mail",
+            Self::Aol => "AOL Mail",
+            Self::Gmx => "GMX",
+            Self::WebDe => "WEB.DE",
+            Self::MailCom => "Mail.com",
+            Self::Yandex => "Yandex Mail",
+            Self::MailRu => "Mail.ru",
+            Self::Posteo => "Posteo",
+            Self::MailboxOrg => "Mailbox.org",
+            Self::StartMail => "StartMail",
+            Self::Mailfence => "Mailfence",
+            Self::Hushmail => "Hushmail",
+            Self::Migadu => "Migadu",
+            Self::Runbox => "Runbox",
+            Self::Purelymail => "Purelymail",
+            Self::Disroot => "Disroot",
+            Self::Riseup => "Riseup",
+            Self::QqMail => "QQ Mail",
+            Self::NetEase => "NetEase",
+            Self::Naver => "Naver Mail",
+            Self::Orange => "Orange",
+            Self::CustomImap => "IMAP / SMTP",
+            Self::CustomJmap => "JMAP",
+            Self::LocalVault => "EcclesiaMail",
+        }
+    }
+
+    /// Returns the natural default [`InboxViewMode`] for this provider brand.
+    #[must_use]
+    pub const fn default_inbox_mode(self) -> InboxViewMode {
+        match self {
+            Self::Gmail => InboxViewMode::GmailCategories,
+            Self::Outlook | Self::Hotmail => InboxViewMode::OutlookFocused,
+            _ => InboxViewMode::Streams,
+        }
+    }
+
+    /// Detects the authentic [`ProviderBrand`] from an account email address and [`ProviderKind`].
+    #[must_use]
+    pub fn detect(email: &str, provider: ProviderKind) -> Self {
+        let domain = email
+            .trim()
+            .rsplit_once('@')
+            .map_or("", |(_, d)| d)
+            .to_ascii_lowercase();
+        match domain.as_str() {
+            "gmail.com" | "googlemail.com" => return Self::Gmail,
+            "hotmail.com" | "hotmail.co.uk" | "hotmail.fr" | "hotmail.de" | "live.com"
+            | "live.co.uk" | "msn.com" => return Self::Hotmail,
+            d if d == "outlook.com"
+                || d.starts_with("outlook.")
+                || d == "office365.com"
+                || d == "microsoft.com" =>
+            {
+                return Self::Outlook;
+            }
+            d if d == "yahoo.com"
+                || d.starts_with("yahoo.")
+                || d == "ymail.com"
+                || d == "rocketmail.com" =>
+            {
+                return Self::Yahoo;
+            }
+            "icloud.com" | "me.com" | "mac.com" => return Self::ICloud,
+            d if d == "fastmail.com"
+                || d.starts_with("fastmail.")
+                || d == "messagingengine.com"
+                || d == "pobox.com" =>
+            {
+                return Self::Fastmail;
+            }
+            "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me" => return Self::Proton,
+            "astermail.org" | "aster.me" => return Self::Aster,
+            "tuta.com" | "tuta.io" | "tutanota.com" | "tutanota.de" | "keemail.me" => {
+                return Self::Tuta;
+            }
+            "zoho.com" | "zohomail.com" | "zoho.eu" | "zoho.in" => return Self::Zoho,
+            "aol.com" | "aim.com" | "verizon.net" => return Self::Aol,
+            "gmx.com" | "gmx.net" | "gmx.de" | "gmx.at" | "gmx.ch" => return Self::Gmx,
+            "web.de" => return Self::WebDe,
+            "mail.com" | "email.com" | "usa.com" => return Self::MailCom,
+            "yandex.com" | "yandex.ru" | "ya.ru" => return Self::Yandex,
+            "mail.ru" | "bk.ru" | "inbox.ru" | "list.ru" => return Self::MailRu,
+            "posteo.de" | "posteo.net" | "posteo.org" => return Self::Posteo,
+            "mailbox.org" => return Self::MailboxOrg,
+            "startmail.com" | "use.startmail.com" => return Self::StartMail,
+            "mailfence.com" => return Self::Mailfence,
+            "hushmail.com" => return Self::Hushmail,
+            "migadu.com" => return Self::Migadu,
+            "runbox.com" | "runbox.no" | "runbox.email" => return Self::Runbox,
+            "purelymail.com" => return Self::Purelymail,
+            "disroot.org" => return Self::Disroot,
+            "riseup.net" => return Self::Riseup,
+            "qq.com" | "foxmail.com" => return Self::QqMail,
+            "163.com" | "126.com" | "yeah.net" => return Self::NetEase,
+            "naver.com" => return Self::Naver,
+            "orange.fr" | "wanadoo.fr" => return Self::Orange,
+            _ => {}
+        }
+        match provider {
+            ProviderKind::Gmail => Self::Gmail,
+            ProviderKind::MicrosoftGraph
+            | ProviderKind::ExchangeEws
+            | ProviderKind::ExchangeEas => Self::Outlook,
+            ProviderKind::ProtonDirect => Self::Proton,
+            ProviderKind::AsterPack => Self::Aster,
+            ProviderKind::TutaPack => Self::Tuta,
+            ProviderKind::Jmap => Self::CustomJmap,
+            ProviderKind::LocalOnly => Self::LocalVault,
+            ProviderKind::Imap | ProviderKind::Pop3 => Self::CustomImap,
+        }
+    }
+
+    /// Stable slot index for cached vector rendering.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        match self {
+            Self::Gmail => 0,
+            Self::Outlook => 1,
+            Self::Hotmail => 2,
+            Self::Yahoo => 3,
+            Self::ICloud => 4,
+            Self::Fastmail => 5,
+            Self::Proton => 6,
+            Self::Aster => 7,
+            Self::Tuta => 8,
+            Self::Zoho => 9,
+            Self::Aol => 10,
+            Self::Gmx => 11,
+            Self::WebDe => 12,
+            Self::MailCom => 13,
+            Self::Yandex => 14,
+            Self::MailRu => 15,
+            Self::Posteo => 16,
+            Self::MailboxOrg => 17,
+            Self::StartMail => 18,
+            Self::Mailfence => 19,
+            Self::Hushmail => 20,
+            Self::Migadu => 21,
+            Self::Runbox => 22,
+            Self::Purelymail => 23,
+            Self::Disroot => 24,
+            Self::Riseup => 25,
+            Self::QqMail => 26,
+            Self::NetEase => 27,
+            Self::Naver => 28,
+            Self::Orange => 29,
+            Self::CustomImap => 30,
+            Self::CustomJmap => 31,
+            Self::LocalVault => 32,
+        }
+    }
+}
+
 #[cfg(test)]
 mod app_icon_style_tests {
     use std::collections::HashSet;

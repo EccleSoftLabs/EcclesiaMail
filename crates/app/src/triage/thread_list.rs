@@ -10,7 +10,7 @@
 //! 3. Muted single-line snippet + subtle outlined folder/mailbox pill flush right (cleanly
 //!    replaced by hover/selected quick actions without colliding with the subject line).
 
-use ecclesiamail_core::MailboxRole;
+use ecclesiamail_core::{GmailCategory, MailboxRole, ProviderBrand};
 use nsh_base::theme;
 use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
@@ -18,9 +18,9 @@ use nsh_core::prelude::*;
 use crate::state::{AppStore, ListDensity, ThreadRow};
 use crate::theme::vip;
 use crate::ui::{
-    ButtonVariant, ControlSize, UiIcon, icon, sidebar_color_adaptive, ui_avatar_tinted, ui_button,
-    ui_context_menu, ui_empty_state, ui_icon_button_sized, ui_menu_item, ui_menu_separator,
-    ui_submenu, with_row_motion,
+    ButtonVariant, ControlSize, UiIcon, icon, provider_logo, sidebar_color_adaptive,
+    ui_avatar_tinted, ui_button, ui_context_menu, ui_empty_state, ui_icon_button_sized,
+    ui_menu_item, ui_menu_separator, ui_submenu, ui_tooltip, with_row_motion,
 };
 
 /// Renders the virtualized thread list panel (`120Hz` recycling, `tabular_nums()` timestamps,
@@ -75,6 +75,10 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.unread)));
             let is_flagged =
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)));
+            let is_pinned =
+                computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.is_pinned)));
+            let is_important =
+                computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)));
 
             let select_this_row = move || {
                 if let Some(item) = row.get_untracked() {
@@ -89,6 +93,11 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 .border_b_1()
                 .border_color(move || theme().border.opacity(0.45))
                 .hover(|s| s.bg(move || theme().accent.opacity(0.45)))
+                .style_when(is_pinned, |s| {
+                    s.bg(move || theme().primary.opacity(0.06))
+                        .border_s(px(3.0))
+                        .border_s_color(move || theme().primary)
+                })
                 .style_when(is_selected, |s| s.bg(move || theme().accent))
                 .style_when(is_multi, |s| s.bg(move || theme().primary.opacity(0.14)))
                 .on_mouse_enter(move |_: &MouseEvent| {
@@ -223,6 +232,27 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         })
                         .border_1()
                         .border_color(move || theme().border.opacity(0.75))
+                        .child(
+                            ui_icon_button_sized(
+                                UiIcon::Pin,
+                                21.0,
+                                move || {
+                                    Some(SharedString::from(if is_pinned.get() {
+                                        t!("triage.unpin")
+                                    } else {
+                                        t!("triage.pin_to_top")
+                                    }))
+                                },
+                                ControlSize::Sm,
+                                move || is_pinned.get(),
+                                move || {
+                                    if let Some(item) = row.get_untracked() {
+                                        store.toggle_pin_thread(item.thread_id);
+                                    }
+                                },
+                            )
+                            .test_id("row-quick-pin-btn"),
+                        )
                         .child(
                             ui_icon_button_sized(
                                 UiIcon::Archive,
@@ -361,6 +391,127 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         ))
                     },
                 ))
+                .child(ui_menu_separator())
+                .child(ui_menu_item(
+                    move || {
+                        SharedString::from(if is_pinned.get() {
+                            t!("triage.unpin")
+                        } else {
+                            t!("triage.pin_to_top")
+                        })
+                    },
+                    Some(UiIcon::Pin),
+                    Some(SharedString::from("p")),
+                    move || {
+                        if let Some(item) = row.get_untracked() {
+                            store.toggle_pin_thread(item.thread_id);
+                        }
+                    },
+                ))
+                .child(ui_menu_item(
+                    move || {
+                        SharedString::from(if is_important.get() {
+                            t!("triage.remove_important")
+                        } else {
+                            t!("triage.mark_important")
+                        })
+                    },
+                    Some(UiIcon::Bookmark),
+                    None,
+                    move || {
+                        if let Some(item) = row.get_untracked() {
+                            store.toggle_important_thread(item.thread_id);
+                        }
+                    },
+                ))
+                .child(ui_menu_item(
+                    move || {
+                        let currently_focused = row.with(|r| r.as_ref().is_some_and(|i| i.is_focused));
+                        SharedString::from(if currently_focused {
+                            t!("triage.move_to_other")
+                        } else {
+                            t!("triage.move_to_focused")
+                        })
+                    },
+                    Some(UiIcon::Filter),
+                    None,
+                    move || {
+                        if let Some(item) = row.get_untracked() {
+                            store.set_sender_focused_override(&item.sender_email, !item.is_focused);
+                        }
+                    },
+                ))
+                .child(
+                    ui_submenu(move || SharedString::from(t!("triage.categorize_as"))).children(
+                        GmailCategory::ALL.iter().map(|&cat| {
+                            ui_menu_item(
+                                move || SharedString::from(t!(cat.label_key())),
+                                Some(UiIcon::Tag),
+                                None,
+                                move || {
+                                    if let Some(item) = row.get_untracked() {
+                                        store.set_sender_category_override(&item.sender_email, cat);
+                                    }
+                                },
+                            )
+                        }),
+                    ),
+                )
+                .child(
+                    ui_submenu(move || SharedString::from(t!("triage.sweep_sender")))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.sweep_archive_all")),
+                            Some(UiIcon::Archive),
+                            None,
+                            move || {
+                                if let Some(item) = row.get_untracked() {
+                                    store.sweep_sender(
+                                        &item.sender_email,
+                                        MailboxRole::Archive,
+                                        false,
+                                    );
+                                }
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.sweep_archive_rule")),
+                            Some(UiIcon::Zap),
+                            None,
+                            move || {
+                                if let Some(item) = row.get_untracked() {
+                                    store.sweep_sender(
+                                        &item.sender_email,
+                                        MailboxRole::Archive,
+                                        true,
+                                    );
+                                }
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.sweep_trash_all")),
+                            Some(UiIcon::Trash),
+                            None,
+                            move || {
+                                if let Some(item) = row.get_untracked() {
+                                    store.sweep_sender(
+                                        &item.sender_email,
+                                        MailboxRole::Trash,
+                                        false,
+                                    );
+                                }
+                            },
+                        ))
+                        .child(ui_menu_item(
+                            move || SharedString::from(t!("triage.sweep_trash_rule")),
+                            Some(UiIcon::Zap),
+                            None,
+                            move || {
+                                if let Some(item) = row.get_untracked() {
+                                    store.sweep_sender(&item.sender_email, MailboxRole::Trash, true);
+                                }
+                            },
+                        )),
+                )
                 .child(ui_menu_separator())
                 .child(ui_menu_item(
                     move || SharedString::from(t!("command.star")),
@@ -510,6 +661,51 @@ fn thread_row_line1(
                         }
                     }),
                 )
+                // Authentic provider brand origin badge for connected external accounts.
+                .child(when(
+                    move || {
+                        row.with(|r| {
+                            r.as_ref()
+                                .is_some_and(|item| item.provider_brand != ProviderBrand::LocalVault)
+                        })
+                    },
+                    move || {
+                        view()
+                            .flex_shrink(0.0)
+                            .tooltip(ui_tooltip(move || {
+                                row.with(|r| {
+                                    r.as_ref()
+                                        .map(|item| {
+                                            if item.account_email.is_empty() {
+                                                SharedString::from(
+                                                    item.provider_brand.display_name(),
+                                                )
+                                            } else {
+                                                item.account_email.clone()
+                                            }
+                                        })
+                                        .unwrap_or_default()
+                                })
+                            }))
+                            .child(dynamic(move || {
+                                let brand = row.with(|r| {
+                                    r.as_ref()
+                                        .map_or(ProviderBrand::LocalVault, |i| i.provider_brand)
+                                });
+                                provider_logo(brand, 14.0).into_element()
+                            }))
+                    },
+                ))
+                // Pinned badge (Outlook-style Pin to Top).
+                .child(when(
+                    move || row.with(|r| r.as_ref().is_some_and(|item| item.is_pinned)),
+                    move || icon(UiIcon::Pin, 15.0, move || theme().primary),
+                ))
+                // Important badge (Gmail-style Important marker).
+                .child(when(
+                    move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)),
+                    move || icon(UiIcon::Bookmark, 15.0, vip),
+                ))
                 // Gold star inline right next to sender name when starred.
                 .child(when(
                     move || row.with(|r| r.as_ref().is_some_and(|item| item.flagged)),
@@ -586,7 +782,7 @@ fn thread_row_line3(
             .min_w(px(0.0))
             .number_of_lines(1)
             .text_xs()
-            .style_when(show_quick_actions, |s| s.pe(px(148.0)))
+            .style_when(show_quick_actions, |s| s.pe(px(178.0)))
             .text_color(move || theme().muted_foreground),
         )
         .child(when(

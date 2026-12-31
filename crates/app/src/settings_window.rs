@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AppIconStyle, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    AppIconStyle, InboxViewMode, ProviderBrand, UiControlHeight, UiDensity, UiIconPack,
+    UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -42,9 +42,9 @@ use crate::theme::{
 use crate::triage::keymap::ALL_COMMANDS;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, CueKind, DialogPlacement, UiIcon, dialog_card,
-    dialog_close_button, dismissible_dialog, sized_icon, ui_app_icon_tile, ui_badge, ui_button,
-    ui_card, ui_icon_button, ui_icon_pack_tile, ui_inline_arrow, ui_input, ui_nav_row, ui_progress,
-    ui_section_header, ui_select, ui_separator, ui_spinner, ui_switch, ui_textarea,
+    dialog_close_button, dismissible_dialog, provider_logo, sized_icon, ui_app_icon_tile, ui_badge,
+    ui_button, ui_card, ui_icon_button, ui_icon_pack_tile, ui_inline_arrow, ui_input, ui_nav_row,
+    ui_progress, ui_section_header, ui_select, ui_separator, ui_spinner, ui_switch, ui_textarea,
     ui_theme_family_preview,
 };
 use crate::updater::{
@@ -554,6 +554,17 @@ fn appearance_tab(store: AppStore) -> View {
         .iter()
         .map(|l| SelectItem::new(l.tag(), l.native_label()))
         .collect();
+    let inbox_mode_items = vec![
+        SelectItem::new(InboxViewMode::Streams.id(), t!("triage.mode_streams")),
+        SelectItem::new(
+            InboxViewMode::OutlookFocused.id(),
+            t!("triage.mode_outlook_focused"),
+        ),
+        SelectItem::new(
+            InboxViewMode::GmailCategories.id(),
+            t!("triage.mode_gmail_categories"),
+        ),
+    ];
 
     view()
         .gap(px(10.0))
@@ -1056,6 +1067,34 @@ fn appearance_tab(store: AppStore) -> View {
                         .text_color(move || theme().card_foreground),
                 )
                 .child(setting_row(
+                    move || SharedString::from(t!("settings.inbox_mode_label")),
+                    move || SharedString::from(t!("settings.inbox_mode_desc")),
+                    ui_select(
+                        inbox_mode_items,
+                        move || Some(SharedString::from(store.inbox_view_mode.get().id())),
+                        move || {
+                            SharedString::from(match store.inbox_view_mode.get() {
+                                InboxViewMode::Streams => t!("triage.mode_streams"),
+                                InboxViewMode::OutlookFocused => {
+                                    t!("triage.mode_outlook_focused")
+                                }
+                                InboxViewMode::GmailCategories => {
+                                    t!("triage.mode_gmail_categories")
+                                }
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.inbox_mode_label"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_inbox_view_mode(InboxViewMode::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-inbox-mode-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
                     move || SharedString::from(t!("settings.reading_pane_label")),
                     move || SharedString::from(t!("settings.layout_title")),
                     ui_select(
@@ -1394,16 +1433,29 @@ fn accounts_tab(store: AppStore) -> View {
                                 view()
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(dynamic(move || {
+                                        let a = acc.get();
+                                        let brand = ProviderBrand::detect(&a.email, a.provider);
+                                        provider_logo(brand, 26.0).into_element()
+                                    }))
                                     .child(
-                                        text(move || acc.get().display_name)
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().card_foreground),
-                                    )
-                                    .child(
-                                        text(move || acc.get().email)
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground),
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(move || acc.get().display_name)
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().card_foreground),
+                                            )
+                                            .child(
+                                                text(move || acc.get().email)
+                                                    .text_xs()
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
                                     ),
                             )
                             .child(

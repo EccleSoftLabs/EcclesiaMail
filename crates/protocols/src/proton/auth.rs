@@ -438,6 +438,65 @@ impl ProtonAuthClient {
         session.two_factor_pending = false;
         Ok(())
     }
+
+    /// Refreshes an existing [`ProtonSession`] via `POST /auth/v4/refresh` so bridgeless Proton
+    /// accounts stay signed in seamlessly across long sessions.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] if the refresh token was revoked or the network request fails.
+    pub async fn refresh_session(&self, session: &ProtonSession) -> ProtonResult<ProtonSession> {
+        let url = format!("{}/auth/v4/refresh", self.api_base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-pm-appversion", &self.app_version)
+            .header("x-pm-uid", &session.uid)
+            .json(&json!({
+                "UID": session.uid,
+                "RefreshToken": session.refresh_token.as_str(),
+                "ResponseType": "token",
+                "GrantType": "refresh_token",
+                "RedirectURI": "https://protonmail.com"
+            }))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton auth/v4/refresh: {err}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton refresh body: {err}")))?;
+        let root = inspect_proton_response_code(&text)?;
+        let access_token = Zeroizing::new(
+            root["AccessToken"]
+                .as_str()
+                .ok_or_else(|| {
+                    ProtonError::Parse("auth/v4/refresh missing AccessToken".to_owned())
+                })?
+                .to_owned(),
+        );
+        let refresh_token = Zeroizing::new(
+            root["RefreshToken"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| session.refresh_token.as_str().to_owned()),
+        );
+        let scopes: Vec<String> = root["Scopes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_else(|| session.scopes.clone());
+        Ok(ProtonSession {
+            uid: session.uid.clone(),
+            access_token,
+            refresh_token,
+            scopes,
+            two_factor_pending: false,
+            server_proof: session.server_proof.clone(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

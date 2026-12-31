@@ -346,6 +346,42 @@ impl ProtonDirectAdapter {
         keyring.encrypt_message_for_recipients(sender_email, &borrowed, &message.raw_rfc5322)
     }
 
+    /// Lists existing message envelopes inside Proton label/folder `label_id` via
+    /// `GET /mail/v4/messages?LabelID={label_id}&PageSize={page_size}` for initial mailbox
+    /// hydration on bridgeless Proton Direct accounts.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport, auth, or JSON parse failures.
+    pub async fn list_mailbox_messages(
+        &self,
+        label_id: &str,
+        page_size: usize,
+    ) -> ProtonResult<Vec<MessageEnvelope>> {
+        let enc_label = percent_encode_path_segment(label_id)
+            .map_err(|err| ProtonError::Parse(err.to_string()))?;
+        let size = page_size.clamp(1, 150);
+        let path = format!("mail/v4/messages?LabelID={enc_label}&PageSize={size}");
+        let resp = self
+            .attach_headers(self.http.get(self.endpoint(&path)))
+            .send()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton messages list GET: {err}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| ProtonError::Transport(format!("proton messages list body: {err}")))?;
+        let root = inspect_proton_response_code(&body)?;
+        let mut out = Vec::new();
+        if let Some(arr) = root["Messages"].as_array() {
+            for item in arr {
+                if let Ok(env) = parse_proton_message_metadata(item) {
+                    out.push(env);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Polls `GET /core/v4/events/{event_id}` (or `/core/v4/events/latest` when `event_id` is `None`).
     ///
     /// # Errors
@@ -450,6 +486,29 @@ impl EmailProvider for ProtonDirectAdapter {
     fn sync_delta(&self, cursor: &SyncCursor) -> BoxFuture<'_, ProtocolResult<SyncDelta>> {
         let cursor = cursor.clone();
         Box::pin(async move {
+            if cursor.state_token.as_deref().is_none_or(str::is_empty) {
+                let mut upserted = self
+                    .list_mailbox_messages(&cursor.mailbox_id, 50)
+                    .await
+                    .unwrap_or_default();
+                let batch = self.poll_events(None).await?;
+                if upserted.is_empty() {
+                    upserted = batch.upserted_messages;
+                }
+                return Ok(SyncDelta {
+                    upserted,
+                    flag_changes: Vec::new(),
+                    vanished_ids: batch.deleted_message_ids,
+                    next_cursor: SyncCursor {
+                        mailbox_id: cursor.mailbox_id,
+                        uid_validity: None,
+                        highest_uid: None,
+                        highest_mod_seq: None,
+                        state_token: Some(batch.event_id),
+                    },
+                    has_more: batch.has_more,
+                });
+            }
             let batch = self.poll_events(cursor.state_token.as_deref()).await?;
             Ok(SyncDelta {
                 upserted: batch.upserted_messages,

@@ -3,7 +3,7 @@
 //! hideable), `Labels` (color-coded, hideable), `Aliases` (hideable + composer sender wiring),
 //! and `Workspace` sections.
 
-use ecclesiamail_core::{FolderSortOrder, MailboxRole, ProviderKind, SidebarColor};
+use ecclesiamail_core::{FolderSortOrder, MailboxRole, ProviderBrand, ProviderKind, SidebarColor};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
@@ -15,10 +15,10 @@ use crate::state::{
 use crate::theme::{success, warning};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, dynamic_icon, icon,
-    shell_rail_surface, sidebar_color_adaptive, sized_icon_tinted, ui_button, ui_color_menu_item,
-    ui_context_menu, ui_icon_button, ui_input, ui_menu, ui_menu_item, ui_menu_separator,
-    ui_nav_icon_row, ui_nav_row, ui_nav_row_custom_icon, ui_separator, ui_submenu,
-    ui_tinted_icon_button, ui_tooltip,
+    provider_logo, shell_rail_surface, sidebar_color_adaptive, sized_icon_tinted, ui_button,
+    ui_color_menu_item, ui_context_menu, ui_icon_button, ui_input, ui_menu, ui_menu_item,
+    ui_menu_separator, ui_nav_icon_row, ui_nav_row, ui_nav_row_custom_icon, ui_separator,
+    ui_submenu, ui_tinted_icon_button, ui_tooltip,
 };
 use crate::updater::UpdatePhase;
 
@@ -1699,17 +1699,25 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
                                         external_accounts,
                                         |a| a.id.as_str().to_owned(),
                                         move |acc, _| {
-                                            let acc_id = acc.get_untracked().id;
+                                            let acc_snapshot = acc.get_untracked();
+                                            let acc_id = acc_snapshot.id;
                                             let acc_id_sel = acc_id.clone();
                                             let acc_id_press = acc_id;
+                                            let brand = ProviderBrand::detect(
+                                                &acc_snapshot.email,
+                                                acc_snapshot.provider,
+                                            );
                                             let is_selected = computed(move || {
                                                 store.active_section.get() == WorkspaceSection::Mail
                                                     && store.active_account_id.with(|opt| {
                                                         opt.as_ref() == Some(&acc_id_sel)
                                                     })
                                             });
-                                            ui_nav_row(
-                                                UiIcon::Lock,
+                                            ui_nav_row_custom_icon(
+                                                dynamic(move || {
+                                                    provider_logo(brand, store.ui_icon_size.get())
+                                                        .into_element()
+                                                }),
                                                 move || SharedString::from(acc.get().display_name),
                                                 move || is_selected.get(),
                                                 || None,

@@ -6,6 +6,7 @@
 //! IMAP4rev2, JMAP, Gmail REST, Microsoft Graph / Exchange EWS / ActiveSync, POP3,
 //! and in-process bridgeless Proton Direct.
 
+pub mod aster_direct;
 pub mod discovery;
 pub mod dispatch;
 pub mod gmail;

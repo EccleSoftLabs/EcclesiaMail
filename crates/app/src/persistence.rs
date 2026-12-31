@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AdvancedThemeOverrides, AppIconStyle, FolderSortOrder, SidebarAlias, SidebarColor,
-    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    AdvancedThemeOverrides, AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode,
+    SidebarAlias, SidebarColor, SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
+    UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -144,6 +144,16 @@ pub struct AppSettings {
     pub sidebar_aliases_hidden: bool,
     /// Whether the `Workspace` sidebar section is expanded (`true` by default).
     pub sidebar_workspace_expanded: bool,
+    /// Conversation IDs pinned to the top of Inbox (Outlook-style pinning).
+    pub pinned_threads: Vec<String>,
+    /// Conversation IDs marked important (Gmail-style importance).
+    pub important_threads: Vec<String>,
+    /// Preferred inbox tab view mode (`Streams`, `OutlookFocused`, or `GmailCategories`).
+    pub inbox_view_mode: InboxViewMode,
+    /// Learned per-sender Gmail category overrides (`lowercase email -> GmailCategory`).
+    pub sender_category_overrides: BTreeMap<String, GmailCategory>,
+    /// Learned per-sender Outlook Focused Inbox overrides (`lowercase email -> is_focused`).
+    pub sender_focused_overrides: BTreeMap<String, bool>,
     /// Snoozed conversation entries (`thread_id -> snooze preset/until label`).
     pub snoozed_threads: BTreeMap<String, String>,
     /// Custom default outbound signature text.
@@ -248,6 +258,11 @@ impl Default for AppSettings {
             sidebar_aliases_expanded: true,
             sidebar_aliases_hidden: false,
             sidebar_workspace_expanded: true,
+            pinned_threads: Vec::new(),
+            important_threads: Vec::new(),
+            inbox_view_mode: InboxViewMode::Streams,
+            sender_category_overrides: BTreeMap::new(),
+            sender_focused_overrides: BTreeMap::new(),
             snoozed_threads: BTreeMap::new(),
             signature_text: String::new(),
             vacation_responder_enabled: false,

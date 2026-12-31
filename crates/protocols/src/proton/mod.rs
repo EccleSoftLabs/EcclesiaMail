@@ -20,7 +20,7 @@ pub const DEFAULT_PROTON_API_BASE: &str = "https://mail-api.proton.me";
 /// Honest client application version header sent on every Proton API request.
 ///
 /// EcclesiaMail NEVER spoofs `web-mail` headers or bypasses account entitlements.
-pub const PROTON_APP_VERSION: &str = "ecclesiamail-desktop@0.1.0";
+pub const PROTON_APP_VERSION: &str = "ecclesiamail-desktop@0.5.0";
 
 /// Proton API error code indicating interactive Human Verification is required.
 pub const PROTON_CODE_HUMAN_VERIFICATION: u32 = 9001;
