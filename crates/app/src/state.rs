@@ -2552,7 +2552,11 @@ impl AppStore {
             }
             if let Some(b) = backend_rc.as_ref() {
                 if let Ok(bytes) = serde_json::to_vec(&persisted_dav_configs) {
-                    let _ = b.pool.set_setting(SETTING_DAV_CONFIGS_KEY, &bytes);
+                    let _ = b.pool.set_setting(
+                        SETTING_DAV_CONFIGS_KEY,
+                        &bytes,
+                        Utc::now().timestamp_millis(),
+                    );
                 }
                 if data_dir().is_some() {
                     let _ = loaded_settings.save_to_dir(&b.support_dir);
@@ -10173,7 +10177,7 @@ impl AppStore {
                     .pool
                     .list_threads_virtualized(&ThreadListQuery {
                         account_id: acct.id.clone(),
-                        mailbox_id: Some(mb),
+                        mailbox_id: Some(mb.clone()),
                         stream_category: None,
                         limit: 5000,
                         offset: 0,
