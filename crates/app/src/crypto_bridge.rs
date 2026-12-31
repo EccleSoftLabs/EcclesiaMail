@@ -551,7 +551,10 @@ pub fn inspect_and_verify_rfc5322(
             trust_state: None,
             autocrypt,
             decrypted_plaintext: None,
-            detail: Some("OpenPGP/MIME encrypted payload detected".to_owned()),
+            detail: Some(
+                "OpenPGP/MIME encrypted payload detected; local OpenPGP decryption requires Proton Mail Bridge or external GPG"
+                    .to_owned(),
+            ),
         };
     }
 
@@ -560,18 +563,19 @@ pub fn inspect_and_verify_rfc5322(
         && content_type_lower.contains("application/pgp-signature")
     {
         let body_text = String::from_utf8_lossy(body_bytes);
-        let detail =
-            if body_text.contains(PGP_SIGNATURE_BEGIN) && body_text.contains(PGP_SIGNATURE_END) {
-                match decode_openpgp_armor(&body_text, PGP_SIGNATURE_BEGIN, PGP_SIGNATURE_END) {
+        let detail = if body_text.contains(PGP_SIGNATURE_BEGIN)
+            && body_text.contains(PGP_SIGNATURE_END)
+        {
+            match decode_openpgp_armor(&body_text, PGP_SIGNATURE_BEGIN, PGP_SIGNATURE_END) {
                     Ok(sig_bytes) if !sig_bytes.is_empty() && (sig_bytes[0] & 0x80) != 0 => {
-                        "OpenPGP/MIME detached signature parsed; verify with imported sender key"
+                        "OpenPGP/MIME signature detected (unverified; cryptographic OpenPGP verification requires external GPG)"
                             .to_owned()
                     }
                     _ => "OpenPGP/MIME detached signature armor could not be decoded".to_owned(),
                 }
-            } else {
-                "OpenPGP/MIME signed container is missing detached signature armor".to_owned()
-            };
+        } else {
+            "OpenPGP/MIME signed container is missing detached signature armor".to_owned()
+        };
         return MessageCryptoReport {
             status: MessageCryptoStatus::UntrustedSignature,
             protocol: Some(CryptoProtocol::OpenPgp),
@@ -610,7 +614,10 @@ pub fn inspect_and_verify_rfc5322(
             trust_state: None,
             autocrypt,
             decrypted_plaintext: None,
-            detail: Some("Inline OpenPGP encrypted message detected".to_owned()),
+            detail: Some(
+                "Inline OpenPGP encrypted payload detected; local OpenPGP decryption requires Proton Mail Bridge or external GPG"
+                    .to_owned(),
+            ),
         };
     }
 
@@ -625,7 +632,7 @@ pub fn inspect_and_verify_rfc5322(
             autocrypt,
             decrypted_plaintext: None,
             detail: Some(
-                "Inline OpenPGP clearsigned message detected; verify with sender public key"
+                "Inline OpenPGP clearsigned message detected (unverified; cryptographic OpenPGP verification requires external GPG)"
                     .to_owned(),
             ),
         };

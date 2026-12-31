@@ -493,6 +493,124 @@ impl GmailRestAdapter {
         ))
     }
 
+    async fn fetch_profile_history_id(&self) -> ProtocolResult<String> {
+        let url = self.user_url("profile")?;
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.config.access_token.as_str())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("gmail profile GET: {err}")))?;
+        check_gmail_status(resp.status().as_u16())?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("gmail profile body: {err}")))?;
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|err| ProtocolError::Parse(format!("gmail profile json: {err}")))?;
+        let hist = val["historyId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| val["historyId"].as_u64().map(|n| n.to_string()))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ProtocolError::Parse("gmail profile missing historyId".to_owned()))?;
+        Ok(hist)
+    }
+
+    /// Performs an initial or expired-history full mailbox listing via `users.getProfile` +
+    /// `users.messages.list` (`maxResults=50`), returning real envelopes and a valid `historyId`
+    /// cursor instead of failing with HTTP 404 on `startHistoryId=1`.
+    async fn full_sync_mailbox(
+        &self,
+        mailbox_id: &str,
+        saved_history_id: Option<&str>,
+        page_token: Option<&str>,
+    ) -> ProtocolResult<SyncDelta> {
+        let history_id = match saved_history_id.filter(|s| !s.trim().is_empty()) {
+            Some(existing) => existing.to_owned(),
+            None => self.fetch_profile_history_id().await?,
+        };
+
+        let mut query = String::from("messages?maxResults=50");
+        if !mailbox_id.trim().is_empty() {
+            query.push_str(&format!(
+                "&labelIds={}",
+                percent_encode_query_value(mailbox_id.trim())
+            ));
+        }
+        if let Some(pt) = page_token.filter(|s| !s.trim().is_empty()) {
+            query.push_str(&format!("&pageToken={}", percent_encode_query_value(pt)));
+        }
+
+        let list_url = self.user_url(&query)?;
+        let resp = self
+            .http
+            .get(&list_url)
+            .bearer_auth(self.config.access_token.as_str())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("gmail messages.list GET: {err}")))?;
+        check_gmail_status(resp.status().as_u16())?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("gmail messages.list body: {err}")))?;
+        let root: Value = serde_json::from_str(&text)
+            .map_err(|err| ProtocolError::Parse(format!("gmail messages.list json: {err}")))?;
+
+        let ids: Vec<String> = root["messages"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_page = root["nextPageToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut upserted = Vec::with_capacity(ids.len());
+        for id in ids {
+            let enc_id = percent_encode_path_segment(&id)?;
+            let msg_url = self.user_url(&format!("messages/{enc_id}?format=metadata"))?;
+            let mresp = self
+                .http
+                .get(&msg_url)
+                .bearer_auth(self.config.access_token.as_str())
+                .send()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("gmail msg metadata: {err}")))?;
+            if mresp.status().is_success() {
+                let mtext = mresp.text().await.map_err(|err| {
+                    ProtocolError::Transport(format!("gmail msg metadata body: {err}"))
+                })?;
+                upserted.push(parse_gmail_message_envelope(&mtext)?);
+            }
+        }
+
+        let next_token = match next_page.as_deref() {
+            Some(pt) => format!("full:{history_id}|page:{pt}"),
+            None => history_id.clone(),
+        };
+
+        Ok(SyncDelta {
+            upserted,
+            flag_changes: Vec::new(),
+            vanished_ids: Vec::new(),
+            next_cursor: SyncCursor {
+                mailbox_id: mailbox_id.to_owned(),
+                uid_validity: None,
+                highest_uid: None,
+                highest_mod_seq: history_id.parse::<u64>().ok(),
+                state_token: Some(next_token),
+            },
+            has_more: next_page.is_some(),
+        })
+    }
+
     /// Lists delegated mailbox grants via `users.settings.delegates.list`.
     ///
     /// # Errors
@@ -575,12 +693,39 @@ impl EmailProvider for GmailRestAdapter {
     fn sync_delta(&self, cursor: &SyncCursor) -> BoxFuture<'_, ProtocolResult<SyncDelta>> {
         let cursor = cursor.clone();
         Box::pin(async move {
-            let (start_history_id, page_token) =
-                decode_gmail_history_cursor(cursor.state_token.as_deref());
+            let raw_token = cursor
+                .state_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Fresh account with no saved historyId: perform a real initial mailbox listing
+            // via `users.getProfile` + `users.messages.list` instead of sending `startHistoryId=1`.
+            let Some(token) = raw_token else {
+                return self.full_sync_mailbox(&cursor.mailbox_id, None, None).await;
+            };
+
+            if let Some(rest) = token.strip_prefix("full:") {
+                let (saved_hist, page_tok) = match rest.split_once("|page:") {
+                    Some((h, p)) => (Some(h), (!p.is_empty()).then_some(p)),
+                    None => (Some(rest), None),
+                };
+                return self
+                    .full_sync_mailbox(&cursor.mailbox_id, saved_hist, page_tok)
+                    .await;
+            }
+
+            let (start_history_id, page_token) = decode_gmail_history_cursor(Some(token));
             let mut query = format!(
                 "history?startHistoryId={}",
                 percent_encode_query_value(&start_history_id)
             );
+            if !cursor.mailbox_id.trim().is_empty() {
+                query.push_str(&format!(
+                    "&labelId={}",
+                    percent_encode_query_value(cursor.mailbox_id.trim())
+                ));
+            }
             if let Some(ref pt) = page_token {
                 query.push_str(&format!("&pageToken={}", percent_encode_query_value(pt)));
             }
@@ -592,6 +737,11 @@ impl EmailProvider for GmailRestAdapter {
                 .send()
                 .await
                 .map_err(|err| ProtocolError::Transport(format!("gmail history GET: {err}")))?;
+            if resp.status().as_u16() == 404 {
+                // Gmail expires old historyIds with HTTP 404: seamlessly fall back to a full sync
+                // to recover a fresh historyId watermark.
+                return self.full_sync_mailbox(&cursor.mailbox_id, None, None).await;
+            }
             check_gmail_status(resp.status().as_u16())?;
             let text = resp
                 .text()

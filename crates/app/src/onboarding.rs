@@ -7,7 +7,9 @@
 //! Browser OAuth2 PKCE, with Direct (no-bridge) and official Local Bridge (`127.0.0.1`) modes for
 //! Proton Mail and Aster Mail, and (3) optionally importing `.mbox` or `.eml` mail archives.
 
-use ecclesiamail_core::{BridgeTransportMode, ProviderBrand, ProviderKind};
+use ecclesiamail_core::{
+    AccountId, AccountRecord, BridgeTransportMode, ProviderBrand, ProviderKind,
+};
 use ecclesiamail_protocols::aster_direct::{
     ASTER_BRIDGE_DEFAULT_IMAP_PORT, ASTER_BRIDGE_DEFAULT_JMAP_PORT, ASTER_BRIDGE_DEFAULT_SMTP_PORT,
     ASTER_LINK_DEVICE_URL, DEFAULT_ASTER_API_BASE, build_aster_device_pairing,
@@ -29,11 +31,13 @@ use nsh_ui::theme::{
     semantic::{CONTROL_HEIGHT_MD, RADIUS_LG, RADIUS_MD},
     theme as nsh_ui_theme,
 };
-use nsh_ui::{SelectEntry, SelectValue};
+use nsh_ui::{AlertVariant, SelectEntry, SelectValue};
 
 use crate::app_icon::refresh_open_window_icons;
 use crate::i18n::current_direction;
-use crate::mail_sync::{AccountConnectionProfile, ManualServerOverrides, OtpDeliveryMode};
+use crate::mail_sync::{
+    AccountConnectionProfile, ManualServerOverrides, OtpDeliveryMode, test_account_connection,
+};
 use crate::oauth_flow::{
     DEFAULT_OAUTH_CALLBACK_TIMEOUT, OAuthProviderPreset, OAuthTokenSet, prepare_browser_oauth,
 };
@@ -42,8 +46,8 @@ use crate::theme::success;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DIALOG_BODY_PAD_X, DIALOG_BODY_PAD_Y, DialogPlacement,
     UiIcon, app_title_bar_options, dialog_card, dialog_close_button, dialog_header,
-    dismissible_dialog, icon, provider_logo, ui_badge, ui_button, ui_card, ui_input, ui_select,
-    ui_separator, ui_spinner, ui_step_tick, ui_window_controls,
+    dismissible_dialog, icon, provider_logo, ui_alert, ui_badge, ui_button, ui_card, ui_input,
+    ui_select, ui_separator, ui_spinner, ui_step_tick, ui_window_controls,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,7 +72,14 @@ struct DiscoveryPreview {
 pub fn onboarding_modal(store: AppStore) -> impl IntoElement {
     let close = move || {
         store.clear_onboarding_window();
+        store.editing_account_id.set(None);
         store.onboarding_open.set(false);
+    };
+    let is_editing = store.editing_account_id.with_untracked(Option::is_some);
+    let win_title = if is_editing {
+        t!("onboarding.edit_account_title")
+    } else {
+        t!("onboarding.add_account")
     };
 
     if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
@@ -76,7 +87,7 @@ pub fn onboarding_modal(store: AppStore) -> impl IntoElement {
             .id("onboarding")
             .kind(WindowKind::Normal)
             .modal(false)
-            .title(t!("onboarding.add_account"))
+            .title(win_title)
             .default_size(size(px(640.0), px(680.0)))
             .default_position(WindowPosition::Center)
             .attributes(move || {
@@ -123,7 +134,7 @@ pub fn onboarding_modal(store: AppStore) -> impl IntoElement {
     }
 }
 
-fn onboarding_window_title_bar() -> impl IntoElement {
+fn onboarding_window_title_bar(is_editing: bool) -> impl IntoElement {
     let insets = move || desktop_title_bar_insets();
 
     view()
@@ -149,11 +160,17 @@ fn onboarding_window_title_bar() -> impl IntoElement {
                 .gap_2()
                 .child(icon(UiIcon::ShieldCheck, 20.0, move || theme().primary))
                 .child(
-                    text(move || t!("onboarding.welcome"))
-                        .role(AccessibilityRole::Header)
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().sidebar_foreground),
+                    text(move || {
+                        if is_editing {
+                            t!("onboarding.edit_account_title")
+                        } else {
+                            t!("onboarding.welcome")
+                        }
+                    })
+                    .role(AccessibilityRole::Header)
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().sidebar_foreground),
                 ),
         )
         .child(ui_window_controls(false))
@@ -430,31 +447,108 @@ fn onboarding_body(
     standalone_window: bool,
 ) -> View {
     let t_ui = nsh_ui_theme();
-    let email_input = signal(String::new());
+    let editing_account_id: Option<AccountId> = store.editing_account_id.get_untracked();
+    let existing_data = editing_account_id
+        .as_ref()
+        .and_then(|id| store.load_account_connection_profile(id));
+    let is_editing = existing_data.is_some();
+
+    let (
+        init_name,
+        init_email,
+        init_brand,
+        init_proto,
+        init_bridge,
+        init_in_host,
+        init_in_port,
+        init_smtp_host,
+        init_smtp_port,
+        init_oauth_cid,
+        init_aster_base,
+        init_bridge_sha,
+        init_preview,
+    ) = if let Some((ref acct, ref prof)) = existing_data {
+        let brand = ProviderBrand::detect(&acct.email, acct.provider);
+        let is_proton =
+            acct.provider == ProviderKind::ProtonDirect || brand == ProviderBrand::Proton;
+        let is_aster = acct.provider == ProviderKind::AsterPack || brand == ProviderBrand::Aster;
+        let prev = DiscoveryPreview {
+            provider_name: SharedString::from(acct.display_name.clone()),
+            tier_label: SharedString::from(crate::mail_sync::provider_display_label(acct.provider)),
+            provider_kind: acct.provider,
+            brand,
+            is_proton,
+            is_aster,
+            is_expack: acct.provider == ProviderKind::TutaPack,
+            pkce_badge: None,
+            discovered_config: None,
+        };
+        (
+            acct.display_name.clone(),
+            acct.email.clone(),
+            Some(brand),
+            acct.provider.as_str().to_owned(),
+            prof.bridge_mode,
+            prof.inbound_host
+                .clone()
+                .or_else(|| prof.jmap_session_url.clone())
+                .unwrap_or_default(),
+            prof.inbound_port.unwrap_or(993).to_string(),
+            prof.smtp_host.clone().unwrap_or_default(),
+            prof.smtp_port.unwrap_or(465).to_string(),
+            prof.oauth_client_id.clone().unwrap_or_default(),
+            prof.api_base_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ASTER_API_BASE.to_owned()),
+            prof.bridge_tls_sha256.clone().unwrap_or_default(),
+            Some(prev),
+        )
+    } else {
+        (
+            String::new(),
+            String::new(),
+            None,
+            "imap".to_owned(),
+            BridgeTransportMode::Direct,
+            String::new(),
+            "993".to_owned(),
+            String::new(),
+            "465".to_owned(),
+            String::new(),
+            DEFAULT_ASTER_API_BASE.to_owned(),
+            String::new(),
+            None,
+        )
+    };
+
+    let account_name_input = signal(init_name);
+    let email_input = signal(init_email);
     let email_error = signal(None::<String>);
     let credential_input = signal(String::new());
     let otp_code_input = signal(String::new());
     let otp_mode = signal(OtpDeliveryMode::Auto);
     let otp_open = signal(false);
     let advanced_open = signal(false);
-    let byo_client_id = signal(String::new());
+    let byo_client_id = signal(init_oauth_cid);
     let oauth_tokens_signal = signal(None::<OAuthTokenSet>);
     let oauth_in_flight = signal(false);
     let oauth_status_msg = signal(None::<SharedString>);
-    let selected_brand = signal(None::<ProviderBrand>);
-    let selected_protocol = signal("imap".to_owned());
-    let bridge_mode = signal(BridgeTransportMode::Direct);
-    let bridge_tls_sha256_input = signal(String::new());
-    let aster_api_base_input = signal(DEFAULT_ASTER_API_BASE.to_owned());
+    let selected_brand = signal(init_brand);
+    let selected_protocol = signal(init_proto);
+    let bridge_mode = signal(init_bridge);
+    let bridge_tls_sha256_input = signal(init_bridge_sha);
+    let aster_api_base_input = signal(init_aster_base);
     let aster_pairing_code = signal(None::<SharedString>);
     let bridge_probe_status = signal(None::<SharedString>);
     let bridge_probing = signal(false);
-    let inbound_host_input = signal(String::new());
-    let inbound_port_input = signal("993".to_owned());
-    let smtp_host_input = signal(String::new());
-    let smtp_port_input = signal("465".to_owned());
+    let inbound_host_input = signal(init_in_host);
+    let inbound_port_input = signal(init_in_port);
+    let smtp_host_input = signal(init_smtp_host);
+    let smtp_port_input = signal(init_smtp_port);
     let discovering = signal(false);
-    let preview = signal(None::<DiscoveryPreview>);
+    let verifying = signal(false);
+    let verify_error = signal(None::<SharedString>);
+    let preview = signal(init_preview);
     let pkce_state: Stored<Option<PkceChallenge>> = stored(None);
     let proton_handoff_shown = signal(false);
     let import_completed = signal(false);
@@ -827,12 +921,12 @@ fn onboarding_body(
         }
     };
 
-    let submit_connect = move || {
+    let build_submission = move || -> Option<(String, String, AccountConnectionProfile)> {
         let raw_email = email_input.get_untracked();
-        let email = raw_email.trim();
-        if !is_valid_email_addr(email) {
+        let email = raw_email.trim().to_owned();
+        if !is_valid_email_addr(&email) {
             email_error.set(Some(t!("onboarding.email_invalid")));
-            return;
+            return None;
         }
         email_error.set(None);
 
@@ -846,7 +940,7 @@ fn onboarding_body(
         } else if let Some(brand) = selected_brand.get_untracked() {
             brand_default_protocol(brand)
         } else {
-            let domain = extract_domain(email).unwrap_or("");
+            let domain = extract_domain(&email).unwrap_or("");
             if let Some(entry) = lookup_ispdb(domain) {
                 match entry.kind {
                     IspdbKind::Jmap => ProviderKind::Jmap,
@@ -860,19 +954,23 @@ fn onboarding_body(
             }
         };
 
-        let display_name = info
-            .as_ref()
-            .map(|p| p.provider_name.to_string())
-            .or_else(|| {
-                selected_brand
-                    .get_untracked()
-                    .map(|b| b.display_name().to_owned())
-            })
-            .unwrap_or_else(|| {
-                ProviderBrand::detect(email, chosen_kind)
-                    .display_name()
-                    .to_owned()
-            });
+        let custom_name = account_name_input.get_untracked();
+        let display_name = if !custom_name.trim().is_empty() {
+            custom_name.trim().to_owned()
+        } else {
+            info.as_ref()
+                .map(|p| p.provider_name.to_string())
+                .or_else(|| {
+                    selected_brand
+                        .get_untracked()
+                        .map(|b| b.display_name().to_owned())
+                })
+                .unwrap_or_else(|| {
+                    ProviderBrand::detect(&email, chosen_kind)
+                        .display_name()
+                        .to_owned()
+                })
+        };
 
         let overrides = ManualServerOverrides {
             inbound_host: Some(inbound_host_input.get_untracked()),
@@ -897,14 +995,111 @@ fn onboarding_body(
             },
         };
         let profile = AccountConnectionProfile::build(
-            email,
+            &email,
             chosen_kind,
             info.as_ref().and_then(|p| p.discovered_config.as_ref()),
             &credential_input.get_untracked(),
             &overrides,
         );
-        store.add_account_with_profile(email, &display_name, &profile);
+        Some((email, display_name, profile))
+    };
+
+    let edit_id_commit = editing_account_id.clone();
+    let commit_account =
+        move |email: String, display_name: String, profile: AccountConnectionProfile| {
+            if let Some(ref existing_id) = edit_id_commit {
+                store.update_account_with_profile(existing_id, &email, &display_name, &profile);
+            } else {
+                store.add_account_with_profile(&email, &display_name, &profile);
+            }
+            close();
+        };
+
+    let edit_id_save_anyway = editing_account_id.clone();
+    let submit_save_without_testing = move || {
+        let Some((email, display_name, profile)) = build_submission() else {
+            return;
+        };
+        verify_error.set(None);
+        if let Some(ref existing_id) = edit_id_save_anyway {
+            store.update_account_with_profile(existing_id, &email, &display_name, &profile);
+        } else {
+            store.add_account_with_profile(&email, &display_name, &profile);
+        }
         close();
+    };
+
+    let edit_id_verify = editing_account_id.clone();
+    let submit_connect = move || {
+        if verifying.get_untracked() {
+            return;
+        }
+        let Some((email, display_name, profile)) = build_submission() else {
+            return;
+        };
+        verify_error.set(None);
+
+        // On headless tests or when saving an existing account without entering a new secret
+        // (e.g. only renaming), commit immediately without blocking on network I/O.
+        let needs_live_verify = data_dir().is_some()
+            && profile.provider != ProviderKind::LocalOnly
+            && (!profile.secret.trim().is_empty() || edit_id_verify.is_none());
+        if !needs_live_verify {
+            commit_account(email, display_name, profile);
+            return;
+        }
+
+        verifying.set(true);
+        let probe_acct = AccountRecord {
+            id: edit_id_verify
+                .clone()
+                .unwrap_or_else(|| AccountId::new("acc-verify-probe")),
+            display_name: display_name.clone(),
+            email: email.clone(),
+            provider: profile.provider,
+            is_default: false,
+            created_at_ms: 0,
+        };
+        let profile_for_probe = profile.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let spawned = store.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let res = test_account_connection(&probe_acct, &profile_for_probe).await;
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+        if spawned.is_some() {
+            let edit_id_done = edit_id_verify.clone();
+            spawn(async move {
+                let res = rx
+                    .await
+                    .unwrap_or_else(|_| Err("Connection verification was cancelled.".to_owned()));
+                verifying.set(false);
+                match res {
+                    Ok(_) => {
+                        if let Some(ref existing_id) = edit_id_done {
+                            store.update_account_with_profile(
+                                existing_id,
+                                &email,
+                                &display_name,
+                                &profile,
+                            );
+                        } else {
+                            store.add_account_with_profile(&email, &display_name, &profile);
+                        }
+                        close();
+                    }
+                    Err(reason) => {
+                        verify_error.set(Some(SharedString::from(reason)));
+                    }
+                }
+            });
+        } else {
+            verifying.set(false);
+            commit_account(email, display_name, profile);
+        }
     };
 
     let clear_chevron_style =
@@ -918,7 +1113,7 @@ fn onboarding_body(
             .w_full()
             .flex_1()
             .min_h(px(0.0))
-            .child(onboarding_window_title_bar())
+            .child(onboarding_window_title_bar(is_editing))
     } else {
         view()
             .test_id("onboarding-modal")
@@ -935,11 +1130,17 @@ fn onboarding_body(
                     .gap_2()
                     .child(icon(UiIcon::ShieldCheck, 20.0, move || theme().primary))
                     .child(
-                        text(move || t!("onboarding.welcome"))
-                            .role(AccessibilityRole::Header)
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().foreground),
+                        text(move || {
+                            if is_editing {
+                                t!("onboarding.edit_account_title")
+                            } else {
+                                t!("onboarding.welcome")
+                            }
+                        })
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
                     ),
             ))
     };
@@ -1234,6 +1435,27 @@ fn onboarding_body(
                                     .collect::<nsh_ui::FieldErrors>()
                             })),
                     )
+                    // 2b. Optional custom Account Name (shown on Line 1 in the sidebar above email)
+                    .child(
+                        nsh_ui::field()
+                            .child(nsh_ui::field_label().child(text(move || {
+                                SharedString::from(t!("onboarding.account_name_label"))
+                            })))
+                            .child(
+                                ui_input(
+                                    account_name_input,
+                                    move || {
+                                        SharedString::from(t!("onboarding.account_name_placeholder"))
+                                    },
+                                    ControlSize::Md,
+                                )
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!("onboarding.account_name_label")))
+                                })
+                                .test_id("onboarding-account-name-input")
+                                .w_full(),
+                            ),
+                    )
                     .child(when(discovering, move || {
                         view()
                             .flex_row()
@@ -1357,9 +1579,11 @@ fn onboarding_body(
                                                 credential_input.set(next.clone());
                                             })
                                             .placeholder(move || {
-                                                Some(SharedString::from(t!(
-                                                    "onboarding.credential_placeholder"
-                                                )))
+                                                Some(SharedString::from(if is_editing {
+                                                    t!("onboarding.credential_edit_placeholder")
+                                                } else {
+                                                    t!("onboarding.credential_placeholder")
+                                                }))
                                             })
                                             .accessibility_label(move || {
                                                 Some(SharedString::from(t!(
@@ -2497,6 +2721,71 @@ fn onboarding_body(
                             ),
                     )
                     // 6. Optional Step 3 MBOX / EML Import Row
+                    .child(when(verifying, move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(ui_spinner(ControlSize::Sm))
+                            .child(
+                                text(move || t!("onboarding.verifying_connection"))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            )
+                    }))
+                    .child(when(
+                        move || verify_error.with(Option::is_some),
+                        move || {
+                            let is_proton_direct = move || {
+                                selected_protocol.get() == "proton_direct"
+                                    && bridge_mode.get() == BridgeTransportMode::Direct
+                            };
+                            view()
+                                .gap_2()
+                                .child(ui_alert(
+                                    AlertVariant::Destructive,
+                                    move || SharedString::from(t!("onboarding.verify_failed_title")),
+                                    move || verify_error.get().unwrap_or_default(),
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(when(is_proton_direct, move || {
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "onboarding.switch_to_proton_bridge"
+                                                    ))
+                                                },
+                                                ButtonVariant::Secondary,
+                                                ControlSize::Md,
+                                                Some(UiIcon::Lock),
+                                                move || {
+                                                    apply_bridge_defaults(
+                                                        BridgeTransportMode::ProtonBridge,
+                                                    );
+                                                    verify_error.set(None);
+                                                },
+                                            )
+                                        }))
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "onboarding.save_without_testing"
+                                                ))
+                                            },
+                                            ButtonVariant::Outline,
+                                            ControlSize::Md,
+                                            Some(UiIcon::Save),
+                                            submit_save_without_testing,
+                                        )),
+                                )
+                        },
+                    ))
                     .child(
                         view()
                             .flex_row()
@@ -2608,19 +2897,22 @@ fn onboarding_body(
                         .child(
                             ui_button(
                                 move || {
-                                    SharedString::from(
-                                        if otp_code_input.with(|s| s.trim().is_empty()) {
-                                            t!("onboarding.sign_in_connect")
-                                        } else {
-                                            t!("onboarding.sign_in_with_otp")
-                                        },
-                                    )
+                                    SharedString::from(if verifying.get() {
+                                        t!("onboarding.verifying_connection")
+                                    } else if is_editing {
+                                        t!("onboarding.save_account_changes")
+                                    } else if otp_code_input.with(|s| s.trim().is_empty()) {
+                                        t!("onboarding.sign_in_connect")
+                                    } else {
+                                        t!("onboarding.sign_in_with_otp")
+                                    })
                                 },
                                 ButtonVariant::Primary,
                                 ControlSize::Md,
                                 Some(UiIcon::Check),
                                 submit_connect,
                             )
+                            .disabled(move || verifying.get())
                             .test_id("onboarding-connect-btn"),
                         ),
                 ),

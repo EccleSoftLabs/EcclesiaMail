@@ -11,7 +11,6 @@
 
 use std::time::Duration;
 
-use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
     AppIconStyle, InboxViewMode, ProviderBrand, UiControlHeight, UiDensity, UiIconPack,
     UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
@@ -1432,93 +1431,278 @@ fn accounts_tab(store: AppStore) -> View {
                     store.accounts,
                     |a| a.id.as_str().to_owned(),
                     move |acc, _| {
-                        let acc_id_test = acc.get_untracked().id;
-                        let acc_id_rm = acc_id_test.clone();
+                        let acc_snap = acc.get_untracked();
+                        let acc_id_test = acc_snap.id.clone();
+                        let acc_id_edit = acc_snap.id.clone();
+                        let acc_id_rm = acc_snap.id.clone();
+                        let acc_id_rename = acc_snap.id.clone();
+                        let acc_id_rename_btn = acc_snap.id.clone();
+                        let acc_id_err = acc_snap.id.clone();
+                        let acc_id_dot = acc_snap.id;
+                        let renaming = signal(false);
+                        let rename_draft = signal(String::new());
                         let is_external = move || {
                             acc.with(|a| a.provider != ecclesiamail_core::ProviderKind::LocalOnly)
                         };
+                        let status_dot_col = move || {
+                            if !is_external() {
+                                crate::theme::success()
+                            } else if store
+                                .account_sync_errors
+                                .with(|m| m.contains_key(&acc_id_dot))
+                            {
+                                theme().destructive
+                            } else if store.account_sync_ok.with(|set| set.contains(&acc_id_dot)) {
+                                crate::theme::success()
+                            } else {
+                                crate::theme::warning()
+                            }
+                        };
+                        let err_msg = computed(move || {
+                            store
+                                .account_sync_errors
+                                .with(|m| m.get(&acc_id_err).cloned())
+                        });
+
                         view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .w_full()
+                            .gap_1()
                             .py_1()
                             .child(
                                 view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
                                     .flex_row()
                                     .items_center()
-                                    .gap_2p5()
-                                    .child(dynamic(move || {
-                                        let a = acc.get();
-                                        let brand = ProviderBrand::detect(&a.email, a.provider);
-                                        provider_logo(brand, 26.0).into_element()
-                                    }))
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         view()
                                             .flex_1()
                                             .min_w(px(0.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2p5()
                                             .child(
-                                                text(move || acc.get().display_name)
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || theme().card_foreground),
+                                                // Spanning 32px brand logo matching both lines + live status dot.
+                                                view()
+                                                    .relative()
+                                                    .w(px(32.0))
+                                                    .h(px(32.0))
+                                                    .flex_shrink(0.0)
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(dynamic(move || {
+                                                        let a = acc.get();
+                                                        let brand = ProviderBrand::detect(
+                                                            &a.email,
+                                                            a.provider,
+                                                        );
+                                                        provider_logo(brand, 32.0).into_element()
+                                                    }))
+                                                    .child(
+                                                        view()
+                                                            .absolute()
+                                                            .bottom(px(-1.0))
+                                                            .end(px(-1.0))
+                                                            .w(px(9.5))
+                                                            .h(px(9.5))
+                                                            .rounded_full()
+                                                            .bg(status_dot_col)
+                                                            .border(px(1.5))
+                                                            .border_color(move || theme().card)
+                                                            .accessibility_elements_hidden(true),
+                                                    ),
                                             )
-                                            .child(
-                                                text(move || acc.get().email)
-                                                    .text_xs()
-                                                    .text_color(move || theme().muted_foreground),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(ui_badge(
-                                        move || {
-                                            SharedString::from(
-                                                crate::mail_sync::provider_display_label(
-                                                    acc.get().provider,
-                                                ),
-                                            )
-                                        },
-                                        BadgeTone::Neutral,
-                                        Some(UiIcon::Lock),
-                                    ))
-                                    .child(when(is_external, move || {
-                                        let id_test = acc_id_test.clone();
-                                        let id_rm = acc_id_rm.clone();
+                                            .child(dynamic(move || {
+                                                if renaming.get() {
+                                                    let id_submit = acc_id_rename.clone();
+                                                    let id_btn = acc_id_rename_btn.clone();
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap_1()
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    ui_input(
+                                                                        rename_draft,
+                                                                        move || {
+                                                                            SharedString::from(t!(
+                                                                                "nav.account_name_placeholder"
+                                                                            ))
+                                                                        },
+                                                                        ControlSize::Sm,
+                                                                    )
+                                                                    .on_submit(move |val: &String| {
+                                                                        if !val.trim().is_empty() {
+                                                                            store.rename_account(
+                                                                                &id_submit, val,
+                                                                            );
+                                                                        }
+                                                                        renaming.set(false);
+                                                                    })
+                                                                    .flex_1()
+                                                                    .min_w(px(120.0)),
+                                                                )
+                                                                .child(ui_icon_button(
+                                                                    UiIcon::Check,
+                                                                    move || {
+                                                                        Some(SharedString::from(t!(
+                                                                            "nav.save_name"
+                                                                        )))
+                                                                    },
+                                                                    ControlSize::Sm,
+                                                                    || false,
+                                                                    move || {
+                                                                        let val = rename_draft
+                                                                            .get_untracked();
+                                                                        if !val.trim().is_empty() {
+                                                                            store.rename_account(
+                                                                                &id_btn, &val,
+                                                                            );
+                                                                        }
+                                                                        renaming.set(false);
+                                                                    },
+                                                                ))
+                                                                .child(ui_icon_button(
+                                                                    UiIcon::Close,
+                                                                    move || {
+                                                                        Some(SharedString::from(t!(
+                                                                            "viewport.close"
+                                                                        )))
+                                                                    },
+                                                                    ControlSize::Sm,
+                                                                    || false,
+                                                                    move || renaming.set(false),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            text(move || acc.get().email)
+                                                                .text_xs()
+                                                                .line_height(px(15.0))
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        )
+                                                        .into_element()
+                                                } else {
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .child(
+                                                            text(move || acc.get().display_name)
+                                                                .text_sm()
+                                                                .line_height(px(17.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .truncate()
+                                                                .text_color(move || {
+                                                                    theme().card_foreground
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            text(move || acc.get().email)
+                                                                .text_xs()
+                                                                .line_height(px(15.0))
+                                                                .truncate()
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        )
+                                                        .into_element()
+                                                }
+                                            })),
+                                    )
+                                    .child(
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1()
-                                            .child(ui_button(
+                                            .gap_1p5()
+                                            .child(ui_badge(
                                                 move || {
-                                                    SharedString::from(t!("settings.account_test"))
+                                                    SharedString::from(
+                                                        crate::mail_sync::provider_display_label(
+                                                            acc.get().provider,
+                                                        ),
+                                                    )
                                                 },
-                                                ButtonVariant::Outline,
-                                                ControlSize::Md,
-                                                Some(UiIcon::Refresh),
+                                                BadgeTone::Neutral,
+                                                Some(UiIcon::Lock),
+                                            ))
+                                            .child(ui_icon_button(
+                                                UiIcon::Compose,
                                                 move || {
-                                                    store.test_account_connection_live(&id_test)
+                                                    Some(SharedString::from(t!(
+                                                        "nav.rename_account"
+                                                    )))
+                                                },
+                                                ControlSize::Md,
+                                                move || renaming.get(),
+                                                move || {
+                                                    rename_draft.set(acc.get_untracked().display_name);
+                                                    renaming.update(|v| *v = !*v);
                                                 },
                                             ))
-                                            .child(ui_button(
-                                                move || {
-                                                    SharedString::from(t!(
-                                                        "settings.account_remove"
+                                            .child(when(is_external, move || {
+                                                let id_edit = acc_id_edit.clone();
+                                                let id_test = acc_id_test.clone();
+                                                let id_rm = acc_id_rm.clone();
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "settings.account_edit"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Outline,
+                                                        ControlSize::Md,
+                                                        Some(UiIcon::Settings),
+                                                        move || {
+                                                            store.open_edit_account(id_edit.clone())
+                                                        },
                                                     ))
-                                                },
-                                                ButtonVariant::Ghost,
-                                                ControlSize::Md,
-                                                Some(UiIcon::Trash),
-                                                move || store.remove_account(&id_rm),
-                                            ))
-                                    })),
+                                                    .child(ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "settings.account_test"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Outline,
+                                                        ControlSize::Md,
+                                                        Some(UiIcon::Refresh),
+                                                        move || {
+                                                            store.test_account_connection_live(
+                                                                &id_test,
+                                                            )
+                                                        },
+                                                    ))
+                                                    .child(ui_button(
+                                                        move || {
+                                                            SharedString::from(t!(
+                                                                "settings.account_remove"
+                                                            ))
+                                                        },
+                                                        ButtonVariant::Ghost,
+                                                        ControlSize::Md,
+                                                        Some(UiIcon::Trash),
+                                                        move || store.remove_account(&id_rm),
+                                                    ))
+                                            })),
+                                    ),
                             )
+                            .child(when(
+                                move || err_msg.with(Option::is_some),
+                                move || {
+                                    text(move || err_msg.get().unwrap_or_default())
+                                        .ps(px(42.0))
+                                        .text_xs()
+                                        .text_color(move || theme().destructive)
+                                },
+                            ))
                     },
                 ))
                 .child(ui_button(
@@ -2319,7 +2503,34 @@ fn portability_tab(store: AppStore) -> View {
                             ControlSize::Md,
                             Some(UiIcon::Upload),
                             move || {
-                                let _ = store.export_vault_mbox();
+                                if data_dir().is_none() {
+                                    let _ = store.export_vault_mbox();
+                                } else {
+                                    spawn(async move {
+                                        if let Ok(Some(path)) = file_dialog()
+                                            .file_name("ecclesiamail-export.mbox")
+                                            .filter(FileFilter::new("MBOX Archive", ["mbox"]))
+                                            .save_file()
+                                            .await
+                                        {
+                                            match store.export_vault_mbox_to_path(&path) {
+                                                Ok(count) => {
+                                                    store.toasts.push(
+                                                        t!(
+                                                            "settings.portability_saved_toast",
+                                                            count = count.to_string(),
+                                                            path = path.display().to_string()
+                                                        ),
+                                                        Duration::from_secs(5),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    store.toasts.push(err, Duration::from_secs(5));
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
                             },
                         ))
                         .child(ui_button(
@@ -2363,104 +2574,21 @@ fn portability_tab(store: AppStore) -> View {
         )
 }
 
-fn intelligence_tab(store: AppStore) -> View {
-    let byok_api_key = signal(String::new());
-    let ai_mode_items = vec![
-        SelectItem::new("air_gapped", t!("settings.ai_mode_airgapped")),
-        SelectItem::new("local_slm", t!("settings.ai_slm_pack")),
-        SelectItem::new("byok", t!("settings.ai_mode_byok")),
-    ];
-
-    effect(move || {
-        let ep = store.byok_endpoint.get();
-        store.update_and_persist_settings(|s| s.byok_endpoint = ep);
-    });
-
+fn intelligence_tab(_store: AppStore) -> View {
     view()
         .gap(px(10.0))
         .child(ui_section_header(move || {
             SharedString::from(t!("settings.intelligence"))
         }))
-        .child(
-            ui_card()
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.intelligence")),
-                    move || SharedString::from(t!("settings.intelligence_hint")),
-                    ui_select(
-                        ai_mode_items,
-                        move || {
-                            Some(SharedString::from(match store.ai_privacy_mode.get() {
-                                AiPrivacyMode::AirGapped => "air_gapped",
-                                AiPrivacyMode::LocalSlmPackOnly => "local_slm",
-                                AiPrivacyMode::ByokWithExplicitConsent => "byok",
-                            }))
-                        },
-                        move || {
-                            SharedString::from(match store.ai_privacy_mode.get() {
-                                AiPrivacyMode::AirGapped => t!("settings.ai_mode_airgapped"),
-                                AiPrivacyMode::LocalSlmPackOnly => t!("settings.ai_slm_pack"),
-                                AiPrivacyMode::ByokWithExplicitConsent => {
-                                    t!("settings.ai_mode_byok")
-                                }
-                            })
-                        },
-                        move || Some(SharedString::from(t!("settings.intelligence"))),
-                        move |next: &Option<SharedString>| {
-                            if let Some(id) = next {
-                                let mode = match id.as_ref() {
-                                    "local_slm" => AiPrivacyMode::LocalSlmPackOnly,
-                                    "byok" => AiPrivacyMode::ByokWithExplicitConsent,
-                                    _ => AiPrivacyMode::AirGapped,
-                                };
-                                store.ai_privacy_mode.set(mode);
-                                store.update_and_persist_settings(|s| s.ai_privacy_mode = mode);
-                            }
-                        },
-                    )
-                    .min_w(px(200.0))
-                    .test_id("settings-ai-mode-select"),
-                ))
-                .child(when(
-                    move || store.ai_privacy_mode.get() == AiPrivacyMode::ByokWithExplicitConsent,
-                    move || {
-                        view()
-                            .gap_2()
-                            .child(
-                                text(move || t!("settings.ai_byok_endpoint"))
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(ui_input(
-                                store.byok_endpoint,
-                                move || SharedString::from("http://127.0.0.1:11434"),
-                                ControlSize::Md,
-                            ))
-                            .child(
-                                text(move || t!("settings.ai_byok_key"))
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(ui_input(
-                                byok_api_key,
-                                move || SharedString::from(t!("settings.ai_byok_key")),
-                                ControlSize::Md,
-                            ))
-                    },
-                ))
-                .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.ai_followup_guard")),
-                    move || SharedString::from(t!("settings.ai_slm_pack")),
-                    ui_switch(
-                        move || store.followup_guard_enabled.get(),
-                        move || Some(SharedString::from(t!("settings.ai_followup_guard"))),
-                        move |v: &bool| {
-                            store.followup_guard_enabled.set(*v);
-                            store.update_and_persist_settings(|s| s.followup_guard_enabled = *v);
-                        },
-                    ),
-                )),
-        )
+        .child(ui_card().child(setting_row(
+            move || SharedString::from(t!("settings.intelligence")),
+            move || SharedString::from(t!("settings.intelligence_offline_note")),
+            ui_badge(
+                move || SharedString::from(t!("settings.ai_mode_airgapped")),
+                BadgeTone::Encrypted,
+                Some(UiIcon::ShieldCheck),
+            ),
+        )))
 }
 
 fn feedback_tab(store: AppStore) -> View {

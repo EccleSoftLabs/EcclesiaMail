@@ -47,7 +47,7 @@ use crate::theme::{
     vip_foreground,
 };
 use crate::ui::icons::{
-    UiIcon, icon, icon_tinted, monochrome_icon, sized_icon, sized_icon_in_pack,
+    UiIcon, icon, icon_tinted, monochrome_icon, sized_icon, sized_icon_in_pack, sized_icon_tinted,
 };
 use crate::ui::motion::{with_press_motion, with_row_motion};
 use crate::ui::overlays::ui_tooltip;
@@ -215,6 +215,28 @@ pub fn ui_tinted_icon_button(
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
+    ui_tinted_icon_button_reactive(
+        kind,
+        move || icon_pt,
+        custom_color,
+        a11y_label,
+        size,
+        selected,
+        on_press,
+    )
+}
+
+/// Square icon-only button whose glyph size tracks a reactive closure (for example
+/// `store.ui_icon_size`) with a custom vivid color when `colored_icons` is enabled.
+pub fn ui_tinted_icon_button_reactive(
+    kind: UiIcon,
+    icon_pt: impl Fn() -> f32 + Copy + 'static,
+    custom_color: impl Fn() -> AdaptiveColor + Copy + 'static,
+    a11y_label: impl Fn() -> Option<SharedString> + 'static,
+    size: ControlSize,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
     let label_fn = Rc::new(a11y_label);
     let label_a11y = Rc::clone(&label_fn);
     let label_tip = Rc::clone(&label_fn);
@@ -227,7 +249,7 @@ pub fn ui_tinted_icon_button(
         .selected(selected)
         .accessibility_label(move || label_a11y())
         .on_press(move |_: &nsh_ui::PressEvent| on_press())
-        .child(icon_tinted(kind, icon_pt, custom_color, move || {
+        .child(sized_icon_tinted(kind, icon_pt, custom_color, move || {
             if selected() {
                 theme().accent_foreground
             } else {

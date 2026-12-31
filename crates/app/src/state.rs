@@ -37,7 +37,7 @@ use ecclesiamail_crypto::{
     hybrid_seal, seal_passphrase_message,
 };
 use ecclesiamail_platform::print::PrintJob;
-use ecclesiamail_protocols::OutboundMessage;
+use ecclesiamail_protocols::{FlagChange, MessageFlag, OutboundMessage};
 use ecclesiamail_renderer::{
     DarkSurfaceTheme, FetchTrigger, ImageFetchPolicy, MEDIA_TYPE_OHTTP_KEYS, OhttpImageClient,
     OhttpKeyConfig, PhishingAlert, RenderOptions, RenderedEmail, SurfaceMode, TranscodedImage,
@@ -863,6 +863,15 @@ pub enum OutboxStatus {
     Failed(SharedString),
 }
 
+/// Serialized attachment snapshot preserved inside a queued Outbox envelope so recalling an
+/// outgoing message never loses attachments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDraftAttachment {
+    filename: String,
+    content_type: String,
+    bytes_b64: String,
+}
+
 /// One queued outbound message persisted inside `VaultPool`'s encrypted `mutation_queue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingOutboxItem {
@@ -882,8 +891,18 @@ pub struct PendingOutboxItem {
     pub bcc: SharedString,
     /// Subject line.
     pub subject: SharedString,
-    /// Plain-text body preserved for recall/edit.
+    /// Plain-text body sent over the wire.
     pub body: SharedString,
+    /// Pre-signature plain-text composer body preserved for clean recall without signature duplication.
+    pub body_plain_raw: SharedString,
+    /// Pre-signature rich HTML composer fragment preserved for lossless recall.
+    pub body_html_raw: Option<SharedString>,
+    /// Preserved RFC 5322 `In-Reply-To` header for reply threading & recall.
+    pub in_reply_to: Option<String>,
+    /// Preserved RFC 5322 `References` chain for reply threading & recall.
+    pub references: Vec<String>,
+    /// Preserved composer attachments for lossless recall.
+    pub attachments: Vec<DraftAttachment>,
     /// Linted RFC 5322 message bytes.
     pub raw_rfc5322: Vec<u8>,
     /// Remaining Undo-Send countdown seconds (`0` when no longer in recall countdown).
@@ -894,6 +913,10 @@ pub struct PendingOutboxItem {
     pub scheduled_at_ms: Option<i64>,
     /// Current delivery state.
     pub status: OutboxStatus,
+    /// Number of automatic delivery retry attempts completed so far.
+    pub retry_attempts: u32,
+    /// Next scheduled automatic retry timestamp in Unix milliseconds (exponential backoff).
+    pub next_retry_at_ms: Option<i64>,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: i64,
 }
@@ -906,6 +929,16 @@ struct PersistedOutboxEnvelope {
     bcc: String,
     subject: String,
     body: String,
+    #[serde(default)]
+    body_plain_raw: Option<String>,
+    #[serde(default)]
+    body_html_raw: Option<String>,
+    #[serde(default)]
+    in_reply_to: Option<String>,
+    #[serde(default)]
+    references: Vec<String>,
+    #[serde(default)]
+    attachments: Vec<PersistedDraftAttachment>,
     raw_rfc5322_b64: String,
     #[serde(default)]
     scheduled_label: Option<String>,
@@ -913,6 +946,10 @@ struct PersistedOutboxEnvelope {
     scheduled_at_ms: Option<i64>,
     #[serde(default)]
     last_error: Option<String>,
+    #[serde(default)]
+    retry_attempts: u32,
+    #[serde(default)]
+    next_retry_at_ms: Option<i64>,
 }
 
 /// Active 5-60 second Undo-Send countdown item.
@@ -2111,6 +2148,10 @@ pub struct AppStore {
     pub active_undo_send: Signal<Option<ActiveUndoSend>>,
     /// Guards the on-demand Undo-Send countdown task so zero timers run while idle.
     undo_ticker_active: Stored<bool>,
+    /// Guards the periodic 10-second composer draft autosave task (runs only while composer is open).
+    composer_autosave_active: Stored<bool>,
+    /// Content digest of the last auto-saved composer draft so unchanged drafts never thrash SQLite.
+    composer_last_autosave_digest: Stored<u64>,
     /// Session-cached Vault Recovery Key (`EMRK-...`) so repeated Reveal clicks do not rotate it.
     pub session_recovery_key: Signal<Option<String>>,
     /// Whether the user revealed or copied the Recovery Key during this session.
@@ -2119,8 +2160,16 @@ pub struct AppStore {
     pub palette_open: Signal<bool>,
     /// Live theme picker open flag.
     pub theme_picker_open: Signal<bool>,
-    /// Onboarding / Add Account wizard open flag.
+    /// Onboarding / Add or Edit Account wizard open flag.
     pub onboarding_open: Signal<bool>,
+    /// Account currently being edited inside the Account window (`None` = Add new account).
+    pub editing_account_id: Signal<Option<AccountId>>,
+    /// Live per-account last sync error message (cleared immediately on successful sync).
+    pub account_sync_errors: Signal<BTreeMap<AccountId, SharedString>>,
+    /// Accounts verified/synced cleanly during this session.
+    pub account_sync_ok: Signal<BTreeSet<AccountId>>,
+    /// Accurate per-account Inbox unread count (excluding snoozed threads) for sidebar pills.
+    pub account_unread_counts: Signal<BTreeMap<AccountId, usize>>,
     /// Standalone Settings window open flag.
     pub settings_open: Signal<bool>,
     /// Live handle to the independent desktop Settings window when open (used to re-focus it
@@ -2671,11 +2720,17 @@ impl AppStore {
             pending_outbox: signal(restored_outbox),
             active_undo_send: signal(None),
             undo_ticker_active: stored(false),
+            composer_autosave_active: stored(false),
+            composer_last_autosave_digest: stored(0),
             session_recovery_key: signal(None),
             recovery_key_revealed: signal(false),
             palette_open: signal(false),
             theme_picker_open: signal(false),
             onboarding_open: signal(false),
+            editing_account_id: signal(None),
+            account_sync_errors: signal(BTreeMap::new()),
+            account_sync_ok: signal(BTreeSet::new()),
+            account_unread_counts: signal(BTreeMap::new()),
             settings_open: signal(false),
             settings_window_ref: stored(None),
             onboarding_window_ref: stored(None),
@@ -2787,6 +2842,9 @@ impl AppStore {
 
         store.reload_threads();
         store.process_pending_launch_intents();
+        if !store.pending_outbox.with_untracked(Vec::is_empty) {
+            store.ensure_undo_ticker_running();
+        }
         if let Some(detail) = settings_warning {
             store.toasts.push(
                 t!("settings.recovered_toast", detail = detail),
@@ -2847,6 +2905,9 @@ impl AppStore {
             self.vault_lock_state.set(VaultLockState::Unlocked);
         });
         self.reload_threads();
+        if !self.pending_outbox.with_untracked(Vec::is_empty) {
+            self.ensure_undo_ticker_running();
+        }
         self.cues.play(CueKind::Commit);
         self.toasts
             .push(t!("vault_locked.unlocked_toast"), Duration::from_secs(4));
@@ -2906,6 +2967,7 @@ impl AppStore {
             self.palette_open.set(false);
             self.theme_picker_open.set(false);
             self.onboarding_window_ref.with(|slot| *slot = None);
+            self.editing_account_id.set(None);
             self.onboarding_open.set(false);
             self.settings_window_ref.with(|slot| *slot = None);
             self.settings_open.set(false);
@@ -2969,6 +3031,7 @@ impl AppStore {
         }
         if self.onboarding_open.get_untracked() {
             self.onboarding_window_ref.with(|slot| *slot = None);
+            self.editing_account_id.set(None);
             self.onboarding_open.set(false);
             return true;
         }
@@ -3052,8 +3115,9 @@ impl AppStore {
         self.onboarding_window_ref.with(|slot| *slot = None);
     }
 
-    /// Opens Account Onboarding (or focuses the already-open movable/resizable desktop window).
+    /// Opens Account Onboarding for adding a new account (or focuses the already-open desktop window).
     pub fn open_onboarding(&self) {
+        self.editing_account_id.set(None);
         if self.onboarding_open.get_untracked()
             && let Some(win) = self.onboarding_window_ref.with(|slot| slot.clone())
         {
@@ -3062,6 +3126,62 @@ impl AppStore {
         }
         self.close_all_modals();
         self.onboarding_open.set(true);
+    }
+
+    /// Opens the movable/resizable Account window pre-populated to edit an existing account's
+    /// display name, password/app password, 2FA/bridge mode, or server host/port.
+    pub fn open_edit_account(&self, account_id: AccountId) {
+        let already_open = self.onboarding_open.get_untracked();
+        if already_open {
+            // Re-mount cleanly so form signals initialize with the selected account's stored settings.
+            self.onboarding_window_ref.with(|slot| *slot = None);
+            self.onboarding_open.set(false);
+        } else {
+            self.close_all_modals();
+        }
+        self.editing_account_id.set(Some(account_id));
+        self.onboarding_open.set(true);
+        if let Some(win) = self.onboarding_window_ref.with(|slot| slot.clone()) {
+            win.focus();
+        }
+    }
+
+    /// Loads an existing account record and its decoded connection profile for Edit Account UI.
+    #[must_use]
+    pub fn load_account_connection_profile(
+        &self,
+        account_id: &AccountId,
+    ) -> Option<(AccountRecord, AccountConnectionProfile)> {
+        let acct = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())?;
+        let cred_opt = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.pool.get_account_credentials(account_id).ok().flatten())
+        });
+        let profile = AccountConnectionProfile::decode_from_vault_bytes(
+            &acct.email,
+            acct.provider,
+            cred_opt.as_ref().map(|z| z.as_slice()),
+        );
+        Some((acct, profile))
+    }
+
+    /// Returns the first failing external account ID (or the first connected external account)
+    /// so the sidebar sync footer's Fix/Reconnect action opens the right account directly.
+    #[must_use]
+    pub fn first_failing_account_id(&self) -> Option<AccountId> {
+        if let Some(first_err) = self
+            .account_sync_errors
+            .with_untracked(|m| m.keys().next().cloned())
+        {
+            return Some(first_err);
+        }
+        self.accounts.with_untracked(|accs| {
+            accs.iter()
+                .find(|a| a.provider != ProviderKind::LocalOnly)
+                .map(|a| a.id.clone())
+        })
     }
 
     /// Opens the Keyboard Shortcuts help guide (`?`) after closing any other floating modal.
@@ -3285,6 +3405,9 @@ impl AppStore {
                                         due_ids.push(item.mutation_id.clone());
                                     }
                                 }
+                                OutboxStatus::WaitingToSend => {
+                                    due_ids.push(item.mutation_id.clone());
+                                }
                                 OutboxStatus::Scheduled => {
                                     if let Some(target_ms) = item.scheduled_at_ms {
                                         if now_ms >= target_ms {
@@ -3294,9 +3417,20 @@ impl AppStore {
                                         }
                                     }
                                 }
-                                OutboxStatus::WaitingToSend
-                                | OutboxStatus::Sending
-                                | OutboxStatus::Failed(_) => {}
+                                OutboxStatus::Sending => {
+                                    still_active = true;
+                                }
+                                OutboxStatus::Failed(_) => {
+                                    if item.retry_attempts < 5
+                                        && let Some(retry_ms) = item.next_retry_at_ms
+                                    {
+                                        if now_ms >= retry_ms {
+                                            due_ids.push(item.mutation_id.clone());
+                                        } else {
+                                            still_active = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     });
@@ -3466,11 +3600,31 @@ impl AppStore {
     }
 
     fn mark_outbox_item_failed(&self, mutation_id: &MutationId, reason: String) {
-        let mut updated_payload: Option<Vec<u8>> = None;
+        let mut updated_payload: Option<(Vec<u8>, i64, bool)> = None;
+        let now_ms = Utc::now().timestamp_millis();
         self.pending_outbox.update(|items| {
             if let Some(it) = items.iter_mut().find(|it| &it.mutation_id == mutation_id) {
                 it.status = OutboxStatus::Failed(SharedString::from(reason.clone()));
                 it.remaining_secs = 0;
+                it.retry_attempts = it.retry_attempts.saturating_add(1);
+                let backoff_secs: i64 = match it.retry_attempts {
+                    1 => 30,
+                    2 => 120,
+                    3 => 300,
+                    _ => 900,
+                };
+                let retry_at = now_ms + backoff_secs * 1_000;
+                let will_retry = it.retry_attempts < 5;
+                it.next_retry_at_ms = will_retry.then_some(retry_at);
+                let persisted_atts: Vec<PersistedDraftAttachment> = it
+                    .attachments
+                    .iter()
+                    .map(|a| PersistedDraftAttachment {
+                        filename: a.filename.clone(),
+                        content_type: a.content_type.clone(),
+                        bytes_b64: base64::engine::general_purpose::STANDARD.encode(&a.bytes),
+                    })
+                    .collect();
                 let env = PersistedOutboxEnvelope {
                     from: it.from.to_string(),
                     to: it.to.to_string(),
@@ -3478,17 +3632,25 @@ impl AppStore {
                     bcc: it.bcc.to_string(),
                     subject: it.subject.to_string(),
                     body: it.body.to_string(),
+                    body_plain_raw: Some(it.body_plain_raw.to_string()),
+                    body_html_raw: it.body_html_raw.as_ref().map(ToString::to_string),
+                    in_reply_to: it.in_reply_to.clone(),
+                    references: it.references.clone(),
+                    attachments: persisted_atts,
                     raw_rfc5322_b64: base64::engine::general_purpose::STANDARD
                         .encode(&it.raw_rfc5322),
                     scheduled_label: it.scheduled_label.as_ref().map(ToString::to_string),
                     scheduled_at_ms: it.scheduled_at_ms,
                     last_error: Some(reason.clone()),
+                    retry_attempts: it.retry_attempts,
+                    next_retry_at_ms: it.next_retry_at_ms,
                 };
-                updated_payload = serde_json::to_vec(&env).ok();
+                if let Ok(bytes) = serde_json::to_vec(&env) {
+                    updated_payload = Some((bytes, retry_at, will_retry));
+                }
             }
         });
-        if let Some(bytes) = updated_payload {
-            let retry_at = Utc::now().timestamp_millis() + 60_000;
+        if let Some((bytes, retry_at, will_retry)) = updated_payload {
             self.backend.with(|opt| {
                 if let Some(b) = opt.as_ref() {
                     let _ = b
@@ -3496,6 +3658,9 @@ impl AppStore {
                         .update_mutation_schedule(mutation_id, retry_at, &bytes);
                 }
             });
+            if will_retry {
+                self.ensure_undo_ticker_running();
+            }
         }
         self.sync_active_undo_banner();
         self.cues.play(CueKind::Warning);
@@ -3555,24 +3720,36 @@ impl AppStore {
                 cc: parse_addrs(&item.cc),
                 bcc: parse_addrs(&item.bcc),
                 reply_to: Vec::new(),
-                in_reply_to: None,
-                references: Vec::new(),
+                in_reply_to: item.in_reply_to.clone(),
+                references: item.references.clone(),
                 date_ms: now_ms,
                 received_ms: now_ms,
-                snippet: item.body.chars().take(120).collect(),
+                snippet: build_message_snippet(
+                    Some(item.body.as_ref()),
+                    item.body_html_raw.as_deref(),
+                ),
                 body_plain: Some(item.body.to_string()),
-                body_html: None,
+                body_html: item.body_html_raw.as_ref().map(ToString::to_string),
                 raw_blob_hash: blob_hash,
                 size_bytes: item.raw_rfc5322.len() as u64,
-                flags: MessageFlags::SEEN,
+                flags: if item.attachments.is_empty() {
+                    MessageFlags::SEEN
+                } else {
+                    MessageFlags::SEEN | MessageFlags::HAS_ATTACHMENTS
+                },
                 stream_category: StreamCategory::All,
                 sender_decision: SenderDecision::Allowed,
                 attachments: Vec::new(),
             };
+            // Save into the originating account's own Sent mailbox (falling back to primary).
             let sent_mb = b
-                .mailbox_ids
-                .get(&MailboxRole::Sent)
-                .cloned()
+                .pool
+                .list_mailboxes(&item.account_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.role == MailboxRole::Sent)
+                .map(|m| m.id)
+                .or_else(|| b.mailbox_ids.get(&MailboxRole::Sent).cloned())
                 .unwrap_or_else(|| MailboxId::new("mb-sent"));
             let _ = b.pool.upsert_message_with_labels(
                 &msg,
@@ -3654,17 +3831,32 @@ impl AppStore {
         });
         self.pending_outbox
             .update(|items| items.retain(|it| &it.mutation_id != mutation_id));
+        let restored_plain = if !item.body_plain_raw.is_empty() {
+            item.body_plain_raw.to_string()
+        } else {
+            item.body.to_string()
+        };
+        let restored_html = item
+            .body_html_raw
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| plain_text_to_html_fragment(&restored_plain));
         batch(|| {
             self.draft_from.set(item.from.to_string());
             self.draft_to.set(item.to.to_string());
             self.draft_cc.set(item.cc.to_string());
             self.draft_bcc.set(item.bcc.to_string());
             self.draft_subject.set(item.subject.to_string());
-            self.draft_body.set(item.body.to_string());
+            self.draft_body.set(restored_plain);
+            self.draft_html.set(restored_html);
+            self.draft_in_reply_to.set(item.in_reply_to);
+            self.draft_references.set(item.references);
+            self.draft_attachments.set(item.attachments);
             self.draft_send_later.set(item.scheduled_label);
             self.composer_minimized.set(false);
             self.composer_open.set(true);
         });
+        self.ensure_composer_autosave_running();
         self.sync_active_undo_banner();
         self.cues.play(CueKind::Recall);
         self.toasts
@@ -3672,9 +3864,11 @@ impl AppStore {
     }
 
     /// Runs a live protocol sync pass across all connected external accounts (IMAP4rev2, JMAP,
-    /// Gmail, Microsoft Graph, POP3, Proton Direct) on the background Tokio runtime, or honestly
-    /// reports local-only status when no external account is configured.
+    /// Gmail, Microsoft Graph, POP3, Proton Direct) on the background Tokio runtime, replaying any
+    /// queued offline remote triage mutations first, or honestly reports local-only status when
+    /// no external account is configured.
     pub fn check_mail(&self) {
+        self.replay_pending_remote_mutations();
         let external_jobs: Vec<(AccountRecord, AccountConnectionProfile)> = self
             .accounts
             .with_untracked(|accs| {
@@ -3727,17 +3921,19 @@ impl AppStore {
             .sync_fetch_limit
             .get_untracked()
             .max(DEFAULT_SYNC_FETCH_LIMIT);
-        let (tx, rx) =
-            tokio::sync::oneshot::channel::<Vec<Result<SyncAccountOutcome, (String, String)>>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            Vec<Result<SyncAccountOutcome, (AccountId, String, String)>>,
+        >();
         let spawned = self.backend.with(|opt| {
             let rt = opt.as_ref()?.sync_supervisor.runtime()?;
             rt.spawn(async move {
                 let mut results = Vec::with_capacity(external_jobs.len());
                 for (acct, profile) in external_jobs {
+                    let acct_id = acct.id.clone();
                     let email = acct.email.clone();
                     let res = sync_account_live(&acct, &profile, &cursors_snapshot, fetch_limit)
                         .await
-                        .map_err(|err| (email, err));
+                        .map_err(|err| (acct_id, email, err));
                     results.push(res);
                 }
                 let _ = tx.send(results);
@@ -3760,6 +3956,12 @@ impl AppStore {
                     for res in outcomes {
                         match res {
                             Ok(outcome) => {
+                                store.account_sync_errors.update(|m| {
+                                    m.remove(&outcome.account_id);
+                                });
+                                store.account_sync_ok.update(|set| {
+                                    set.insert(outcome.account_id.clone());
+                                });
                                 if let Some(new_session) = &outcome.updated_proton_session {
                                     store.persist_proton_session(&outcome.account_id, new_session);
                                 }
@@ -3772,8 +3974,19 @@ impl AppStore {
                                 }
                                 total_ingested += store
                                     .ingest_remote_messages(&outcome.account_id, &outcome.fetched);
+                                store.reconcile_remote_delta(
+                                    &outcome.account_id,
+                                    &outcome.flag_changes,
+                                    &outcome.vanished_ids,
+                                );
                             }
-                            Err((acct_email, reason)) => {
+                            Err((acct_id, acct_email, reason)) => {
+                                store.account_sync_ok.update(|set| {
+                                    set.remove(&acct_id);
+                                });
+                                store.account_sync_errors.update(|m| {
+                                    m.insert(acct_id, SharedString::from(reason.clone()));
+                                });
                                 if first_error.is_none() {
                                     first_error = Some((acct_email, reason));
                                 }
@@ -3812,6 +4025,95 @@ impl AppStore {
                 });
             });
         }
+    }
+
+    /// Reconciles remote server flag changes (Read/Unread, Starred, Answered, Draft) and
+    /// `VANISHED`/deleted message removals from an incremental sync delta into [`VaultPool`].
+    fn reconcile_remote_delta(
+        &self,
+        account_id: &AccountId,
+        flag_changes: &[(String, FlagChange)],
+        vanished_ids: &[(String, String)],
+    ) {
+        if flag_changes.is_empty() && vanished_ids.is_empty() {
+            return;
+        }
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let acct_mailboxes = b.pool.list_mailboxes(account_id).unwrap_or_default();
+            for (remote_mb, change) in flag_changes {
+                let canonical = self.sync_cursors.with(|cur| {
+                    cur.find_canonical_by_remote_id(account_id, remote_mb, &change.remote_id)
+                });
+                let Some(canonical_str) = canonical else {
+                    continue;
+                };
+                let canonical_id = CanonicalMessageId::new(canonical_str);
+                let msg_ids = b
+                    .pool
+                    .find_message_ids_by_canonical(account_id, &canonical_id)
+                    .unwrap_or_default();
+                let mut add = MessageFlags::empty();
+                let mut remove = MessageFlags::empty();
+                if change.flags.contains(MessageFlag::Seen) {
+                    add.insert(MessageFlags::SEEN);
+                } else {
+                    remove.insert(MessageFlags::SEEN);
+                }
+                if change.flags.contains(MessageFlag::Flagged) {
+                    add.insert(MessageFlags::FLAGGED);
+                } else {
+                    remove.insert(MessageFlags::FLAGGED);
+                }
+                if change.flags.contains(MessageFlag::Answered) {
+                    add.insert(MessageFlags::ANSWERED);
+                }
+                if change.flags.contains(MessageFlag::Draft) {
+                    add.insert(MessageFlags::DRAFT);
+                }
+                for mid in msg_ids {
+                    let _ = b.pool.ui_update_message_flags(&mid, add, remove);
+                }
+            }
+            for (remote_mb, gone_remote_id) in vanished_ids {
+                let canonical = self.sync_cursors.with(|cur| {
+                    cur.find_canonical_by_remote_id(account_id, remote_mb, gone_remote_id)
+                });
+                let Some(canonical_str) = canonical else {
+                    continue;
+                };
+                let canonical_id = CanonicalMessageId::new(canonical_str);
+                let msg_ids = b
+                    .pool
+                    .find_message_ids_by_canonical(account_id, &canonical_id)
+                    .unwrap_or_default();
+                let target_mb = acct_mailboxes
+                    .iter()
+                    .find(|m| {
+                        m.remote_name.eq_ignore_ascii_case(remote_mb)
+                            || m.name.eq_ignore_ascii_case(remote_mb)
+                    })
+                    .map(|m| m.id.clone());
+                for mid in msg_ids {
+                    if let Some(ref mb_id) = target_mb {
+                        let _ = b.pool.ui_unlink_message_from_mailbox(&mid, mb_id);
+                        if b.pool
+                            .get_message_mailboxes(&mid)
+                            .unwrap_or_default()
+                            .is_empty()
+                        {
+                            let _ = b.pool.ui_delete_message_permanently(&mid);
+                            b.raw_messages.borrow_mut().remove(&mid);
+                        }
+                    } else {
+                        let _ = b.pool.ui_delete_message_permanently(&mid);
+                        b.raw_messages.borrow_mut().remove(&mid);
+                    }
+                }
+            }
+        });
     }
 
     /// Expands the remote sync pagination window by +30 messages and resets folder cursors so
@@ -3963,6 +4265,17 @@ impl AppStore {
                     }
                 });
             }
+            // Lightweight 5-minute periodic fallback wakeup so REST/POP3/Bridge accounts also
+            // stay fresh even when IDLE/push is unsupported.
+            let tx_periodic = tx.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    if tx_periodic.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
             Some(())
         });
         if spawned.is_some() {
@@ -3990,9 +4303,42 @@ impl AppStore {
         ) {
             return;
         }
+        let mutation_id = MutationId::new(format!("rsync-{}", Uuid::new_v4()));
+        let now_ms = Utc::now().timestamp_millis();
+        if let Ok(payload) = serde_json::to_vec(&mutation) {
+            self.backend.with(|opt| {
+                if let Some(b) = opt.as_ref() {
+                    let _ = b.pool.enqueue_mutation(&QueuedMutation {
+                        id: mutation_id.clone(),
+                        account_id: account_id.clone(),
+                        canonical_msg_id: CanonicalMessageId::new(format!(
+                            "{}@remote-sync",
+                            mutation_id.as_str()
+                        )),
+                        mailbox_id: None,
+                        remote_uid: None,
+                        op_kind: "remote_sync".to_owned(),
+                        payload,
+                        created_at_ms: now_ms,
+                        leased_until_ms: now_ms,
+                        attempt_count: 0,
+                    });
+                }
+            });
+        }
+        self.dispatch_remote_mutation_with_id(mutation_id, acct, mutation);
+    }
+
+    fn dispatch_remote_mutation_with_id(
+        &self,
+        mutation_id: MutationId,
+        acct: AccountRecord,
+        mutation: RemoteSyncMutation,
+    ) {
+        let account_id = acct.id.clone();
         let cred_opt = self.backend.with(|opt| {
             opt.as_ref()
-                .and_then(|b| b.pool.get_account_credentials(account_id).ok().flatten())
+                .and_then(|b| b.pool.get_account_credentials(&account_id).ok().flatten())
         });
         let profile = AccountConnectionProfile::decode_from_vault_bytes(
             &acct.email,
@@ -4012,14 +4358,68 @@ impl AppStore {
         });
         if spawned.is_some() && self.root_owner.is_live() {
             let store = *self;
-            let acct_id_owned = account_id.clone();
+            let acct_id_owned = account_id;
+            let mid_owned = mutation_id;
             self.root_owner.run(|| {
                 spawn(async move {
-                    if let Ok(Ok(Some(refreshed))) = rx.await {
-                        store.persist_oauth_tokens(&acct_id_owned, &refreshed);
+                    match rx.await {
+                        Ok(Ok(refreshed_opt)) => {
+                            if let Some(refreshed) = refreshed_opt {
+                                store.persist_oauth_tokens(&acct_id_owned, &refreshed);
+                            }
+                            store.backend.with(|opt| {
+                                if let Some(b) = opt.as_ref() {
+                                    let _ = b.pool.complete_mutation(&mid_owned);
+                                }
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            log::warn!(
+                                "remote triage sync queued for retry ({}): {err}",
+                                mid_owned.as_str()
+                            );
+                        }
+                        Err(_) => {}
                     }
                 });
             });
+        }
+    }
+
+    /// Replays persisted offline/failed remote triage mutations (`op_kind = "remote_sync"`) so
+    /// Read, Star, Archive, Trash, Spam, and folder moves eventually reach the server cleanly.
+    pub fn replay_pending_remote_mutations(&self) {
+        let queued: Vec<QueuedMutation> = self.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.pool.list_mutations_by_op("remote_sync", 128).ok())
+                .unwrap_or_default()
+        });
+        if queued.is_empty() {
+            return;
+        }
+        let accounts_snapshot = self.accounts.get_untracked();
+        for q in queued {
+            let Some(acct) = accounts_snapshot
+                .iter()
+                .find(|a| a.id == q.account_id)
+                .cloned()
+            else {
+                self.backend.with(|opt| {
+                    if let Some(b) = opt.as_ref() {
+                        let _ = b.pool.complete_mutation(&q.id);
+                    }
+                });
+                continue;
+            };
+            let Ok(mutation) = serde_json::from_slice::<RemoteSyncMutation>(&q.payload) else {
+                self.backend.with(|opt| {
+                    if let Some(b) = opt.as_ref() {
+                        let _ = b.pool.complete_mutation(&q.id);
+                    }
+                });
+                continue;
+            };
+            self.dispatch_remote_mutation_with_id(q.id, acct, mutation);
         }
     }
 
@@ -4185,9 +4585,9 @@ impl AppStore {
         let self_email = self.draft_from.get_untracked().to_ascii_lowercase();
         let now_local = Local::now();
 
-        let (rows, compiled_display, inbox_unread) = self.backend.with(|opt| {
+        let (rows, compiled_display, inbox_unread, account_unreads) = self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
-                return (Vec::new(), None, 0usize);
+                return (Vec::new(), None, 0usize, BTreeMap::new());
             };
 
             let all_accounts = b.pool.list_accounts().unwrap_or_default();
@@ -4224,7 +4624,8 @@ impl AppStore {
                 }
             };
 
-            let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox);
+            let searching_all = !trimmed_q.is_empty();
+            let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox) && !searching_all;
             let stream_filter = if stream == StreamCategory::All
                 || !is_standard_mailbox
                 || inbox_mode != InboxViewMode::Streams
@@ -4236,6 +4637,7 @@ impl AppStore {
 
             let mut summaries: Vec<ecclesiamail_core::ThreadSummary> = Vec::new();
             let mut seen_thread_ids: BTreeSet<ThreadId> = BTreeSet::new();
+            let query_limit = if searching_all { 2_000 } else { 500 };
             for acc_id in &target_accounts {
                 let mb_id = if is_standard_mailbox {
                     resolve_mb_for(acc_id, mailbox)
@@ -4251,7 +4653,7 @@ impl AppStore {
                         account_id: acc_id.clone(),
                         mailbox_id: mb_id,
                         stream_category: stream_filter,
-                        limit: 500,
+                        limit: query_limit,
                         offset: 0,
                     })
                     .unwrap_or_default()
@@ -4263,7 +4665,7 @@ impl AppStore {
             }
 
             let mut excluded_trash_spam = BTreeSet::new();
-            if matches!(scope, MailFilterScope::AllMail) {
+            if matches!(scope, MailFilterScope::AllMail) && !searching_all {
                 for acc_id in &target_accounts {
                     for excluded_role in [MailboxRole::Trash, MailboxRole::Spam] {
                         if let Some(ex_mb) = resolve_mb_for(acc_id, excluded_role) {
@@ -4310,39 +4712,32 @@ impl AppStore {
                 }
             }
 
-            // Compute accurate Inbox unread count regardless of active mailbox/filter, excluding
-            // snoozed threads hidden from Inbox.
-            let inbox_unread = if is_standard_mailbox
-                && mailbox == MailboxRole::Inbox
-                && stream_filter.is_none()
-            {
-                summaries
-                    .iter()
-                    .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
-                    .count()
-            } else {
-                let mut total_unread = 0usize;
-                for acc_id in &target_accounts {
-                    if let Some(inbox_mb_id) = resolve_mb_for(acc_id, MailboxRole::Inbox) {
-                        total_unread += b
-                            .pool
-                            .list_threads_virtualized(&ThreadListQuery {
-                                account_id: acc_id.clone(),
-                                mailbox_id: Some(inbox_mb_id),
-                                stream_category: None,
-                                limit: 500,
-                                offset: 0,
-                            })
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|t| {
-                                t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id)
-                            })
-                            .count();
+            // Compute accurate Inbox unread counts per account and in total regardless of active
+            // folder or search filter, excluding snoozed threads hidden from Inbox.
+            let mut per_account_unread: BTreeMap<AccountId, usize> = BTreeMap::new();
+            let mut total_unread = 0usize;
+            for acc in &all_accounts {
+                if let Some(inbox_mb_id) = resolve_mb_for(&acc.id, MailboxRole::Inbox) {
+                    let cnt = b
+                        .pool
+                        .list_threads_virtualized(&ThreadListQuery {
+                            account_id: acc.id.clone(),
+                            mailbox_id: Some(inbox_mb_id),
+                            stream_category: None,
+                            limit: 500,
+                            offset: 0,
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.unread_count > 0 && !snoozed_map.contains_key(&t.thread_id))
+                        .count();
+                    per_account_unread.insert(acc.id.clone(), cnt);
+                    if target_accounts.contains(&acc.id) {
+                        total_unread += cnt;
                     }
                 }
-                total_unread
-            };
+            }
+            let inbox_unread = total_unread;
 
             let mut matched_thread_ids: Option<BTreeSet<ThreadId>> = None;
             let mut compiled_note: Option<SharedString> = None;
@@ -4543,7 +4938,7 @@ impl AppStore {
                     .then_with(|| b.timestamp_ms.cmp(&a.timestamp_ms))
             });
 
-            (list, compiled_note, inbox_unread)
+            (list, compiled_note, inbox_unread, per_account_unread)
         });
 
         let current_sel = self.selected_thread_id.get_untracked();
@@ -4554,6 +4949,7 @@ impl AppStore {
 
         batch(|| {
             self.inbox_unread_count.set(inbox_unread);
+            self.account_unread_counts.set(account_unreads);
             self.compiled_nl_query.set(compiled_display);
             self.threads.set(rows);
             self.selected_thread_id.set(next_sel);
@@ -4887,17 +5283,47 @@ impl AppStore {
                 previous_mailbox,
                 new_mailbox,
             } => {
+                let mut restored_threads: BTreeSet<ThreadId> = BTreeSet::new();
                 self.backend.with(|opt| {
                     let Some(b) = opt.as_ref() else {
                         return;
                     };
-                    let from_mb = b.mailbox_ids.get(&new_mailbox);
-                    if let Some(to_mb) = b.mailbox_ids.get(&previous_mailbox) {
-                        for (_, message_id) in &items {
-                            let _ = b.pool.ui_move_message(message_id, from_mb, to_mb);
+                    for (thread_id, message_id) in &items {
+                        restored_threads.insert(thread_id.clone());
+                        let acct_id = b
+                            .pool
+                            .get_message(message_id)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.account_id)
+                            .unwrap_or_else(|| b.primary_account_id.clone());
+                        let (from_mb, to_mb) = if acct_id == b.primary_account_id {
+                            (
+                                b.mailbox_ids.get(&new_mailbox).cloned(),
+                                b.mailbox_ids.get(&previous_mailbox).cloned(),
+                            )
+                        } else {
+                            let mbs = b.pool.list_mailboxes(&acct_id).unwrap_or_default();
+                            let f = mbs
+                                .iter()
+                                .find(|m| m.role == new_mailbox)
+                                .map(|m| m.id.clone())
+                                .or_else(|| b.mailbox_ids.get(&new_mailbox).cloned());
+                            let t = mbs
+                                .iter()
+                                .find(|m| m.role == previous_mailbox)
+                                .map(|m| m.id.clone())
+                                .or_else(|| b.mailbox_ids.get(&previous_mailbox).cloned());
+                            (f, t)
+                        };
+                        if let Some(to_mb) = to_mb {
+                            let _ = b.pool.ui_move_message(message_id, from_mb.as_ref(), &to_mb);
                         }
                     }
                 });
+                for tid in &restored_threads {
+                    self.push_thread_move_remote(tid, previous_mailbox);
+                }
                 self.active_mailbox.set(previous_mailbox);
                 self.reload_threads();
                 if let Some((first_thread, _)) = items.first() {
@@ -4915,17 +5341,47 @@ impl AppStore {
                 previous_mailbox,
                 previous_snooze,
             } => {
+                let mut restored_threads: BTreeSet<ThreadId> = BTreeSet::new();
                 self.backend.with(|opt| {
                     let Some(b) = opt.as_ref() else {
                         return;
                     };
-                    let from_mb = b.mailbox_ids.get(&MailboxRole::Archive);
-                    if let Some(to_mb) = b.mailbox_ids.get(&previous_mailbox) {
-                        for (_, message_id) in &items {
-                            let _ = b.pool.ui_move_message(message_id, from_mb, to_mb);
+                    for (thread_id, message_id) in &items {
+                        restored_threads.insert(thread_id.clone());
+                        let acct_id = b
+                            .pool
+                            .get_message(message_id)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.account_id)
+                            .unwrap_or_else(|| b.primary_account_id.clone());
+                        let (from_mb, to_mb) = if acct_id == b.primary_account_id {
+                            (
+                                b.mailbox_ids.get(&MailboxRole::Archive).cloned(),
+                                b.mailbox_ids.get(&previous_mailbox).cloned(),
+                            )
+                        } else {
+                            let mbs = b.pool.list_mailboxes(&acct_id).unwrap_or_default();
+                            let f = mbs
+                                .iter()
+                                .find(|m| m.role == MailboxRole::Archive)
+                                .map(|m| m.id.clone())
+                                .or_else(|| b.mailbox_ids.get(&MailboxRole::Archive).cloned());
+                            let t = mbs
+                                .iter()
+                                .find(|m| m.role == previous_mailbox)
+                                .map(|m| m.id.clone())
+                                .or_else(|| b.mailbox_ids.get(&previous_mailbox).cloned());
+                            (f, t)
+                        };
+                        if let Some(to_mb) = to_mb {
+                            let _ = b.pool.ui_move_message(message_id, from_mb.as_ref(), &to_mb);
                         }
                     }
                 });
+                for tid in &restored_threads {
+                    self.push_thread_move_remote(tid, previous_mailbox);
+                }
                 self.snoozed_threads.update(|map| {
                     for (tid, prev) in previous_snooze {
                         if let Some(label) = prev {
@@ -5370,10 +5826,17 @@ impl AppStore {
         }
     }
 
-    /// Triggers one-click OHTTP blind image loading for `thread_id`, honoring [`ImageFetchPolicy`]
-    /// and fetching remote images strictly through the configured Oblivious HTTP Relay on desktop
-    /// (`OhttpImageClient::fetch_image_via_relay`) before metadata-stripping transcoding and
-    /// caching into [`BlobStore`].
+    /// Returns `true` when an `https://` Oblivious HTTP Relay URL is configured in Settings.
+    #[must_use]
+    pub fn has_ohttp_relay(&self) -> bool {
+        self.ohttp_relay_url
+            .with(|u| u.trim().starts_with("https://"))
+    }
+
+    /// Triggers one-click remote image loading for `thread_id`: uses RFC 9458 Oblivious HTTP
+    /// blind relay whenever configured, or falls back to SSRF-safe direct HTTPS fetching (with
+    /// EXIF/metadata stripping via [`sanitize_image_bytes`]) when the user explicitly requests
+    /// images without an OHTTP relay configured.
     pub fn load_blind_images_for_thread(&self, thread_id: ThreadId) {
         let policy = self.ohttp_policy.get_untracked();
         if policy == ImageFetchPolicy::BlockAll {
@@ -5436,12 +5899,7 @@ impl AppStore {
         }
 
         let relay = self.ohttp_relay_url.get_untracked().trim().to_owned();
-        if relay.is_empty() || !relay.starts_with("https://") {
-            self.cues.play(CueKind::Warning);
-            self.toasts
-                .push(t!("shield.ohttp_relay_required"), Duration::from_secs(6));
-            return;
-        }
+        let use_ohttp = !relay.is_empty() && relay.starts_with("https://");
 
         let (tx, rx) =
             tokio::sync::oneshot::channel::<Result<Vec<(String, TranscodedImage)>, String>>();
@@ -5450,7 +5908,11 @@ impl AppStore {
             let urls_bg = pending_urls.clone();
             let relay_bg = relay.clone();
             rt.spawn_blocking(move || {
-                let res = fetch_remote_images_via_ohttp(&relay_bg, policy, &urls_bg);
+                let res = if use_ohttp {
+                    fetch_remote_images_via_ohttp(&relay_bg, policy, &urls_bg)
+                } else {
+                    fetch_remote_images_direct_https(&urls_bg)
+                };
                 let _ = tx.send(res);
             });
             Some(())
@@ -5479,16 +5941,19 @@ impl AppStore {
                             });
                             store.image_revision.update(|n| *n = n.wrapping_add(1));
                             store.cues.play(CueKind::Commit);
-                            store
-                                .toasts
-                                .push(t!("shield.images_loaded_blind"), Duration::from_secs(3));
+                            let msg = if use_ohttp {
+                                t!("shield.images_loaded_blind")
+                            } else {
+                                t!("shield.images_loaded_direct")
+                            };
+                            store.toasts.push(msg, Duration::from_secs(4));
                         }
                         Ok(Ok(_)) => {
                             store.cues.play(CueKind::Warning);
                             store.toasts.push(
                                 t!(
                                     "shield.ohttp_fetch_failed",
-                                    reason = "No readable images returned by relay."
+                                    reason = "No readable images were returned."
                                 ),
                                 Duration::from_secs(5),
                             );
@@ -5651,8 +6116,10 @@ impl AppStore {
         }
     }
 
-    /// Generates a native PDF print spool via [`ecclesiamail_platform::print::PrintJob`] for the
-    /// active conversation (`Ctrl+P` / `Cmd+P`).
+    /// Generates a native PDF print spool via [`ecclesiamail_platform::print::PrintJob`] inside
+    /// an exit-scoped [`EphemeralFileGuard`] outside the encrypted vault directory (`Ctrl+P` /
+    /// `Cmd+P`) and opens it in the OS print/PDF viewer so no permanent plaintext copy remains in
+    /// the encrypted vault folder.
     pub fn print_active_thread(&self) {
         let Some(tid) = self.selected_thread_id.get_untracked() else {
             return;
@@ -5680,27 +6147,34 @@ impl AppStore {
         } else {
             PrintJob::plain_text(title, body)
         };
-        let out_path = self.backend.with(|opt| {
-            opt.as_ref()
-                .map(|b| b.vault_dir.join(format!("print-{}.pdf", tid.as_str())))
-                .unwrap_or_else(|| std::env::temp_dir().join("ecclesiamail-print.pdf"))
-        });
         match job.render_to_pdf_bytes() {
             Ok(pdf_bytes) => {
-                if let Err(err) = std::fs::write(&out_path, pdf_bytes) {
-                    self.toasts.push(
-                        t!("viewport.print_error", reason = err.to_string()),
-                        Duration::from_secs(4),
-                    );
-                } else {
-                    self.cues.play(CueKind::Commit);
-                    self.toasts.push(
-                        t!(
-                            "viewport.print_success",
-                            path = out_path.display().to_string()
-                        ),
-                        Duration::from_secs(4),
-                    );
+                let filename = format!("ecclesiamail-print-{}.pdf", tid.as_str());
+                match EphemeralFileGuard::create_in(&std::env::temp_dir(), &filename, &pdf_bytes) {
+                    Ok(guard) => {
+                        let path = guard.path().to_path_buf();
+                        let display = path.display().to_string();
+                        self.track_ephemeral_file_guard(guard);
+                        if data_dir().is_some() && self.root_owner.is_live() {
+                            let launch_path = path.clone();
+                            self.root_owner.run(|| {
+                                spawn(async move {
+                                    let _ = open_path(launch_path).await;
+                                });
+                            });
+                        }
+                        self.cues.play(CueKind::Commit);
+                        self.toasts.push(
+                            t!("viewport.print_success", path = display),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Err(err) => {
+                        self.toasts.push(
+                            t!("viewport.print_error", reason = err.to_string()),
+                            Duration::from_secs(4),
+                        );
+                    }
                 }
             }
             Err(err) => {
@@ -5939,6 +6413,9 @@ impl AppStore {
             self.composer_minimized.set(false);
             self.composer_open.set(true);
         });
+        self.composer_last_autosave_digest
+            .with(|d| *d = self.current_draft_digest());
+        self.ensure_composer_autosave_running();
     }
 
     /// Reopens a saved draft conversation from `Drafts` directly in the composer, restoring
@@ -6032,18 +6509,98 @@ impl AppStore {
             self.composer_minimized.set(false);
             self.composer_open.set(true);
         });
+        self.composer_last_autosave_digest
+            .with(|d| *d = self.current_draft_digest());
+        self.ensure_composer_autosave_running();
         true
     }
 
+    fn current_draft_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |acc: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *acc ^= u64::from(b);
+                *acc = acc.wrapping_mul(0x0100_0000_01b3);
+            }
+            *acc ^= 0xff;
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, self.draft_from.get_untracked().as_bytes());
+        mix(&mut h, self.draft_to.get_untracked().as_bytes());
+        mix(&mut h, self.draft_cc.get_untracked().as_bytes());
+        mix(&mut h, self.draft_bcc.get_untracked().as_bytes());
+        mix(&mut h, self.draft_subject.get_untracked().as_bytes());
+        mix(&mut h, self.draft_body.get_untracked().as_bytes());
+        mix(&mut h, self.draft_html.get_untracked().as_bytes());
+        self.draft_attachments.with_untracked(|atts| {
+            for a in atts {
+                mix(&mut h, a.filename.as_bytes());
+                mix(&mut h, &a.bytes.len().to_le_bytes());
+            }
+        });
+        h
+    }
+
+    /// Runs a quiet 10-second periodic draft autosave strictly while the composer is open (stops
+    /// immediately on close so zero background timers run while idle).
+    fn ensure_composer_autosave_running(&self) {
+        if !self.root_owner.is_live() || data_dir().is_none() {
+            return;
+        }
+        let already = self.composer_autosave_active.with(|active| {
+            if *active {
+                true
+            } else {
+                *active = true;
+                false
+            }
+        });
+        if already {
+            return;
+        }
+        let store = *self;
+        self.root_owner.run(|| {
+            spawn(async move {
+                loop {
+                    timer(Duration::from_secs(10)).await;
+                    if !store.composer_open.get_untracked() {
+                        store.composer_autosave_active.with(|a| *a = false);
+                        break;
+                    }
+                    let digest = store.current_draft_digest();
+                    let changed = store.composer_last_autosave_digest.with(|last| {
+                        if *last == digest {
+                            false
+                        } else {
+                            *last = digest;
+                            true
+                        }
+                    });
+                    if changed {
+                        let _ = store.save_current_draft_inner(None);
+                    }
+                }
+            });
+        });
+    }
+
     /// Saves the active composer fields into `VaultPool` `Drafts` (preserving `To`, `Cc`, `Bcc`,
-    /// subject, and full body) whenever any field is non-empty, returning `true` if saved.
+    /// subject, `In-Reply-To`/`References`, rich HTML + plain body, and attachments) whenever any
+    /// field is non-empty, returning `true` if saved.
     fn save_current_draft_if_non_empty(&self, toast_key: &'static str) -> bool {
+        self.save_current_draft_inner(Some(toast_key))
+    }
+
+    fn save_current_draft_inner(&self, toast_key: Option<&'static str>) -> bool {
         let to = self.draft_to.get_untracked();
         let cc = self.draft_cc.get_untracked();
         let bcc = self.draft_bcc.get_untracked();
         let subj = self.draft_subject.get_untracked();
         let body = self.draft_body.get_untracked();
         let html_frag = self.draft_html.get_untracked();
+        let attachments = self.draft_attachments.get_untracked();
+        let in_reply_to = self.draft_in_reply_to.get_untracked();
+        let references = self.draft_references.get_untracked();
         let html_plain = if body.trim().is_empty() && !html_frag.trim().is_empty() {
             html_to_clean_plain_text(&html_frag)
         } else {
@@ -6054,6 +6611,7 @@ impl AppStore {
             && bcc.trim().is_empty()
             && subj.trim().is_empty()
             && html_plain.trim().is_empty()
+            && attachments.is_empty()
         {
             return false;
         }
@@ -6066,7 +6624,15 @@ impl AppStore {
                 .map(EmailAddress::bare)
                 .collect()
         };
+        let from_addr_str = self.draft_from.get_untracked();
+        let target_account_id = self.accounts.with_untracked(|accs| {
+            accs.iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&from_addr_str))
+                .map(|a| a.id.clone())
+        });
         let editing_mid = self.draft_editing_message_id.get_untracked();
+        let mut saved_mid: Option<MessageId> = None;
+
         self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return;
@@ -6075,10 +6641,17 @@ impl AppStore {
                 let _ = b.pool.ui_delete_message_permanently(old_mid);
                 b.raw_messages.borrow_mut().remove(old_mid);
             }
+            let acct_id = target_account_id
+                .clone()
+                .unwrap_or_else(|| b.primary_account_id.clone());
             let drafts_mb = b
-                .mailbox_ids
-                .get(&MailboxRole::Drafts)
-                .cloned()
+                .pool
+                .list_mailboxes(&acct_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.role == MailboxRole::Drafts)
+                .map(|m| m.id)
+                .or_else(|| b.mailbox_ids.get(&MailboxRole::Drafts).cloned())
                 .unwrap_or_else(|| MailboxId::new("mb-drafts"));
             let tid = ThreadId::new(format!("thread-draft-{}", Uuid::new_v4()));
             let mid = MessageId::new(format!("msg-draft-{}", Uuid::new_v4()));
@@ -6087,25 +6660,90 @@ impl AppStore {
             } else {
                 wrap_email_html_document(&html_frag, None)
             };
-            let raw = build_multipart_seed_eml(
-                &self.draft_from.get_untracked(),
-                &to,
-                if subj.is_empty() {
-                    "(No Subject)"
+
+            let to_addrs = parse_addrs(&to);
+            let cc_addrs = parse_addrs(&cc);
+            let bcc_addrs = parse_addrs(&bcc);
+
+            // Build complete RFC 5322 draft wire bytes preserving attachments, HTML, and reply
+            // threading headers (`In-Reply-To`, `References`).
+            let raw = {
+                let placeholder_to = if to_addrs.is_empty() {
+                    vec![EmailAddress::bare("draft@ecclesiamail.local")]
                 } else {
-                    &subj
-                },
-                "none",
-                &body,
-                &draft_html_doc,
-                None,
-                None,
-            );
+                    to_addrs.clone()
+                };
+                let valid_from = if from_addr_str.contains('@') {
+                    from_addr_str.clone()
+                } else {
+                    "me@ecclesiamail.local".to_owned()
+                };
+                let composed = ComposedDraft {
+                    from: EmailAddress::bare(valid_from),
+                    to: placeholder_to,
+                    cc: cc_addrs.clone(),
+                    bcc: bcc_addrs.clone(),
+                    reply_to: None,
+                    subject: if subj.is_empty() {
+                        "(Draft)".to_owned()
+                    } else {
+                        subj.clone()
+                    },
+                    body_plain: Some(body.clone()),
+                    body_html: Some(draft_html_doc.clone()),
+                    in_reply_to: in_reply_to.clone(),
+                    references: references.clone(),
+                    attachments: attachments.clone(),
+                    timestamp_utc: Some(Utc::now()),
+                    extra_headers: Vec::new(),
+                };
+                build_and_lint_rfc5322_with_inline(&composed, &[])
+                    .map(|built| built.raw_rfc5322.into_bytes())
+                    .unwrap_or_else(|_| {
+                        build_multipart_seed_eml(
+                            &from_addr_str,
+                            &to,
+                            if subj.is_empty() {
+                                "(No Subject)"
+                            } else {
+                                &subj
+                            },
+                            "none",
+                            &body,
+                            &draft_html_doc,
+                            None,
+                            None,
+                        )
+                    })
+            };
+
+            let att_metas: Vec<AttachmentMeta> = attachments
+                .iter()
+                .enumerate()
+                .map(|(idx, att)| {
+                    let att_hash = b.blobs.put(&att.bytes, BlobRetention::Pinned).ok();
+                    AttachmentMeta {
+                        id: AttachmentId::new(format!("att-draft-{}-{idx}", mid.as_str())),
+                        message_id: mid.clone(),
+                        filename: att.filename.clone(),
+                        content_type: att.content_type.clone(),
+                        content_id: None,
+                        size_bytes: att.bytes.len() as u64,
+                        is_inline: false,
+                        blob_hash: att_hash,
+                    }
+                })
+                .collect();
+            let mut flags = MessageFlags::DRAFT | MessageFlags::SEEN;
+            if !att_metas.is_empty() {
+                flags.insert(MessageFlags::HAS_ATTACHMENTS);
+            }
+
             let hash = b.blobs.put(&raw, BlobRetention::Pinned).ok();
             let msg = MessageRecord {
                 id: mid.clone(),
-                account_id: b.primary_account_id.clone(),
-                thread_id: tid.clone(),
+                account_id: acct_id,
+                thread_id: tid,
                 canonical_msg_id: CanonicalMessageId::new(format!(
                     "{}@ecclesiamail.local",
                     mid.as_str()
@@ -6115,24 +6753,24 @@ impl AppStore {
                 } else {
                     subj
                 },
-                from: EmailAddress::bare(self.draft_from.get_untracked()),
-                to: parse_addrs(&to),
-                cc: parse_addrs(&cc),
-                bcc: parse_addrs(&bcc),
+                from: EmailAddress::bare(from_addr_str),
+                to: to_addrs,
+                cc: cc_addrs,
+                bcc: bcc_addrs,
                 reply_to: Vec::new(),
-                in_reply_to: None,
-                references: Vec::new(),
+                in_reply_to,
+                references,
                 date_ms: now_ms,
                 received_ms: now_ms,
-                snippet: body.chars().take(120).collect(),
+                snippet: build_message_snippet(Some(&body), Some(&draft_html_doc)),
                 body_plain: Some(body),
                 body_html: Some(draft_html_doc),
                 raw_blob_hash: hash,
                 size_bytes: raw.len() as u64,
-                flags: MessageFlags::DRAFT | MessageFlags::SEEN,
+                flags,
                 stream_category: StreamCategory::All,
                 sender_decision: SenderDecision::Allowed,
-                attachments: Vec::new(),
+                attachments: att_metas,
             };
             let _ = b.pool.upsert_message_with_labels(
                 &msg,
@@ -6144,9 +6782,15 @@ impl AppStore {
                 }],
             );
             b.index_message_if_search_loaded(&msg, true);
-            b.raw_messages.borrow_mut().insert(msg.id, raw);
+            b.raw_messages.borrow_mut().insert(msg.id.clone(), raw);
+            saved_mid = Some(msg.id);
         });
-        self.toasts.push(t!(toast_key), Duration::from_secs(3));
+        if let Some(mid) = saved_mid {
+            self.draft_editing_message_id.set(Some(mid));
+        }
+        if let Some(key) = toast_key {
+            self.toasts.push(t!(key), Duration::from_secs(3));
+        }
         true
     }
 
@@ -6441,7 +7085,19 @@ impl AppStore {
     pub fn queue_current_draft_with_undo(&self) -> Result<(), LintError> {
         let draft = self.current_composed_draft();
         let scheduled_label = self.draft_send_later.get_untracked();
-        self.queue_composed_draft_with_undo(draft, None, scheduled_label, true)
+        let pre_sig_plain = self.draft_body.get_untracked();
+        let pre_sig_html = {
+            let h = self.draft_html.get_untracked();
+            (!h.trim().is_empty()).then_some(h)
+        };
+        self.queue_composed_draft_with_undo(
+            draft,
+            None,
+            scheduled_label,
+            true,
+            Some(pre_sig_plain),
+            pre_sig_html,
+        )
     }
 
     fn queue_composed_draft_with_undo(
@@ -6450,6 +7106,8 @@ impl AppStore {
         target_account_id: Option<AccountId>,
         scheduled_label: Option<SharedString>,
         clear_composer_after: bool,
+        pre_sig_plain: Option<String>,
+        pre_sig_html: Option<String>,
     ) -> Result<(), LintError> {
         // If every recipient has a verified stored ML-KEM-1024 + X25519 public key and the body
         // is not already armored, seal the outbound body end-to-end before RFC 5322 serialization.
@@ -6594,6 +7252,19 @@ impl AppStore {
         let cc_str = join_addrs(&draft.cc);
         let bcc_str = join_addrs(&draft.bcc);
         let subj_str = draft.subject.clone();
+        let recall_plain = pre_sig_plain.unwrap_or_else(|| full_body.clone());
+        let recall_html = pre_sig_html.or_else(|| draft.body_html.clone());
+        let in_reply_to = draft.in_reply_to.clone();
+        let references = draft.references.clone();
+        let draft_atts = draft.attachments.clone();
+        let persisted_atts: Vec<PersistedDraftAttachment> = draft_atts
+            .iter()
+            .map(|a| PersistedDraftAttachment {
+                filename: a.filename.clone(),
+                content_type: a.content_type.clone(),
+                bytes_b64: base64::engine::general_purpose::STANDARD.encode(&a.bytes),
+            })
+            .collect();
 
         let envelope = PersistedOutboxEnvelope {
             from: from_str.clone(),
@@ -6602,10 +7273,17 @@ impl AppStore {
             bcc: bcc_str.clone(),
             subject: subj_str.clone(),
             body: full_body.clone(),
+            body_plain_raw: Some(recall_plain.clone()),
+            body_html_raw: recall_html.clone(),
+            in_reply_to: in_reply_to.clone(),
+            references: references.clone(),
+            attachments: persisted_atts,
             raw_rfc5322_b64: base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
             scheduled_label: scheduled_label.as_ref().map(ToString::to_string),
             scheduled_at_ms,
             last_error: None,
+            retry_attempts: 0,
+            next_retry_at_ms: None,
         };
         let payload_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| raw_bytes.clone());
         let lease_target_ms = scheduled_at_ms.unwrap_or(now_ms + (hold_secs as i64 * 1000));
@@ -6657,11 +7335,18 @@ impl AppStore {
             bcc: bcc_str.into(),
             subject: subj_str.into(),
             body: full_body.into(),
+            body_plain_raw: recall_plain.into(),
+            body_html_raw: recall_html.map(Into::into),
+            in_reply_to,
+            references,
+            attachments: draft_atts,
             raw_rfc5322: raw_bytes,
             remaining_secs: hold_secs,
             scheduled_label: scheduled_label.clone(),
             scheduled_at_ms,
             status,
+            retry_attempts: 0,
+            next_retry_at_ms: None,
             created_at_ms: now_ms,
         };
 
@@ -6721,50 +7406,80 @@ impl AppStore {
         self.sync_active_undo_banner();
     }
 
-    /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) and persists it in
-    /// `VaultPool`, immediately sweeping existing messages from blocked senders out of Inbox into
-    /// `Spam`.
+    /// Applies a Sender Gate decision (`Allowed`, `Feed`, or `Blocked`) across all connected
+    /// accounts in [`VaultPool`], immediately sweeping existing messages from blocked senders out
+    /// of each account's own Inbox into its own `Spam` mailbox (and pushing to remote servers).
     pub fn decide_sender_gate(&self, email: &str, decision: SenderDecision) {
         let now_ms = Utc::now().timestamp_millis();
         let target_lower = email.trim().to_ascii_lowercase();
         let mut swept = 0usize;
+        let mut swept_threads: BTreeSet<ThreadId> = BTreeSet::new();
         self.backend.with(|opt| {
-            if let Some(b) = opt.as_ref() {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            let accounts = b.pool.list_accounts().unwrap_or_default();
+            for acct in &accounts {
                 let _ = b
                     .pool
-                    .set_sender_decision(&b.primary_account_id, email, decision, now_ms);
-                if decision == SenderDecision::Blocked
-                    && let Some(spam_mb) = b.mailbox_ids.get(&MailboxRole::Spam)
-                {
-                    let inbox_mb = b.mailbox_ids.get(&MailboxRole::Inbox);
-                    for acct in b.pool.list_accounts().unwrap_or_default() {
-                        let summaries = b
+                    .set_sender_decision(&acct.id, email, decision, now_ms);
+            }
+            if decision == SenderDecision::Blocked {
+                for acct in accounts {
+                    let mbs = b.pool.list_mailboxes(&acct.id).unwrap_or_default();
+                    let inbox_mb = mbs
+                        .iter()
+                        .find(|m| m.role == MailboxRole::Inbox)
+                        .map(|m| m.id.clone())
+                        .or_else(|| {
+                            (acct.id == b.primary_account_id)
+                                .then(|| b.mailbox_ids.get(&MailboxRole::Inbox).cloned())
+                                .flatten()
+                        });
+                    let spam_mb = mbs
+                        .iter()
+                        .find(|m| m.role == MailboxRole::Spam)
+                        .map(|m| m.id.clone())
+                        .or_else(|| {
+                            (acct.id == b.primary_account_id)
+                                .then(|| b.mailbox_ids.get(&MailboxRole::Spam).cloned())
+                                .flatten()
+                        });
+                    let (Some(inbox_id), Some(spam_id)) = (inbox_mb, spam_mb) else {
+                        continue;
+                    };
+                    let summaries = b
+                        .pool
+                        .list_threads_virtualized(&ThreadListQuery {
+                            account_id: acct.id,
+                            mailbox_id: Some(inbox_id.clone()),
+                            stream_category: None,
+                            limit: 500,
+                            offset: 0,
+                        })
+                        .unwrap_or_default();
+                    for th in summaries {
+                        for msg in b
                             .pool
-                            .list_threads_virtualized(&ThreadListQuery {
-                                account_id: acct.id,
-                                mailbox_id: inbox_mb.cloned(),
-                                stream_category: None,
-                                limit: 500,
-                                offset: 0,
-                            })
-                            .unwrap_or_default();
-                        for th in summaries {
-                            for msg in b
-                                .pool
-                                .get_thread_messages(&th.thread_id)
-                                .unwrap_or_default()
+                            .get_thread_messages(&th.thread_id)
+                            .unwrap_or_default()
+                        {
+                            if msg.from.address.eq_ignore_ascii_case(&target_lower)
+                                && b.pool
+                                    .ui_move_message(&msg.id, Some(&inbox_id), &spam_id)
+                                    .is_ok()
                             {
-                                if msg.from.address.eq_ignore_ascii_case(&target_lower)
-                                    && b.pool.ui_move_message(&msg.id, inbox_mb, spam_mb).is_ok()
-                                {
-                                    swept += 1;
-                                }
+                                swept += 1;
+                                swept_threads.insert(th.thread_id.clone());
                             }
                         }
                     }
                 }
             }
         });
+        for tid in &swept_threads {
+            self.push_thread_move_remote(tid, MailboxRole::Spam);
+        }
         self.sender_gate_queue
             .update(|queue| queue.retain(|item| !item.email.eq_ignore_ascii_case(email)));
         let remaining = self.sender_gate_queue.get_untracked();
@@ -6781,7 +7496,8 @@ impl AppStore {
         self.toasts.push(msg, Duration::from_secs(3));
     }
 
-    /// Evaluates all enabled local automation rules retroactively against existing Inbox messages,
+    /// Evaluates all enabled local automation rules retroactively against existing Inbox messages
+    /// across ALL connected accounts (resolving each account's own Inbox and Spam mailboxes),
     /// updating stream categories, flags, labels, folder moves, and Sender Gate blocks in
     /// [`VaultPool`], and returns the number of messages updated.
     pub fn apply_rules_to_inbox(&self) -> usize {
@@ -6793,14 +7509,34 @@ impl AppStore {
             let Some(b) = opt.as_ref() else {
                 return;
             };
-            let inbox_mb = b.mailbox_ids.get(&MailboxRole::Inbox);
-            let spam_mb = b.mailbox_ids.get(&MailboxRole::Spam);
             for acct in b.pool.list_accounts().unwrap_or_default() {
+                let mbs = b.pool.list_mailboxes(&acct.id).unwrap_or_default();
+                let inbox_mb = mbs
+                    .iter()
+                    .find(|m| m.role == MailboxRole::Inbox)
+                    .map(|m| m.id.clone())
+                    .or_else(|| {
+                        (acct.id == b.primary_account_id)
+                            .then(|| b.mailbox_ids.get(&MailboxRole::Inbox).cloned())
+                            .flatten()
+                    });
+                let spam_mb = mbs
+                    .iter()
+                    .find(|m| m.role == MailboxRole::Spam)
+                    .map(|m| m.id.clone())
+                    .or_else(|| {
+                        (acct.id == b.primary_account_id)
+                            .then(|| b.mailbox_ids.get(&MailboxRole::Spam).cloned())
+                            .flatten()
+                    });
+                let Some(ref inbox_id) = inbox_mb else {
+                    continue;
+                };
                 let summaries = b
                     .pool
                     .list_threads_virtualized(&ThreadListQuery {
                         account_id: acct.id,
-                        mailbox_id: inbox_mb.cloned(),
+                        mailbox_id: Some(inbox_id.clone()),
                         stream_category: None,
                         limit: 500,
                         offset: 0,
@@ -6841,7 +7577,7 @@ impl AppStore {
                         let mut move_dest = eval.move_target;
                         if sender_gate_on
                             && msg.sender_decision == SenderDecision::Blocked
-                            && let Some(spam) = spam_mb
+                            && let Some(ref spam) = spam_mb
                         {
                             move_dest = Some(spam.clone());
                         }
@@ -6866,7 +7602,7 @@ impl AppStore {
                         }
 
                         if let Some(dest) = move_dest {
-                            let _ = b.pool.ui_move_message(&msg.id, inbox_mb, &dest);
+                            let _ = b.pool.ui_move_message(&msg.id, Some(inbox_id), &dest);
                             changed = true;
                         }
 
@@ -7066,16 +7802,191 @@ impl AppStore {
         {
             self.draft_from.set(clean_email);
         }
-        let should_initial_sync = record.provider != ProviderKind::LocalOnly
-            && !profile.secret.trim().is_empty()
-            && data_dir().is_some();
+        let is_real_external = record.provider != ProviderKind::LocalOnly;
+        let should_initial_sync =
+            is_real_external && !profile.secret.trim().is_empty() && data_dir().is_some();
         let sync_record = record.clone();
         self.accounts.update(|list| list.push(record));
+        if is_real_external {
+            self.clear_sample_data_on_first_real_account();
+        }
         self.cues.play(CueKind::Commit);
         self.toasts
             .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
         if should_initial_sync {
             self.trigger_initial_account_sync(sync_record, profile.clone());
+        }
+    }
+
+    /// Permanently removes seeded demo welcome messages, sample calendar event, and sample Sender
+    /// Gate item once the user connects a real external email account so demo data never pollutes
+    /// real mailboxes or search results.
+    pub fn clear_sample_data_on_first_real_account(&self) {
+        if self.welcome_dismissed.get_untracked() {
+            return;
+        }
+        self.welcome_dismissed.set(true);
+        self.update_and_persist_settings(|s| s.welcome_dismissed = true);
+        self.backend.with(|opt| {
+            let Some(b) = opt.as_ref() else {
+                return;
+            };
+            for sample_id in SAMPLE_THREAD_IDS {
+                let tid = ThreadId::new(sample_id);
+                for msg in b.pool.get_thread_messages(&tid).unwrap_or_default() {
+                    let _ = b.pool.ui_delete_message_permanently(&msg.id);
+                    b.raw_messages.borrow_mut().remove(&msg.id);
+                }
+            }
+        });
+        let had_sample_event = self.calendar_events.with_untracked(|evs| {
+            evs.iter()
+                .any(|e| e.uid == "evt-design-review@ecclesiamail.local")
+        });
+        if had_sample_event {
+            self.calendar_events
+                .update(|evs| evs.retain(|e| e.uid != "evt-design-review@ecclesiamail.local"));
+            let snapshot = self.calendar_events.get_untracked();
+            self.persist_json_setting(SETTING_CALENDAR_KEY, &snapshot);
+        }
+        let had_sample_gate = self.sender_gate_queue.with_untracked(|q| {
+            q.iter()
+                .any(|item| item.email.eq_ignore_ascii_case("digest@weekly.example.org"))
+        });
+        if had_sample_gate {
+            self.sender_gate_queue.update(|q| {
+                q.retain(|item| !item.email.eq_ignore_ascii_case("digest@weekly.example.org"))
+            });
+            let snapshot = self.sender_gate_queue.get_untracked();
+            self.persist_json_setting(SETTING_SENDER_GATE_KEY, &snapshot);
+        }
+        self.reload_threads();
+    }
+
+    /// Renames an existing account's custom display label in [`VaultPool`] while keeping all
+    /// sealed credentials intact and updating both the sidebar and Settings reactively.
+    pub fn rename_account(&self, account_id: &AccountId, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(mut updated) = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())
+        else {
+            return;
+        };
+        if updated.display_name == trimmed {
+            return;
+        }
+        updated.display_name = trimmed.to_owned();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                // `None` preserves existing `credentials_enc` atomically via COALESCE.
+                let _ = b.pool.upsert_account(&updated, None);
+            }
+        });
+        self.accounts.update(|list| {
+            if let Some(slot) = list.iter_mut().find(|a| &a.id == account_id) {
+                slot.display_name = updated.display_name.clone();
+            }
+        });
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("settings.account_renamed_toast"), Duration::from_secs(3));
+    }
+
+    /// Updates an existing account's display name, email, protocol, and credentials in place
+    /// (never creating duplicate account rows) and preserves prior sealed secrets if the user left
+    /// the password box blank while only editing the name or host settings.
+    pub fn update_account_with_profile(
+        &self,
+        account_id: &AccountId,
+        email: &str,
+        display_name: &str,
+        incoming_profile: &AccountConnectionProfile,
+    ) {
+        let Some(existing) = self
+            .accounts
+            .with_untracked(|accs| accs.iter().find(|a| &a.id == account_id).cloned())
+        else {
+            self.add_account_with_profile(email, display_name, incoming_profile);
+            return;
+        };
+        let clean_email = email.trim().to_ascii_lowercase();
+        let clean_name = if display_name.trim().is_empty() {
+            existing.display_name.clone()
+        } else {
+            display_name.trim().to_owned()
+        };
+
+        let mut merged_profile = incoming_profile.clone();
+        if merged_profile.secret.trim().is_empty() {
+            let prior_cred = self.backend.with(|opt| {
+                opt.as_ref()
+                    .and_then(|b| b.pool.get_account_credentials(account_id).ok().flatten())
+            });
+            let prior = AccountConnectionProfile::decode_from_vault_bytes(
+                &existing.email,
+                existing.provider,
+                prior_cred.as_ref().map(|z| z.as_slice()),
+            );
+            merged_profile.secret = prior.secret.clone();
+            if merged_profile.oauth_tokens.is_none() {
+                merged_profile.oauth_tokens = prior.oauth_tokens.clone();
+                if prior.use_xoauth2 {
+                    merged_profile.use_xoauth2 = true;
+                }
+            }
+            if merged_profile.proton_session.is_none()
+                && merged_profile.bridge_mode == prior.bridge_mode
+            {
+                merged_profile.proton_session = prior.proton_session.clone();
+            }
+        }
+
+        let updated = AccountRecord {
+            id: existing.id.clone(),
+            display_name: clean_name,
+            email: clean_email,
+            provider: merged_profile.provider,
+            is_default: existing.is_default,
+            created_at_ms: existing.created_at_ms,
+        };
+        let cred_blob = merged_profile.encode_to_vault_bytes();
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                let _ = b
+                    .pool
+                    .upsert_account(&updated, cred_blob.as_ref().map(|z| z.as_slice()));
+            }
+        });
+        self.accounts.update(|list| {
+            if let Some(slot) = list.iter_mut().find(|a| &a.id == account_id) {
+                *slot = updated.clone();
+            }
+        });
+        self.account_sync_errors.update(|m| {
+            m.remove(account_id);
+        });
+        self.cues.play(CueKind::Commit);
+        self.toasts
+            .push(t!("settings.account_updated_toast"), Duration::from_secs(3));
+        if updated.provider != ProviderKind::LocalOnly
+            && !merged_profile.secret.trim().is_empty()
+            && data_dir().is_some()
+        {
+            self.trigger_initial_account_sync(updated, merged_profile);
+        }
+    }
+
+    /// Triggers an immediate live sync for one specific external account (wired to the sidebar
+    /// account context menu `"Sync this account"` action).
+    pub fn sync_single_account(&self, account_id: &AccountId) {
+        if let Some((acct, profile)) = self.load_account_connection_profile(account_id)
+            && acct.provider != ProviderKind::LocalOnly
+        {
+            self.trigger_initial_account_sync(acct, profile);
         }
     }
 
@@ -7093,16 +8004,18 @@ impl AppStore {
             .sync_fetch_limit
             .get_untracked()
             .max(DEFAULT_SYNC_FETCH_LIMIT);
-        let (tx, rx) =
-            tokio::sync::oneshot::channel::<Result<SyncAccountOutcome, (String, String)>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            Result<SyncAccountOutcome, (AccountId, String, String)>,
+        >();
         let spawned = self.backend.with(|opt| {
             let rt = opt.as_ref()?.sync_supervisor.runtime()?;
             rt.spawn(async move {
+                let acct_id = account.id.clone();
                 let email = account.email.clone();
                 let res =
                     sync_account_live(&account, &live_profile, &cursors_snapshot, fetch_limit)
                         .await
-                        .map_err(|err| (email, err));
+                        .map_err(|err| (acct_id, email, err));
                 let _ = tx.send(res);
             });
             Some(())
@@ -7120,6 +8033,12 @@ impl AppStore {
                     };
                     match res {
                         Ok(outcome) => {
+                            store.account_sync_errors.update(|m| {
+                                m.remove(&outcome.account_id);
+                            });
+                            store.account_sync_ok.update(|set| {
+                                set.insert(outcome.account_id.clone());
+                            });
                             if let Some(new_session) = &outcome.updated_proton_session {
                                 store.persist_proton_session(&outcome.account_id, new_session);
                             }
@@ -7132,19 +8051,37 @@ impl AppStore {
                             }
                             let ingested =
                                 store.ingest_remote_messages(&outcome.account_id, &outcome.fetched);
+                            store.reconcile_remote_delta(
+                                &outcome.account_id,
+                                &outcome.flag_changes,
+                                &outcome.vanished_ids,
+                            );
                             store.persist_sync_cursors();
                             store.last_synced_label.set(SharedString::from(
                                 Local::now().format("%-I:%M %p").to_string(),
                             ));
                             store.reload_threads();
-                            store.sync_status.set(SyncStatus::Synced);
+                            if let Some(other_err) = store
+                                .account_sync_errors
+                                .with_untracked(|m| m.values().next().cloned())
+                            {
+                                store.sync_status.set(SyncStatus::AuthError(other_err));
+                            } else {
+                                store.sync_status.set(SyncStatus::Synced);
+                            }
                             store.cues.play(CueKind::Commit);
                             store.toasts.push(
                                 t!("sync.fetched_toast", count = ingested.to_string()),
                                 Duration::from_secs(3),
                             );
                         }
-                        Err((acct_email, reason)) => {
+                        Err((acct_id, acct_email, reason)) => {
+                            store.account_sync_ok.update(|set| {
+                                set.remove(&acct_id);
+                            });
+                            store.account_sync_errors.update(|m| {
+                                m.insert(acct_id, SharedString::from(reason.clone()));
+                            });
                             store
                                 .sync_status
                                 .set(SyncStatus::AuthError(SharedString::from(reason.clone())));
@@ -7226,10 +8163,20 @@ impl AppStore {
         });
         if spawned.is_some() && self.root_owner.is_live() {
             let store = *self;
+            let acct_id_done = account_id.clone();
             self.root_owner.run(|| {
                 spawn(async move {
                     match rx.await {
                         Ok(Ok(detail)) => {
+                            store.account_sync_errors.update(|m| {
+                                m.remove(&acct_id_done);
+                            });
+                            store.account_sync_ok.update(|set| {
+                                set.insert(acct_id_done);
+                            });
+                            if store.account_sync_errors.with_untracked(BTreeMap::is_empty) {
+                                store.sync_status.set(SyncStatus::Synced);
+                            }
                             store.cues.play(CueKind::Commit);
                             store.toasts.push(
                                 t!("settings.account_test_ok", detail = detail),
@@ -7237,6 +8184,15 @@ impl AppStore {
                             );
                         }
                         Ok(Err(reason)) => {
+                            store.account_sync_ok.update(|set| {
+                                set.remove(&acct_id_done);
+                            });
+                            store.account_sync_errors.update(|m| {
+                                m.insert(acct_id_done, SharedString::from(reason.clone()));
+                            });
+                            store
+                                .sync_status
+                                .set(SyncStatus::AuthError(SharedString::from(reason.clone())));
                             store.cues.play(CueKind::Warning);
                             store.toasts.push(
                                 t!("settings.account_test_failed", reason = reason),
@@ -7442,46 +8398,93 @@ impl AppStore {
         )
     }
 
-    /// Exports stored vault raw RFC 5322 messages (loaded from encrypted [`BlobStore`]) into
-    /// lossless RFC 4155 `.mbox` format via [`ecclesiamail_cli::mbox_eml::export_mbox`].
-    pub fn export_vault_mbox(&self) -> usize {
+    /// Exports ALL stored vault raw RFC 5322 messages across ALL accounts and ALL messages per
+    /// thread into lossless RFC 4155 `.mbox` format at `export_path`, preserving real sender
+    /// envelope addresses and RFC 4155 UTC timestamps.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if writing the `.mbox` archive fails.
+    pub fn export_vault_mbox_to_path(&self, export_path: &Path) -> Result<usize, String> {
         let messages: Vec<MboxMessage> = self.backend.with(|opt| {
             let Some(b) = opt.as_ref() else {
                 return Vec::new();
             };
-            let summaries = b
-                .pool
-                .list_threads_virtualized(&ThreadListQuery {
-                    account_id: b.primary_account_id.clone(),
-                    mailbox_id: None,
-                    stream_category: None,
-                    limit: 5000,
-                    offset: 0,
-                })
-                .unwrap_or_default();
-            summaries
-                .into_iter()
-                .filter_map(|s| {
-                    let raw = b.load_raw_bytes_for_thread(&s.thread_id)?;
-                    Some(MboxMessage {
-                        envelope_sender: "me@ecclesiamail.local".to_owned(),
-                        envelope_date: "Tue Dec 22 09:42:00 2026".to_owned(),
-                        raw_rfc5322: raw,
-                    })
-                })
-                .collect()
+            let mut out = Vec::new();
+            let mut seen_mids: BTreeSet<MessageId> = BTreeSet::new();
+            for acct in b.pool.list_accounts().unwrap_or_default() {
+                let mut offset = 0usize;
+                loop {
+                    let summaries = b
+                        .pool
+                        .list_threads_virtualized(&ThreadListQuery {
+                            account_id: acct.id.clone(),
+                            mailbox_id: None,
+                            stream_category: None,
+                            limit: 500,
+                            offset,
+                        })
+                        .unwrap_or_default();
+                    let batch_len = summaries.len();
+                    if batch_len == 0 {
+                        break;
+                    }
+                    for s in summaries {
+                        for msg in b.pool.get_thread_messages(&s.thread_id).unwrap_or_default() {
+                            if !seen_mids.insert(msg.id.clone()) {
+                                continue;
+                            }
+                            let Some(raw) = b.load_raw_bytes_for_message(&msg) else {
+                                continue;
+                            };
+                            let sender: String = msg
+                                .from
+                                .address
+                                .chars()
+                                .filter(|c| !c.is_whitespace() && !c.is_control())
+                                .collect();
+                            let envelope_sender = if sender.is_empty() {
+                                "MAILER-DAEMON".to_owned()
+                            } else {
+                                sender
+                            };
+                            let envelope_date = Utc
+                                .timestamp_millis_opt(msg.date_ms)
+                                .single()
+                                .unwrap_or_else(Utc::now)
+                                .format("%a %b %e %H:%M:%S %Y")
+                                .to_string();
+                            out.push(MboxMessage {
+                                envelope_sender,
+                                envelope_date,
+                                raw_rfc5322: raw,
+                            });
+                        }
+                    }
+                    if batch_len < 500 {
+                        break;
+                    }
+                    offset += batch_len;
+                }
+            }
+            out
         });
         let count = messages.len();
+        export_mbox(export_path, &messages).map_err(|e| e.to_string())?;
+        let summary = t!("settings.portability_ready", count = count.to_string());
+        self.last_export_summary.set(Some(summary.into()));
+        self.cues.play(CueKind::Commit);
+        Ok(count)
+    }
+
+    /// Exports ALL stored vault raw RFC 5322 messages into lossless RFC 4155 `.mbox` format at
+    /// the default vault export path (used by CLI/headless callers; Settings uses Save As dialog).
+    pub fn export_vault_mbox(&self) -> usize {
         let export_path = self.backend.with(|opt| {
             opt.as_ref()
                 .map(|b| b.vault_dir.join("export.mbox"))
                 .unwrap_or_else(|| std::env::temp_dir().join("ecclesiamail-export.mbox"))
         });
-        if export_mbox(&export_path, &messages).is_ok() {
-            let summary = t!("settings.portability_ready", count = count.to_string());
-            self.last_export_summary.set(Some(summary.into()));
-        }
-        count
+        self.export_vault_mbox_to_path(&export_path).unwrap_or(0)
     }
 
     /// Imports one raw `.eml` message into [`VaultPool`], [`BlobStore`], and [`DualTierSearch`].
@@ -7726,14 +8729,10 @@ impl AppStore {
                     flags.insert(MessageFlags::HAS_ATTACHMENTS);
                 }
 
-                let snippet: String = rendered
-                    .mime
-                    .text_plain
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .take(160)
-                    .collect();
+                let snippet = build_message_snippet(
+                    rendered.mime.text_plain.as_deref(),
+                    rendered.mime.text_html.as_deref(),
+                );
 
                 let sender_decision = b
                     .pool
@@ -8204,6 +9203,8 @@ impl AppStore {
                 Some(owning_account_id),
                 None,
                 false,
+                Some(trimmed.to_owned()),
+                None,
             );
             return;
         }
@@ -11208,6 +12209,21 @@ fn load_pending_outbox_from_pool(pool: &VaultPool) -> Vec<PendingOutboxItem> {
                 } else {
                     OutboxStatus::WaitingToSend
                 };
+                let restored_atts: Vec<DraftAttachment> = env
+                    .attachments
+                    .into_iter()
+                    .filter_map(|a| {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(&a.bytes_b64)
+                            .ok()?;
+                        Some(DraftAttachment {
+                            filename: a.filename,
+                            content_type: a.content_type,
+                            bytes,
+                        })
+                    })
+                    .collect();
+                let body_plain_raw = env.body_plain_raw.unwrap_or_else(|| env.body.clone());
                 PendingOutboxItem {
                     outbox_id: SharedString::from(m.id.as_str().to_owned()),
                     mutation_id: m.id,
@@ -11218,11 +12234,18 @@ fn load_pending_outbox_from_pool(pool: &VaultPool) -> Vec<PendingOutboxItem> {
                     bcc: env.bcc.into(),
                     subject: env.subject.into(),
                     body: env.body.into(),
+                    body_plain_raw: body_plain_raw.into(),
+                    body_html_raw: env.body_html_raw.map(Into::into),
+                    in_reply_to: env.in_reply_to,
+                    references: env.references,
+                    attachments: restored_atts,
                     raw_rfc5322: raw_bytes,
                     remaining_secs: 0,
                     scheduled_label: env.scheduled_label.map(Into::into),
                     scheduled_at_ms: env.scheduled_at_ms,
                     status,
+                    retry_attempts: env.retry_attempts,
+                    next_retry_at_ms: env.next_retry_at_ms,
                     created_at_ms: m.created_at_ms,
                 }
             } else {
@@ -11253,11 +12276,18 @@ fn load_pending_outbox_from_pool(pool: &VaultPool) -> Vec<PendingOutboxItem> {
                     bcc: SharedString::default(),
                     subject: subject.into(),
                     body: SharedString::default(),
+                    body_plain_raw: SharedString::default(),
+                    body_html_raw: None,
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    attachments: Vec::new(),
                     raw_rfc5322: m.payload,
                     remaining_secs: 0,
                     scheduled_label: None,
                     scheduled_at_ms: None,
                     status: OutboxStatus::WaitingToSend,
+                    retry_attempts: 0,
+                    next_retry_at_ms: None,
                     created_at_ms: m.created_at_ms,
                 }
             }
@@ -11630,6 +12660,143 @@ fn fetch_remote_images_via_ohttp(
             }
             Err(e) => {
                 last_err = Some(e.to_string());
+            }
+        }
+    }
+
+    if loaded.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    Ok(loaded)
+}
+
+/// Builds a readable single-line message preview snippet by preferring `text_plain`, falling back
+/// to cleaned `text_html` when a message is HTML-only, and collapsing consecutive newlines and
+/// whitespace so greetings like `"Hi,\n\n..."` never truncate the entire preview.
+#[must_use]
+pub fn build_message_snippet(text_plain: Option<&str>, text_html: Option<&str>) -> String {
+    let raw = match text_plain.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(plain) => plain.to_owned(),
+        None => text_html.map(html_to_clean_plain_text).unwrap_or_default(),
+    };
+    let mut out = String::with_capacity(160);
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= 160 {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Fetches remote email images directly over HTTPS when no OHTTP relay is configured, strictly
+/// enforcing `https://`, blocking SSRF into private/loopback/link-local addresses, capping image
+/// downloads at 10 MiB, and stripping all EXIF/metadata via [`sanitize_image_bytes`].
+fn fetch_remote_images_direct_https(
+    urls: &[String],
+) -> Result<Vec<(String, TranscodedImage)>, String> {
+    use std::net::ToSocketAddrs as _;
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(2)
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut loaded = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    for raw_url in urls {
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            last_err = Some("Invalid image URL.".to_owned());
+            continue;
+        };
+        if parsed.scheme() != "https" {
+            last_err = Some("Blocked non-HTTPS remote image.".to_owned());
+            continue;
+        }
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+            Ok(iter) => iter.collect(),
+            Err(e) => {
+                last_err = Some(format!("Could not resolve image host {host}: {e}"));
+                continue;
+            }
+        };
+        if addrs.is_empty() || addrs.iter().any(|a| is_disallowed_ssrf_ip(a.ip())) {
+            last_err = Some(format!(
+                "Blocked direct fetch to private or local address ({host})."
+            ));
+            continue;
+        }
+        match agent
+            .get(raw_url)
+            .header("Accept", "image/*")
+            .header("Referer", "")
+            .call()
+        {
+            Ok(mut resp) if (200..=299).contains(&resp.status().as_u16()) => {
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                match resp
+                    .body_mut()
+                    .with_config()
+                    .limit(10 * 1024 * 1024)
+                    .read_to_vec()
+                {
+                    Ok(bytes) => match sanitize_image_bytes(&bytes, content_type.as_deref()) {
+                        Ok(transcoded) => loaded.push((raw_url.clone(), transcoded)),
+                        Err(e) => last_err = Some(e.to_string()),
+                    },
+                    Err(e) => last_err = Some(format!("Could not download image: {e}")),
+                }
+            }
+            Ok(resp) => {
+                last_err = Some(format!("Remote image returned HTTP {}", resp.status()));
+            }
+            Err(e) => {
+                last_err = Some(format!("Could not load image: {e}"));
             }
         }
     }

@@ -13,7 +13,9 @@ use nsh_core::prelude::*;
 
 use crate::state::AppStore;
 use crate::theme::{destructive_foreground, warning};
-use crate::ui::{BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button};
+use crate::ui::{
+    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button, ui_tooltip,
+};
 
 use super::url_hover::homograph_plain_explanation;
 
@@ -178,14 +180,28 @@ pub fn shield_banner_view(
                         .min_w(px(0.0))
                         .gap_1p5()
                         .children((pending_images > 0 && !blind_loaded).then(move || {
-                            ui_button(
-                                move || SharedString::from(t!("shield.load_images_blind")),
+                            let use_ohttp = store.has_ohttp_relay();
+                            let btn = ui_button(
+                                move || {
+                                    SharedString::from(if store.has_ohttp_relay() {
+                                        t!("shield.load_images_blind")
+                                    } else {
+                                        t!("shield.load_images_direct")
+                                    })
+                                },
                                 ButtonVariant::Outline,
                                 ControlSize::Md,
-                                Some(UiIcon::Lock),
+                                Some(if use_ohttp { UiIcon::Lock } else { UiIcon::Eye }),
                                 move || store.load_blind_images_for_thread(tid_images.clone()),
                             )
-                            .test_id("ohttp-load-images-btn")
+                            .test_id("ohttp-load-images-btn");
+                            if use_ohttp {
+                                btn
+                            } else {
+                                btn.tooltip(ui_tooltip(move || {
+                                    SharedString::from(t!("shield.load_images_direct_warning"))
+                                }))
+                            }
                         }))
                         .children((pending_images > 0 && blind_loaded).then(|| {
                             ui_badge(

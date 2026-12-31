@@ -34,7 +34,8 @@ use ecclesiamail_protocols::proton::{
     ProtonAuthClient, ProtonDirectAdapter, ProtonDirectConfig, ProtonError, ProtonSession,
 };
 use ecclesiamail_protocols::{
-    EmailProvider, FlagSet, MessageFlag, OutboundMessage, ProtocolError, SendReceipt, SyncCursor,
+    EmailProvider, FlagChange, FlagSet, MessageFlag, OutboundMessage, ProtocolError, SendReceipt,
+    SyncCursor,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -42,7 +43,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::oauth_flow::{OAuthProviderPreset, OAuthTokenSet, refresh_oauth2_access_token};
 use crate::sync_worker::{
     PersistedSyncCursors, RemoteSyncMutation, prioritize_remote_mailboxes,
-    push_mutation_to_provider, watch_provider_push,
+    push_mutation_to_provider, resolve_remote_mailbox_for_role, watch_provider_push,
 };
 
 /// Default maximum messages fetched per mailbox on an interactive sync pass.
@@ -704,6 +705,12 @@ pub struct SyncAccountOutcome {
     /// `(remote_mailbox_id, remote_id)` pairs that were successfully fetched in this pass so
     /// partial multi-pass catch-ups never re-download or skip messages.
     pub fetched_remote_ids: Vec<(String, String)>,
+    /// Remote server flag changes (`(remote_mailbox_id, FlagChange)`) received via delta sync
+    /// for bidirectional reconciliation into the local vault.
+    pub flag_changes: Vec<(String, FlagChange)>,
+    /// Remote server message removals (`(remote_mailbox_id, remote_id)`) received via delta sync
+    /// (QRESYNC `VANISHED`, JMAP `destroyed`, Gmail `messagesDeleted`) to unlink locally.
+    pub vanished_ids: Vec<(String, String)>,
     /// Custom remote folder names discovered on the mail server.
     pub discovered_folders: Vec<String>,
     /// Refreshed Proton session tokens to persist when SRP login or refresh ran.
@@ -757,20 +764,40 @@ pub fn plain_protocol_error(err: &ProtocolError) -> String {
 fn plain_proton_error(err: &ProtonError) -> String {
     match err {
         ProtonError::EntitlementRequired { required_plan, .. } => {
-            format!("Proton Mail direct sign-in requires a paid Proton plan ({required_plan}).")
+            format!(
+                "Proton Mail direct sign-in requires a paid Proton plan ({required_plan}). If you use Proton Mail Bridge on this computer, edit the account and switch to Proton Mail Bridge (127.0.0.1:1143)."
+            )
         }
         ProtonError::HumanVerificationRequired {
             verification_url, ..
         } => format!(
-            "Proton asked for human verification. Complete verification at {verification_url} and try again."
+            "Proton asked for human verification. Complete verification at {verification_url} or switch to Proton Mail Bridge (127.0.0.1:1143)."
         ),
         ProtonError::TwoFactorRequired => {
-            "Proton Mail two-factor authentication (2FA) is required for this account.".to_owned()
+            "Proton Mail two-factor authentication (2FA) is required. Enter your 6-digit authenticator code and try again."
+                .to_owned()
         }
-        ProtonError::AuthenticationFailed(_) | ProtonError::ServerProofMismatch => {
-            "Proton Mail sign-in was refused. Check your address and password.".to_owned()
+        ProtonError::KeyringLocked(detail) => format!(
+            "Proton direct mailbox decryption key is locked ({detail}). Switch this account to Proton Mail Bridge (127.0.0.1:1143) for full decrypted IMAP/SMTP mail."
+        ),
+        ProtonError::AuthenticationFailed(detail) | ProtonError::ServerProofMismatch => {
+            let suffix = if matches!(err, ProtonError::AuthenticationFailed(d) if !d.trim().is_empty())
+            {
+                if let ProtonError::AuthenticationFailed(d) = err {
+                    format!(" ({d})")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                "Proton Mail direct sign-in was refused{suffix}. Check your password/2FA code, or switch this account to Proton Mail Bridge (127.0.0.1:1143) with your Bridge password."
+            )
         }
-        other => other.to_string(),
+        other => format!(
+            "{other}. Tip: For full Proton Mail desktop sync, edit this account and select Proton Mail Bridge (127.0.0.1:1143)."
+        ),
     }
 }
 
@@ -843,6 +870,8 @@ struct ProviderSyncBatch {
     updated_cursors: Vec<SyncCursor>,
     completed_mailboxes: Vec<String>,
     fetched_remote_ids: Vec<(String, String)>,
+    flag_changes: Vec<(String, FlagChange)>,
+    vanished_ids: Vec<(String, String)>,
     discovered_folders: Vec<String>,
 }
 
@@ -875,6 +904,8 @@ async fn sync_via_provider(
     let mut updated_cursors = Vec::new();
     let mut completed_mailboxes = Vec::new();
     let mut fetched_remote_ids = Vec::new();
+    let mut flag_changes = Vec::new();
+    let mut vanished_ids = Vec::new();
     for (mb_id, role, custom_folder_name) in targets {
         if fetched.len() >= max_messages {
             break;
@@ -890,6 +921,13 @@ async fn sync_via_provider(
                 continue;
             }
         };
+
+        for change in delta.flag_changes {
+            flag_changes.push((mb_id.clone(), change));
+        }
+        for gone in delta.vanished_ids {
+            vanished_ids.push((mb_id.clone(), gone));
+        }
 
         // Exclude items already downloaded during an earlier partial pass and sort newest-first
         // (highest server UID / most recent date first) so the latest mail always arrives first.
@@ -945,6 +983,8 @@ async fn sync_via_provider(
         updated_cursors,
         completed_mailboxes,
         fetched_remote_ids,
+        flag_changes,
+        vanished_ids,
         discovered_folders,
     })
 }
@@ -1191,6 +1231,8 @@ pub async fn sync_account_live(
             updated_cursors: Vec::new(),
             completed_mailboxes: Vec::new(),
             fetched_remote_ids: Vec::new(),
+            flag_changes: Vec::new(),
+            vanished_ids: Vec::new(),
             discovered_folders: Vec::new(),
         },
         ProviderKind::Imap => {
@@ -1343,6 +1385,8 @@ pub async fn sync_account_live(
         updated_cursors: batch.updated_cursors,
         completed_mailboxes: batch.completed_mailboxes,
         fetched_remote_ids: batch.fetched_remote_ids,
+        flag_changes: batch.flag_changes,
+        vanished_ids: batch.vanished_ids,
         discovered_folders: batch.discovered_folders,
         updated_proton_session,
         updated_oauth_tokens,
@@ -1516,7 +1560,29 @@ pub async fn watch_account_push_live(
     }
 }
 
+async fn append_sent_copy_via_imap_best_effort(
+    profile: &AccountConnectionProfile,
+    raw_rfc5322: &[u8],
+) {
+    let Ok(adapter) = build_imap_adapter(profile) else {
+        return;
+    };
+    let Ok(mailboxes) = adapter.list_mailboxes().await else {
+        return;
+    };
+    let sent_id = resolve_remote_mailbox_for_role(&mailboxes, MailboxRole::Sent)
+        .unwrap_or_else(|| "Sent".to_owned());
+    let mut flags = FlagSet::new();
+    flags.standard.insert(MessageFlag::Seen);
+    if let Err(err) = adapter.append_message(&sent_id, raw_rfc5322, &flags).await {
+        log::warn!("best-effort IMAP APPEND to remote Sent ({sent_id}) failed: {err}");
+    }
+}
+
 /// Dispatches an outbound RFC 5322 message over the account's live mail transport.
+///
+/// For standard IMAP/SMTP accounts, also performs a best-effort `IMAP APPEND` into the server's
+/// `Sent` folder after ESMTP acceptance so sent mail stays synchronized across devices.
 ///
 /// # Errors
 /// Returns a plain-language error string if submission fails or credentials are missing.
@@ -1529,7 +1595,14 @@ pub async fn send_message_live(
     let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
     let profile = &effective_profile;
     match account.provider {
-        ProviderKind::Imap | ProviderKind::Pop3 => send_esmtp_for_profile(profile, outbound).await,
+        ProviderKind::Imap => {
+            let receipt = send_esmtp_for_profile(profile, outbound).await?;
+            if outbound.save_to_sent_mailbox.is_some() {
+                append_sent_copy_via_imap_best_effort(profile, &outbound.raw_rfc5322).await;
+            }
+            Ok(receipt)
+        }
+        ProviderKind::Pop3 => send_esmtp_for_profile(profile, outbound).await,
         ProviderKind::Jmap => {
             let session_url = profile
                 .jmap_session_url
@@ -1549,6 +1622,7 @@ pub async fn send_message_live(
                     smtp_profile.smtp_port = Some(465);
                     smtp_profile.smtp_tls = Some(TlsMode::ImplicitTls);
                 }
+                // Gmail SMTP automatically stores a copy in [Gmail]/Sent Mail; no duplicate APPEND.
                 send_esmtp_for_profile(&smtp_profile, outbound).await
             } else {
                 if profile.secret.is_empty() {
@@ -1571,7 +1645,11 @@ pub async fn send_message_live(
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
             if !profile.use_xoauth2 && profile.smtp_host.is_some() {
-                send_esmtp_for_profile(profile, outbound).await
+                let receipt = send_esmtp_for_profile(profile, outbound).await?;
+                if outbound.save_to_sent_mailbox.is_some() && profile.inbound_host.is_some() {
+                    append_sent_copy_via_imap_best_effort(profile, &outbound.raw_rfc5322).await;
+                }
+                Ok(receipt)
             } else {
                 if profile.secret.is_empty() {
                     return Err(
@@ -1597,6 +1675,7 @@ pub async fn send_message_live(
         }
         ProviderKind::ProtonDirect => {
             if profile.bridge_mode == BridgeTransportMode::ProtonBridge {
+                // Proton Mail Bridge automatically records sent mail in Sent over SMTP.
                 send_esmtp_for_profile(profile, outbound).await
             } else {
                 let (session, _) = resolve_proton_session(profile).await?;
@@ -1620,7 +1699,13 @@ pub async fn send_message_live(
                     .await
                     .map_err(|e| plain_protocol_error(&e))
             }
-            BridgeTransportMode::AsterBridgeImap => send_esmtp_for_profile(profile, outbound).await,
+            BridgeTransportMode::AsterBridgeImap => {
+                let receipt = send_esmtp_for_profile(profile, outbound).await?;
+                if outbound.save_to_sent_mailbox.is_some() {
+                    append_sent_copy_via_imap_best_effort(profile, &outbound.raw_rfc5322).await;
+                }
+                Ok(receipt)
+            }
             BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
                 let adapter = build_aster_direct_adapter(profile)?;
                 adapter

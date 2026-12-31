@@ -250,7 +250,8 @@ fn AuditBatch1Probe() -> impl IntoElement {
             .contains("-----BEGIN ECCLESIAMAIL PROTECTED MESSAGE-----")
     );
 
-    // 2. Audit #4: Quick inline reply must NEVER touch open composer draft_* signals or leak draft_html.
+    // 2. Audit #4 & #40: Adding a real external account clears sample demo threads, and quick
+    // inline reply must NEVER touch open composer draft_* signals or leak draft_html.
     let profile = ecclesiamail_app::mail_sync::AccountConnectionProfile::build(
         "alice@example.org",
         ecclesiamail_core::ProviderKind::Imap,
@@ -259,14 +260,28 @@ fn AuditBatch1Probe() -> impl IntoElement {
         &ecclesiamail_app::mail_sync::ManualServerOverrides::default(),
     );
     store.add_account_with_profile("alice@example.org", "Alice", &profile);
+    assert!(
+        store.welcome_dismissed.get_untracked(),
+        "connecting a real external account must dismiss sample demo data"
+    );
+    assert!(
+        !store.threads.with_untracked(|rows| rows
+            .iter()
+            .any(|r| r.thread_id.as_str() == "thread-welcome")),
+        "demo sample threads must be cleaned when a real external account is added"
+    );
+    let real_tid = store.ingest_live_top_message(
+        "Bob",
+        "Project sync",
+        "Let us review the milestone tomorrow morning.",
+    );
     store.draft_to.set("ceo@secret-corp.example".to_owned());
     store.draft_subject.set("Board Memo".to_owned());
     store.draft_body.set("CONFIDENTIAL-BOARD-DRAFT".to_owned());
     store
         .draft_html
         .set("<p>CONFIDENTIAL-HTML-DRAFT</p>".to_owned());
-    let welcome = ecclesiamail_core::ThreadId::new("thread-welcome");
-    store.select_thread(welcome);
+    store.select_thread(real_tid);
     store.send_inline_reply("Thanks, sounds great!");
     assert_eq!(
         store.draft_to.get_untracked(),
@@ -292,7 +307,105 @@ fn AuditBatch1Probe() -> impl IntoElement {
         "quick reply wire bytes must never contain open composer draft text or HTML"
     );
 
-    // 3. Single-click Light/Dark appearance toggle flips polarity immediately.
+    // 3. Editable custom account name (rename_account) + in-place update without duplicates.
+    let alice_id = store
+        .accounts
+        .with_untracked(|accs| {
+            accs.iter()
+                .find(|a| a.email == "alice@example.org")
+                .map(|a| a.id.clone())
+        })
+        .expect("alice account present");
+    store.rename_account(&alice_id, "Work Mail");
+    let renamed = store.accounts.with_untracked(|accs| {
+        accs.iter()
+            .find(|a| a.id == alice_id)
+            .map(|a| a.display_name.clone())
+    });
+    assert_eq!(renamed.as_deref(), Some("Work Mail"));
+    let count_before_update = store.accounts.with_untracked(Vec::len);
+    let blank_pw_profile = ecclesiamail_app::mail_sync::AccountConnectionProfile::build(
+        "alice@example.org",
+        ecclesiamail_core::ProviderKind::Imap,
+        None,
+        "",
+        &ecclesiamail_app::mail_sync::ManualServerOverrides::default(),
+    );
+    store.update_account_with_profile(
+        &alice_id,
+        "alice@example.org",
+        "Work IMAP",
+        &blank_pw_profile,
+    );
+    assert_eq!(
+        store.accounts.with_untracked(Vec::len),
+        count_before_update,
+        "editing an existing account must never duplicate account rows"
+    );
+    let (_, loaded_prof) = store
+        .load_account_connection_profile(&alice_id)
+        .expect("load updated account");
+    assert_eq!(
+        loaded_prof.secret, "app-pass-1234",
+        "updating account metadata with blank password must preserve sealed password"
+    );
+
+    // 4. Audit #38: Clean HTML-fallback snippets collapse newlines & strip tags.
+    let html_snip = ecclesiamail_app::state::build_message_snippet(
+        None,
+        Some("<html><body><p>Hi,</p><p>Your invoice <b>#42</b> is ready.</p></body></html>"),
+    );
+    assert!(
+        html_snip.contains("Hi,") && html_snip.contains("#42"),
+        "HTML-only snippet must extract readable collapsed text: got {html_snip}"
+    );
+    assert!(
+        !html_snip.contains('\n'),
+        "snippet must collapse newlines into spaces"
+    );
+
+    // 5. Audit #34: Global vault search finds archived messages outside active Inbox.
+    let archived_tid = store.ingest_live_top_message(
+        "Finance",
+        "UniqueArchiveMarker9912",
+        "Quarterly tax filing confirmation.",
+    );
+    store.select_thread(archived_tid.clone());
+    store.move_selected_thread(ecclesiamail_core::MailboxRole::Archive);
+    assert!(
+        !store
+            .threads
+            .with_untracked(|rows| rows.iter().any(|r| r.thread_id == archived_tid)),
+        "archived message leaves Inbox"
+    );
+    store.search_query.set("UniqueArchiveMarker9912".to_owned());
+    store.reload_threads();
+    assert!(
+        store
+            .threads
+            .with_untracked(|rows| rows.iter().any(|r| r.thread_id == archived_tid)),
+        "vault search must find messages across Archive and all mailboxes"
+    );
+    store.search_query.set(String::new());
+    store.reload_threads();
+
+    // 6. Audit #16: Lossless MBOX export includes real sender & all vault messages.
+    let mbox_tmp = std::env::temp_dir().join(format!(
+        "ecclesiamail-audit-export-{}.mbox",
+        std::process::id()
+    ));
+    let exported_count = store
+        .export_vault_mbox_to_path(&mbox_tmp)
+        .expect("export mbox");
+    assert!(exported_count >= 2, "must export multiple real messages");
+    let mbox_text = std::fs::read_to_string(&mbox_tmp).expect("read exported mbox");
+    let _ = std::fs::remove_file(&mbox_tmp);
+    assert!(
+        !mbox_text.contains("Tue Dec 22 09:42:00 2026"),
+        "exported MBOX must use real message timestamps instead of a hardcoded date"
+    );
+
+    // 7. Single-click Light/Dark appearance toggle flips polarity immediately.
     let initial_dark = store.is_dark_mode();
     store.toggle_light_dark();
     let after_first = store.is_dark_mode();

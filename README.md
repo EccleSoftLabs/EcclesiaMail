@@ -5,17 +5,17 @@ A fast, sovereign, local-first native email, calendar, and contacts workspace wr
 ## Highlights
 
 - **Pure-Rust native interface:** Built on [Native Shell (NSH)](https://nsh.dev) native OS views (Win32 + Direct2D on Windows, AppKit on macOS, GTK 4 on Linux) with zero embedded WebViews and zero JavaScript UI runtime.
-- **Sovereign local-first vault:** Hardware-enclave-sealed keys, encrypted local SQLite storage with multi-label deduplication, AES-256-CTR encrypted Tantivy full-text search, and XChaCha20-Poly1305 attachment/image blob storage.
-- **Zero-tracking email rendering:** Pure-Rust HTML5 and CSS sanitization, Oblivious HTTP (RFC 9458) blind image retrieval with randomized background pre-caching, memory-safe pixel transcoding, perceptual OKLab dark mode with QR/barcode protection, and an Editorial Reader mode.
-- **Universal provider compatibility:** Automatic 5-tier account discovery supporting JMAP, IMAP4rev2 (IDLE, CONDSTORE/QRESYNC), Gmail REST, Microsoft Graph, Exchange EWS/EAS, POP3, CalDAV, CardDAV, and direct zero-knowledge mail protocols, plus optional signed out-of-process `.expack` transport and model packs.
-- **Studio workspace design:** 16 calibrated OKLCH themes tested automatically for WCAG contrast, keyboard-first Rapid Triage, Stream Tabs, Sender Gate, `Cmd+K` / `Ctrl+K` command palette, full English and RTL Arabic localization, and lossless `.mbox` / `.eml` portability.
+- **Sovereign local-first vault:** OS-protected key storage (Windows DPAPI, macOS Keychain, Linux Secret Service) with Recovery Key wrap, encrypted local SQLite storage with multi-label deduplication, AES-256-CTR encrypted Tantivy full-text search, and XChaCha20-Poly1305 attachment/image blob storage.
+- **Zero-tracking email rendering:** Pure-Rust HTML5 and CSS sanitization, on-demand Oblivious HTTP (RFC 9458) blind image retrieval (plus optional direct HTTPS loading with metadata stripping), memory-safe pixel transcoding, perceptual OKLab dark mode with QR/barcode protection, and an Editorial Reader mode.
+- **Universal provider compatibility:** Automatic 5-tier account discovery supporting JMAP, IMAP4rev2 (IDLE, CONDSTORE/QRESYNC), Gmail REST, Microsoft Graph, Exchange EWS/EAS, POP3, CalDAV, CardDAV, and localhost Proton Mail Bridge / Aster Bridge plus experimental direct protocol connectors, alongside signed out-of-process `.expack` packs.
+- **Studio workspace design:** 17 calibrated OKLCH themes tested automatically for WCAG contrast, keyboard-first Rapid Triage, Stream Tabs, Sender Gate, `Cmd+K` / `Ctrl+K` command palette, full English and RTL Arabic localization, and lossless `.mbox` / `.eml` portability.
 
 ## Repository Layout
 
 ```text
 EcclesiaMail/
 ├── .cargo/                 # Workspace cargo aliases (`cargo xtask`)
-├── app/                    # NSH manifest, EN/AR locales, and 16 OKLCH themes
+├── app/                    # NSH manifest, EN/AR locales, and 17 OKLCH themes
 ├── crates/                 # Flat single-purpose Rust workspace crates
 │   ├── ai/                 # Consent-gated local classifiers and optional AI adapters
 │   ├── app/                # Pure-Rust NSH desktop and mobile shell (`ecclesiamail`)

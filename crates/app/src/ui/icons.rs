@@ -18,8 +18,7 @@ use crate::state::AppStore;
 /// Calibrated Light/Dark semantic color for user-selectable [`SidebarColor`] swatches (used by
 /// custom folders, labels, and colored sidebar section `+` / sort buttons).
 ///
-/// Light Mode uses deeper, richer ink lightness so icon edges remain crisp and clearly legible on
-/// bright white and off-white surfaces.
+/// Light Mode uses balanced `0.42` lightness so icon edges remain crisp without looking heavy.
 #[must_use]
 pub fn sidebar_color_adaptive(c: SidebarColor) -> AdaptiveColor {
     let pair = |h_deg: f32, s_light: f32, l_light: f32, s_dark: f32, l_dark: f32| {
@@ -27,20 +26,19 @@ pub fn sidebar_color_adaptive(c: SidebarColor) -> AdaptiveColor {
         AdaptiveColor::new(hsla(h, s_light, l_light, 1.0), hsla(h, s_dark, l_dark, 1.0))
     };
     match c {
-        SidebarColor::Blue => pair(212.0, 0.94, 0.36, 0.90, 0.64),
-        SidebarColor::Emerald => pair(152.0, 0.80, 0.29, 0.72, 0.56),
-        SidebarColor::Amber => pair(34.0, 0.95, 0.35, 0.92, 0.62),
-        SidebarColor::Crimson => pair(354.0, 0.88, 0.39, 0.82, 0.66),
-        SidebarColor::Violet => pair(262.0, 0.84, 0.40, 0.80, 0.70),
-        SidebarColor::Cyan => pair(188.0, 0.84, 0.30, 0.76, 0.58),
-        SidebarColor::Rose => pair(330.0, 0.84, 0.38, 0.78, 0.66),
-        SidebarColor::Slate => pair(220.0, 0.34, 0.33, 0.24, 0.66),
+        SidebarColor::Blue => pair(212.0, 0.90, 0.42, 0.90, 0.64),
+        SidebarColor::Emerald => pair(152.0, 0.74, 0.38, 0.72, 0.56),
+        SidebarColor::Amber => pair(35.0, 0.92, 0.42, 0.92, 0.62),
+        SidebarColor::Crimson => pair(354.0, 0.84, 0.44, 0.82, 0.66),
+        SidebarColor::Violet => pair(262.0, 0.80, 0.46, 0.80, 0.70),
+        SidebarColor::Cyan => pair(188.0, 0.78, 0.38, 0.76, 0.58),
+        SidebarColor::Rose => pair(330.0, 0.80, 0.44, 0.78, 0.66),
+        SidebarColor::Slate => pair(220.0, 0.28, 0.42, 0.24, 0.66),
     }
 }
 
 /// Vibrant semantic category color for each [`UiIcon`] when **Colored icons** is enabled,
-/// calibrated per Light & Dark surface polarity for strong edge visibility on light backgrounds
-/// and balanced luminosity on dark surfaces.
+/// calibrated around `L = 0.42` in Light Mode for clean edge visibility without heavy rims.
 #[must_use]
 pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
     let pair = |h_deg: f32, s_light: f32, l_light: f32, s_dark: f32, l_dark: f32| {
@@ -48,14 +46,14 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         AdaptiveColor::new(hsla(h, s_light, l_light, 1.0), hsla(h, s_dark, l_dark, 1.0))
     };
     match kind {
-        // Primary mail & layout: deep crisp Azure Blue
+        // Primary mail & layout: crisp Azure Blue
         UiIcon::Inbox
         | UiIcon::Mail
         | UiIcon::Layers
         | UiIcon::Columns
         | UiIcon::PanelBottom
-        | UiIcon::LayoutGrid => pair(212.0, 0.94, 0.36, 0.90, 0.64),
-        // Outbound, verified, security & protection: deep Emerald Green
+        | UiIcon::LayoutGrid => pair(212.0, 0.90, 0.42, 0.90, 0.64),
+        // Outbound, verified, security & protection: vivid Emerald Green
         UiIcon::Send
         | UiIcon::AtSign
         | UiIcon::Check
@@ -64,8 +62,8 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::Shield
         | UiIcon::UserCheck
         | UiIcon::Save
-        | UiIcon::Lock => pair(152.0, 0.80, 0.29, 0.72, 0.56),
-        // Drafts, favorites, daytime & schedule: rich burnished Amber Gold
+        | UiIcon::Lock => pair(152.0, 0.74, 0.38, 0.72, 0.56),
+        // Drafts, favorites, daytime & schedule: warm Amber Gold
         UiIcon::Star
         | UiIcon::StarFilled
         | UiIcon::Pin
@@ -75,28 +73,28 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::Compose
         | UiIcon::Sun
         | UiIcon::Clock
-        | UiIcon::Bell => pair(34.0, 0.95, 0.35, 0.92, 0.62),
-        // Calendar, AI, shortcuts & crypto keys: deep Royal Violet
+        | UiIcon::Bell => pair(35.0, 0.92, 0.42, 0.92, 0.62),
+        // Calendar, AI, shortcuts & crypto keys: vibrant Royal Violet
         UiIcon::Calendar | UiIcon::Sparkles | UiIcon::Command | UiIcon::Moon | UiIcon::Key => {
-            pair(262.0, 0.84, 0.40, 0.80, 0.70)
+            pair(262.0, 0.80, 0.46, 0.80, 0.70)
         }
-        // Folders, archive & package updates: deep Teal / Cyan
+        // Folders, archive & package updates: crisp Teal / Cyan
         UiIcon::Archive
         | UiIcon::Folder
         | UiIcon::FolderOpen
         | UiIcon::FolderPlus
         | UiIcon::Package
         | UiIcon::Download
-        | UiIcon::Upload => pair(188.0, 0.84, 0.30, 0.76, 0.58),
-        // Trash, spam, alerts & warnings: bold Crimson Red
+        | UiIcon::Upload => pair(188.0, 0.78, 0.38, 0.76, 0.58),
+        // Trash, spam, alerts & warnings: crisp Crimson Red
         UiIcon::Trash
         | UiIcon::AlertOctagon
         | UiIcon::AlertTriangle
         | UiIcon::ShieldAlert
         | UiIcon::UserX
         | UiIcon::WifiOff
-        | UiIcon::BellOff => pair(354.0, 0.88, 0.39, 0.82, 0.66),
-        // People, reading, attachments, info & links: rich Cobalt / Sky Blue
+        | UiIcon::BellOff => pair(354.0, 0.84, 0.44, 0.82, 0.66),
+        // People, reading, attachments, info & links: bright Cobalt / Sky Blue
         UiIcon::Users
         | UiIcon::BookOpen
         | UiIcon::Info
@@ -108,15 +106,15 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::Copy
         | UiIcon::Reply
         | UiIcon::ReplyAll
-        | UiIcon::Forward => pair(201.0, 0.90, 0.34, 0.86, 0.63),
-        // Rules, collaboration, newsletters & tags: rich Tangerine / Burnt Orange
+        | UiIcon::Forward => pair(201.0, 0.86, 0.41, 0.86, 0.63),
+        // Rules, collaboration, newsletters & tags: warm Tangerine / Burnt Orange
         UiIcon::Sliders
         | UiIcon::Filter
         | UiIcon::MessageSquare
         | UiIcon::Tag
         | UiIcon::MailOpen
-        | UiIcon::Undo => pair(20.0, 0.92, 0.38, 0.88, 0.64),
-        // System utilities, settings & navigation controls: deep Indigo-Slate
+        | UiIcon::Undo => pair(20.0, 0.88, 0.43, 0.88, 0.64),
+        // System utilities, settings & navigation controls: balanced Indigo-Slate
         UiIcon::Settings
         | UiIcon::Search
         | UiIcon::Refresh
@@ -138,7 +136,7 @@ pub fn semantic_icon_color(kind: UiIcon) -> AdaptiveColor {
         | UiIcon::ChevronRight
         | UiIcon::MoreHorizontal
         | UiIcon::ArrowLeft
-        | UiIcon::ArrowRight => pair(224.0, 0.52, 0.33, 0.44, 0.68),
+        | UiIcon::ArrowRight => pair(224.0, 0.46, 0.42, 0.44, 0.68),
     }
 }
 
@@ -909,9 +907,8 @@ impl UiIcon {
         }
     }
 
-    /// Returns the cached `ImageSrc` vector markup using `stroke="currentColor"` with thicker
-    /// strokes in Light Mode (`2.15 px`) so edges remain bold and easy to see against bright
-    /// backgrounds, and clean `1.75 px` strokes in Dark Mode.
+    /// Returns the cached `ImageSrc` vector markup using `stroke="currentColor"` with balanced
+    /// strokes (`1.75 px` in Light Mode and `1.65 px` in Dark Mode).
     #[must_use]
     pub fn svg_source_for_mode(self, light_mode: bool) -> ImageSrc {
         static CACHE_LIGHT: [OnceLock<ImageSrc>; UiIcon::COUNT] =
@@ -923,7 +920,7 @@ impl UiIcon {
             CACHE_LIGHT[slot]
                 .get_or_init(|| {
                     let markup = format!(
-                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
                         self.path_markup()
                     );
                     ImageSrc::svg_markup(&markup)
@@ -933,7 +930,7 @@ impl UiIcon {
             CACHE_DARK[slot]
                 .get_or_init(|| {
                     let markup = format!(
-                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
                         self.path_markup()
                     );
                     ImageSrc::svg_markup(&markup)
@@ -943,7 +940,7 @@ impl UiIcon {
     }
 
     /// Returns the cached `ImageSrc` vector markup using `stroke="currentColor"` (Light-calibrated
-    /// bold stroke by default).
+    /// stroke by default).
     #[must_use]
     pub fn svg_source(self) -> ImageSrc {
         self.svg_source_for_mode(true)
@@ -952,29 +949,45 @@ impl UiIcon {
 
 /// Computes the optically normalized icon size for `pack` and `kind`.
 ///
-/// Kubai Duotone wraps navigation arrows, disclosure chevrons, and compact `+`/`-`/sort badges
-/// inside circular frames on a `16 px` grid, making them read smaller than open glyphs at compact
-/// sizes. Scaling those glyphs by `+70%` (clamped at `26 px`) brings them into visual parity with
-/// surrounding sidebar and toolbar controls.
+/// Both **Kubai Duotone** and **Kubai Layered** wrap navigation arrows, disclosure chevrons,
+/// `Sort`, `+`, and `-` inside circular or squircle badges, making them read noticeably smaller
+/// than open-stroke glyphs at compact sizes. Normalizing BOTH badge packs consistently keeps
+/// icon proportions steady when switching between icon styles.
 #[must_use]
 fn effective_icon_size(pack: UiIconPack, kind: UiIcon, requested_pt: f32) -> f32 {
-    if pack == UiIconPack::KubaiDuotone
-        && requested_pt <= 18.5
-        && matches!(
-            kind,
-            UiIcon::ChevronDown
-                | UiIcon::ChevronUp
-                | UiIcon::ChevronRight
-                | UiIcon::ArrowLeft
-                | UiIcon::ArrowRight
-                | UiIcon::Sort
-                | UiIcon::Plus
-                | UiIcon::Minus
-        )
-    {
-        (requested_pt * 1.70).min(26.0)
-    } else {
-        requested_pt
+    let is_compact_nav_glyph = matches!(
+        kind,
+        UiIcon::ChevronDown
+            | UiIcon::ChevronUp
+            | UiIcon::ChevronRight
+            | UiIcon::ArrowLeft
+            | UiIcon::ArrowRight
+            | UiIcon::Sort
+            | UiIcon::Plus
+            | UiIcon::Minus
+    );
+    if !is_compact_nav_glyph {
+        return requested_pt;
+    }
+    match pack {
+        UiIconPack::KubaiDuotone | UiIconPack::KubaiLayered => {
+            if requested_pt <= 14.0 {
+                (requested_pt * 1.25).min(18.0)
+            } else if requested_pt <= 18.5 {
+                (requested_pt * 1.62).min(26.0)
+            } else {
+                requested_pt
+            }
+        }
+        UiIconPack::Classic | UiIconPack::KubaiLine => {
+            if requested_pt >= 22.0 {
+                // Open-stroke chevrons/plus without a surrounding circle read optically larger
+                // than circle-framed badges at identical pixel sizes.
+                (requested_pt * 0.84).max(18.0)
+            } else {
+                requested_pt
+            }
+        }
     }
 }
 
@@ -1007,6 +1020,8 @@ pub fn icon_in_pack_custom(
     fallback_tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> AnyElement {
     let size_pt = effective_icon_size(pack, kind, size_pt);
+    let store_opt = use_context::<AppStore>();
+    let is_light = move || store_opt.map_or_else(|| !dark(), |s| !s.is_dark_mode());
     let resolved = move || {
         if colored {
             custom_color()
@@ -1015,7 +1030,7 @@ pub fn icon_in_pack_custom(
         }
     };
     match pack {
-        UiIconPack::Classic => svg(move || kind.svg_source_for_mode(!dark()))
+        UiIconPack::Classic => svg(move || kind.svg_source_for_mode(is_light()))
             .w(px(size_pt))
             .h(px(size_pt))
             .flex_shrink(0.0)
@@ -1033,7 +1048,7 @@ pub fn icon_in_pack_custom(
             line_icon()
                 .icon(kind.kubai_line())
                 .size(size_pt)
-                .stroke_width(move || if !dark() { 2.3_f32 } else { 1.85_f32 })
+                .stroke_width(move || if is_light() { 1.80_f32 } else { 1.65_f32 })
                 .variant(variant)
                 .semantic_badge(true)
                 .color(move || Some(color(resolved())))
@@ -1044,12 +1059,12 @@ pub fn icon_in_pack_custom(
             .size(size_pt)
             .color(move || Some(color(resolved())))
             .light_color(move || {
-                if !dark() {
+                if is_light() {
                     let c = color(resolved());
                     Some(hsla(
                         c.h,
-                        (c.s * 0.90).min(1.0),
-                        (c.l + 0.34).min(0.80),
+                        (c.s * 0.88).min(1.0),
+                        (c.l + 0.30).min(0.82),
                         c.a,
                     ))
                 } else {
@@ -1197,6 +1212,21 @@ pub fn dynamic_icon(
         let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
         let colored = store.is_none_or(|s| s.colored_icons.get());
         icon_in_pack_styled(active, kind(), size_pt, colored, tint)
+    })
+}
+
+/// Renders a reactive vector icon whose [`UiIcon`] variant, size, active [`UiIconPack`], and
+/// `colored_icons` toggle all track signals cleanly.
+pub fn sized_dynamic_icon(
+    kind: impl Fn() -> UiIcon + 'static,
+    size_pt: impl Fn() -> f32 + Copy + 'static,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_context::<AppStore>();
+    dynamic(move || {
+        let active = store.map_or_else(UiIconPack::default, |s| s.ui_icon_pack.get());
+        let colored = store.is_none_or(|s| s.colored_icons.get());
+        icon_in_pack_styled(active, kind(), size_pt(), colored, tint)
     })
 }
 

@@ -1990,4 +1990,80 @@ async fn pkce_redaction_autodiscover_tier3_mobileconfig_and_gmail_jmap_fixes() {
         IdleEvent::Timeout
     );
     assert!(t_gm.elapsed() >= Duration::from_millis(20));
+
+    // Audit #9: Gmail initial sync (no state_token) and expired-history HTTP 404 fallback both
+    // recover via users.getProfile + users.messages.list instead of failing on startHistoryId=1.
+    let gmail_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gmail");
+    let gmail_port = gmail_listener.local_addr().expect("addr").port();
+    let gmail_base = format!("http://127.0.0.1:{gmail_port}/gmail/v1");
+    let gmail_srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut s, _)) = gmail_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.contains("/history?startHistoryId=expired-1") {
+                (
+                    "404 Not Found",
+                    r#"{"error":{"code":404,"message":"not found"}}"#,
+                )
+            } else if first_line.contains("/profile") {
+                (
+                    "200 OK",
+                    r#"{"emailAddress":"ada@gmail.com","historyId":"554433"}"#,
+                )
+            } else if first_line.contains("/messages?maxResults=50&labelIds=INBOX") {
+                (
+                    "200 OK",
+                    r#"{"messages":[{"id":"gm-101","threadId":"th-101"}]}"#,
+                )
+            } else if first_line.contains("/messages/gm-101?format=metadata") {
+                (
+                    "200 OK",
+                    r#"{"id":"gm-101","threadId":"th-101","labelIds":["INBOX","UNREAD"],"snippet":"Hello from Gmail","historyId":"554433","internalDate":"1734861720000","sizeEstimate":512,"payload":{"headers":[{"name":"Subject","value":"Initial Gmail Sync"},{"name":"From","value":"Alice <alice@example.com>"},{"name":"Message-ID","value":"<gm-101@gmail.com>"}]}}"#,
+                )
+            } else {
+                ("404 Not Found", r#"{"error":{"code":404}}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let gmail_live = GmailRestAdapter::new(GmailConfig {
+        api_base_url: gmail_base,
+        access_token: Zeroizing::new("tok".to_owned()),
+        user_id: "me".to_owned(),
+    })
+    .expect("gmail live");
+
+    let initial = gmail_live
+        .sync_delta(&SyncCursor {
+            mailbox_id: "INBOX".to_owned(),
+            state_token: None,
+            ..Default::default()
+        })
+        .await
+        .expect("initial gmail full sync");
+    assert_eq!(initial.upserted.len(), 1);
+    assert_eq!(initial.upserted[0].remote_id, "gm-101");
+    assert_eq!(initial.next_cursor.state_token.as_deref(), Some("554433"));
+
+    let recovered = gmail_live
+        .sync_delta(&SyncCursor {
+            mailbox_id: "INBOX".to_owned(),
+            state_token: Some("expired-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("404 history fallback to full sync");
+    assert_eq!(recovered.upserted.len(), 1);
+    assert_eq!(recovered.next_cursor.state_token.as_deref(), Some("554433"));
+    gmail_srv.abort();
 }

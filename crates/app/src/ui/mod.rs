@@ -21,14 +21,14 @@ pub use controls::{
     ui_input, ui_input_spellcheck, ui_kbd, ui_mini_theme_preview, ui_nav_icon_row, ui_nav_row,
     ui_nav_row_custom_icon, ui_progress, ui_section_header, ui_select, ui_separator, ui_spinner,
     ui_switch, ui_tab, ui_tabs, ui_textarea, ui_theme_chip, ui_theme_family_preview,
-    ui_tinted_icon_button, ui_unread_dot,
+    ui_tinted_icon_button, ui_tinted_icon_button_reactive, ui_unread_dot,
 };
 pub use feedback::{CueKind, StudioCues};
 pub use glass::{floating_popup_style, opaque_canvas, shell_rail_surface};
 pub use icons::{
     UiIcon, brand_mark, dynamic_icon, icon, icon_in_pack, icon_tinted, monochrome_icon,
-    semantic_icon_color, sidebar_color_adaptive, sized_icon, sized_icon_in_pack, sized_icon_tinted,
-    ui_inline_arrow, ui_step_tick,
+    semantic_icon_color, sidebar_color_adaptive, sized_dynamic_icon, sized_icon,
+    sized_icon_in_pack, sized_icon_tinted, ui_inline_arrow, ui_step_tick,
 };
 pub use list_dialog::{
     BACKDROP_TEST_ID, DIALOG_BODY_PAD_X, DIALOG_BODY_PAD_Y, DIALOG_CLOSE_DIAMETER,

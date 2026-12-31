@@ -208,23 +208,33 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 };
                                 let label_key = report.status.label_key();
                                 let proto_key = report.protocol.map(|p| p.label_key());
-                                meta_bar = meta_bar.child(
-                                    ui_badge(
-                                        move || {
-                                            let proto_suffix = proto_key
-                                                .map(|k| format!(" ({})", t!(k)))
-                                                .unwrap_or_default();
-                                            SharedString::from(format!(
-                                                "{}{}",
-                                                t!(label_key),
-                                                proto_suffix
-                                            ))
-                                        },
-                                        tone,
-                                        Some(UiIcon::Lock),
-                                    )
-                                    .test_id("viewport-crypto-badge"),
-                                );
+                                let detail_tip = report.detail.clone();
+                                let badge = ui_badge(
+                                    move || {
+                                        let proto_suffix = proto_key
+                                            .map(|k| format!(" ({})", t!(k)))
+                                            .unwrap_or_default();
+                                        SharedString::from(format!(
+                                            "{}{}",
+                                            t!(label_key),
+                                            proto_suffix
+                                        ))
+                                    },
+                                    tone,
+                                    Some(UiIcon::Lock),
+                                )
+                                .test_id("viewport-crypto-badge");
+                                if let Some(tip) = detail_tip {
+                                    meta_bar = meta_bar.child(
+                                        view()
+                                            .tooltip(ui_tooltip(move || {
+                                                SharedString::from(tip.clone())
+                                            }))
+                                            .child(badge),
+                                    );
+                                } else {
+                                    meta_bar = meta_bar.child(badge);
+                                }
                             }
                             if row_brand != ProviderBrand::LocalVault {
                                 meta_bar = meta_bar.child(

@@ -119,6 +119,29 @@ impl PersistedSyncCursors {
             .get(&Self::ref_key(account_id, canonical_msg_id))
     }
 
+    /// Reverse-looks up the local canonical `Message-ID` matching `(account_id, remote_mailbox_id,
+    /// remote_id)` so inbound server flag changes and `VANISHED` removals reconcile cleanly.
+    #[must_use]
+    pub fn find_canonical_by_remote_id(
+        &self,
+        account_id: &AccountId,
+        remote_mailbox_id: &str,
+        remote_id: &str,
+    ) -> Option<String> {
+        let prefix = format!("{}::", account_id.as_str());
+        self.remote_refs.iter().find_map(|(k, v)| {
+            let canonical = k.strip_prefix(&prefix)?;
+            if v.remote_id == remote_id
+                && (remote_mailbox_id.is_empty()
+                    || v.remote_mailbox_id.eq_ignore_ascii_case(remote_mailbox_id))
+            {
+                Some(canonical.to_owned())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Returns `true` if `remote_id` has already been fetched for `(account_id, remote_mailbox_id)`
     /// during an in-progress multi-pass sync catch-up.
     #[must_use]

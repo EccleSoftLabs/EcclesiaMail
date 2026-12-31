@@ -872,6 +872,33 @@ impl VaultPool {
         self.with_reader(|conn| load_message_by_id(conn, &self.vault_key, message_id))
     }
 
+    /// Resolves local [`MessageId`] rows matching `(account_id, canonical_msg_id)` (including
+    /// any hash-disambiguated duplicates) for bidirectional delta reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn find_message_ids_by_canonical(
+        &self,
+        account_id: &AccountId,
+        canonical_msg_id: &CanonicalMessageId,
+    ) -> Result<Vec<MessageId>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![account_id.as_str(), canonical_msg_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(MessageId::new(item?));
+            }
+            Ok(out)
+        })
+    }
+
     /// Fetches all mailbox/label associations for a stored message.
     ///
     /// # Errors
