@@ -1916,7 +1916,7 @@ mod tests {
         assert_eq!(format_release_date("not-a-date"), None);
         assert_eq!(
             format_release_date(CURRENT_RELEASE_DATE).as_deref(),
-            Some("Dec 30, 2026")
+            Some("Dec 31, 2026")
         );
     }
 
