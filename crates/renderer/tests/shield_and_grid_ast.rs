@@ -406,7 +406,7 @@ fn detects_uts39_punycode_and_mixed_script_homographs() {
 
 #[test]
 fn detects_multi_label_public_suffix_and_brand_impersonation_links() {
-    use ecclesiamail_renderer::analyze_link_phishing;
+    use ecclesiamail_renderer::analyze_url_phishing;
 
     for (text, href) in [
         ("www.barclays.co.uk", "https://evil.co.uk/login"),
@@ -416,7 +416,7 @@ fn detects_multi_label_public_suffix_and_brand_impersonation_links() {
         ("PayPal", "https://secure-paypal-login.com/verify"),
         ("Click here", "https://paypal.com.evil.com/steal"),
     ] {
-        let alert = analyze_link_phishing(href, Some(text));
+        let alert = analyze_url_phishing(href, Some(text));
         assert!(
             alert.is_some(),
             "expected phishing alert for text={text:?} -> href={href:?}"
@@ -428,7 +428,7 @@ fn detects_multi_label_public_suffix_and_brand_impersonation_links() {
         ("www.barclays.co.uk", "https://online.barclays.co.uk/login"),
         ("Sign in to Google", "https://accounts.google.com/"),
     ] {
-        let alert = analyze_link_phishing(href, Some(text));
+        let alert = analyze_url_phishing(href, Some(text));
         assert!(
             alert.is_none(),
             "legitimate link text={text:?} -> href={href:?} must not trigger alert, got {alert:?}"

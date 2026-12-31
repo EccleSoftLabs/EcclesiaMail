@@ -3180,7 +3180,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("vault.db");
         let key = SecretKeyBytes::from_bytes([0x42u8; 32]);
-        let pool = VaultPool::open(&db_path, key).expect("open vault");
+        let pool = VaultPool::open(&db_path, &key).expect("open vault");
 
         let acct = AccountRecord {
             id: AccountId::new("acc-1"),

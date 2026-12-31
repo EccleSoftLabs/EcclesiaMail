@@ -1996,6 +1996,15 @@ mod tests {
                 Box::pin(async { Ok(()) })
             }
 
+            fn append_message(
+                &self,
+                _mailbox_id: &str,
+                _raw_rfc5322: &[u8],
+                _flags: &FlagSet,
+            ) -> BoxFuture<'_, ProtocolResult<String>> {
+                Box::pin(async { Ok("stub-appended".to_owned()) })
+            }
+
             fn send_message(
                 &self,
                 _message: &OutboundMessage,
