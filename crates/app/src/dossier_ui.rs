@@ -8,9 +8,9 @@ use nsh_core::prelude::*;
 
 use crate::state::AppStore;
 use crate::ui::{
-    BadgeTone, ControlSize, DIALOG_BODY_PAD_X, DIALOG_CLOSE_DIAMETER, DIALOG_CORNER_GAP, UiIcon,
-    dialog_close_inline_button, ui_avatar, ui_badge, ui_card, ui_input, ui_nav_row,
-    ui_section_header, ui_separator,
+    BadgeTone, ButtonVariant, ControlSize, DIALOG_BODY_PAD_X, DIALOG_CLOSE_DIAMETER,
+    DIALOG_CORNER_GAP, UiIcon, dialog_close_inline_button, ui_avatar, ui_badge, ui_button, ui_card,
+    ui_input, ui_nav_row, ui_section_header, ui_separator,
 };
 
 fn localized_cadence(cadence: RelationshipCadence) -> String {
@@ -88,11 +88,35 @@ pub fn contacts_section_view(store: AppStore) -> impl IntoElement {
                 .border_e(px(1.0))
                 .border_e_color(move || theme().border)
                 .child(
-                    text(move || t!("nav.contacts"))
-                        .role(AccessibilityRole::Header)
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().sidebar_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(move || t!("nav.contacts"))
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().sidebar_foreground),
+                        )
+                        .child(
+                            ui_button(
+                                move || {
+                                    SharedString::from(if store.dav_syncing.get() {
+                                        t!("dav.syncing_btn")
+                                    } else {
+                                        t!("dav.sync_carddav_btn")
+                                    })
+                                },
+                                ButtonVariant::Outline,
+                                ControlSize::Sm,
+                                Some(UiIcon::Refresh),
+                                move || store.sync_dav_accounts_now(),
+                            )
+                            .disabled(move || store.dav_syncing.get())
+                            .test_id("contacts-sync-carddav-btn"),
+                        ),
                 )
                 .child(
                     ui_input(

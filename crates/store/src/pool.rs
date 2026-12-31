@@ -806,6 +806,38 @@ impl VaultPool {
         Ok(())
     }
 
+    /// Permanently deletes a message and all of its mailbox links and attachment metadata on
+    /// `UI_MUTATION_WRITER` (used for Empty Trash, Empty Spam, and draft replacement).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn ui_delete_message_permanently(
+        &self,
+        message_id: &MessageId,
+    ) -> Result<bool, StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM message_mailboxes WHERE message_id = ?1",
+            params![message_id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM attachments WHERE message_id = ?1",
+            params![message_id.as_str()],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            params![message_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
     /// Fetches and decrypts a single [`MessageRecord`] by its local [`MessageId`].
     ///
     /// # Errors

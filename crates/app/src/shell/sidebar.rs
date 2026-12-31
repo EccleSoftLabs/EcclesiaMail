@@ -8,6 +8,7 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
 
+use crate::find_in_message::DraggedThreadsPayload;
 use crate::state::{
     AppStore, MailFilterScope, SidebarCustomSection, SidebarNavGroup, SidebarNavItem, SyncStatus,
     WorkspaceSection,
@@ -41,6 +42,25 @@ enum DropTarget {
 
 fn accepts_nav_item(val: &DragValue) -> bool {
     val.downcast_ref::<SidebarNavItem>().is_some()
+}
+
+fn accepts_nav_or_threads(val: &DragValue) -> bool {
+    val.downcast_ref::<SidebarNavItem>().is_some()
+        || val.downcast_ref::<DraggedThreadsPayload>().is_some()
+}
+
+fn accepts_threads(val: &DragValue) -> bool {
+    val.downcast_ref::<DraggedThreadsPayload>().is_some()
+}
+
+fn sidebar_item_drop_mailbox(item: SidebarNavItem) -> Option<MailboxRole> {
+    match item {
+        SidebarNavItem::Inbox => Some(MailboxRole::Inbox),
+        SidebarNavItem::Archive => Some(MailboxRole::Archive),
+        SidebarNavItem::Trash => Some(MailboxRole::Trash),
+        SidebarNavItem::Spam => Some(MailboxRole::Spam),
+        _ => None,
+    }
 }
 
 fn nav_drag_preview(item: SidebarNavItem) -> impl IntoElement {
@@ -135,8 +155,18 @@ fn draggable_nav_row(
         .relative()
         .drag_value(DragValue::new(item))
         .drag_preview(nav_drag_preview(item))
-        .can_drop(CanDrop::new(accepts_nav_item))
+        .can_drop(CanDrop::new(accepts_nav_or_threads))
         .on_drag_over(move |e: &DragEvent| {
+            if e.value.downcast_ref::<DraggedThreadsPayload>().is_some() {
+                if sidebar_item_drop_mailbox(item).is_some() {
+                    drop_hint.set(Some(DropTarget::NavRow {
+                        group,
+                        item,
+                        edge: DropEdge::Before,
+                    }));
+                }
+                return;
+            }
             if e.value.downcast_ref::<SidebarNavItem>() == Some(&item) {
                 return;
             }
@@ -157,6 +187,12 @@ fn draggable_nav_row(
         })
         .on_drop(move |e: &DragEvent| {
             drop_hint.set(None);
+            if let Some(payload) = e.value.downcast_ref::<DraggedThreadsPayload>() {
+                if let Some(target_mb) = sidebar_item_drop_mailbox(item) {
+                    store.move_threads_to_mailbox(&payload.thread_ids, target_mb);
+                }
+                return;
+            }
             let Some(&dragged) = e.value.downcast_ref::<SidebarNavItem>() else {
                 return;
             };
@@ -674,17 +710,46 @@ fn folders_section(
                                     theme().sidebar_foreground
                                 }
                             };
-                            let row = ui_nav_row_custom_icon(
-                                sized_icon_tinted(UiIcon::Folder, icon_size, folder_col, folder_fg),
-                                move || SharedString::from(folder_sig.get()),
-                                move || is_selected.get(),
-                                || None,
-                                move || {
-                                    let name = folder_sig.get_untracked();
-                                    store.select_custom_folder(&name);
-                                    close_drawer_if_compact();
-                                },
-                            );
+                            let drop_hover = signal(false);
+                            let row = view()
+                                .w_full()
+                                .rounded(move || nsh_ui_theme().length(RADIUS_MD))
+                                .style_when(drop_hover, |s| {
+                                    s.bg(move || theme().primary.opacity(0.14))
+                                        .outline(px(1.5))
+                                        .outline_color(move || theme().primary)
+                                })
+                                .can_drop(CanDrop::new(accepts_threads))
+                                .on_drag_over(move |_: &DragEvent| drop_hover.set(true))
+                                .on_drag_leave(move |_: &DragEvent| drop_hover.set(false))
+                                .on_drop(move |e: &DragEvent| {
+                                    drop_hover.set(false);
+                                    if let Some(payload) =
+                                        e.value.downcast_ref::<DraggedThreadsPayload>()
+                                    {
+                                        let name = folder_sig.get_untracked();
+                                        store.move_threads_to_custom_folder(
+                                            &payload.thread_ids,
+                                            &name,
+                                        );
+                                    }
+                                })
+                                .child(ui_nav_row_custom_icon(
+                                    sized_icon_tinted(
+                                        UiIcon::Folder,
+                                        icon_size,
+                                        folder_col,
+                                        folder_fg,
+                                    ),
+                                    move || SharedString::from(folder_sig.get()),
+                                    move || is_selected.get(),
+                                    || None,
+                                    move || {
+                                        let name = folder_sig.get_untracked();
+                                        store.select_custom_folder(&name);
+                                        close_drawer_if_compact();
+                                    },
+                                ));
                             ui_context_menu(row)
                                 .child(ui_menu_item(
                                     move || SharedString::from(t!("nav.rename_folder")),
@@ -949,17 +1014,38 @@ fn labels_section(
                             .rounded_full()
                             .bg(move || sidebar_color_adaptive(lbl_sig.get().color))
                             .accessibility_elements_hidden(true);
-                        let row = ui_nav_row_custom_icon(
-                            dot,
-                            move || SharedString::from(lbl_sig.get().name),
-                            move || is_selected.get(),
-                            || None,
-                            move || {
-                                let name = lbl_sig.get_untracked().name;
-                                store.select_label(&name);
-                                close_drawer_if_compact();
-                            },
-                        );
+                        let drop_hover = signal(false);
+                        let row = view()
+                            .w_full()
+                            .rounded(move || nsh_ui_theme().length(RADIUS_MD))
+                            .style_when(drop_hover, |s| {
+                                s.bg(move || theme().primary.opacity(0.14))
+                                    .outline(px(1.5))
+                                    .outline_color(move || theme().primary)
+                            })
+                            .can_drop(CanDrop::new(accepts_threads))
+                            .on_drag_over(move |_: &DragEvent| drop_hover.set(true))
+                            .on_drag_leave(move |_: &DragEvent| drop_hover.set(false))
+                            .on_drop(move |e: &DragEvent| {
+                                drop_hover.set(false);
+                                if let Some(payload) =
+                                    e.value.downcast_ref::<DraggedThreadsPayload>()
+                                {
+                                    let name = lbl_sig.get_untracked().name;
+                                    store.assign_label_to_threads(&payload.thread_ids, &name);
+                                }
+                            })
+                            .child(ui_nav_row_custom_icon(
+                                dot,
+                                move || SharedString::from(lbl_sig.get().name),
+                                move || is_selected.get(),
+                                || None,
+                                move || {
+                                    let name = lbl_sig.get_untracked().name;
+                                    store.select_label(&name);
+                                    close_drawer_if_compact();
+                                },
+                            ));
                         ui_context_menu(row)
                             .child(
                                 ui_submenu(move || SharedString::from(t!("nav.label_color")))

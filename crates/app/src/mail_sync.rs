@@ -8,7 +8,9 @@
 //! from `Debug` output and diagnostics.
 
 use std::fmt;
+use std::time::Duration;
 
+use chrono::Utc;
 use ecclesiamail_core::{
     AccountId, AccountRecord, BridgeTransportMode, MailboxRole, MessageFlags, ProviderKind,
 };
@@ -32,11 +34,16 @@ use ecclesiamail_protocols::proton::{
     ProtonAuthClient, ProtonDirectAdapter, ProtonDirectConfig, ProtonError, ProtonSession,
 };
 use ecclesiamail_protocols::{
-    EmailProvider, FlagSet, MailboxRole as ProtoMailboxRole, MessageFlag, OutboundMessage,
-    ProtocolError, SendReceipt, SyncCursor,
+    EmailProvider, FlagSet, MessageFlag, OutboundMessage, ProtocolError, SendReceipt, SyncCursor,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::oauth_flow::{OAuthProviderPreset, OAuthTokenSet, refresh_oauth2_access_token};
+use crate::sync_worker::{
+    PersistedSyncCursors, RemoteSyncMutation, prioritize_remote_mailboxes,
+    push_mutation_to_provider, watch_provider_push,
+};
 
 /// Default maximum messages fetched per mailbox on an interactive sync pass.
 pub const DEFAULT_SYNC_FETCH_LIMIT: usize = 30;
@@ -149,6 +156,9 @@ pub struct AccountConnectionProfile {
     /// Optional Bring-Your-Own OAuth2 `client_id`.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// Sealed OAuth2 access + refresh token bundle for silent background renewal.
+    #[serde(default)]
+    pub oauth_tokens: Option<OAuthTokenSet>,
     /// Cached Proton Direct session obtained via SRP-6a.
     #[serde(default)]
     pub proton_session: Option<StoredProtonSession>,
@@ -206,6 +216,8 @@ pub struct ManualServerOverrides {
     pub smtp_port: Option<u16>,
     /// Optional Bring-Your-Own OAuth `client_id`.
     pub oauth_client_id: Option<String>,
+    /// Optional OAuth2 token bundle obtained via one-click browser PKCE sign-in.
+    pub oauth_tokens: Option<OAuthTokenSet>,
     /// Whether the provided credential should be treated as an OAuth2 bearer token.
     pub use_xoauth2: bool,
     /// Direct vs official localhost desktop bridge mode (`127.0.0.1`).
@@ -248,8 +260,14 @@ impl AccountConnectionProfile {
             ews_url: None,
             eas_url: None,
             username: Some(clean_email),
-            secret: secret.trim().to_owned(),
+            secret: overrides
+                .oauth_tokens
+                .as_ref()
+                .map(|t| t.access_token.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| secret.trim().to_owned()),
             use_xoauth2: overrides.use_xoauth2
+                || overrides.oauth_tokens.is_some()
                 || matches!(provider, ProviderKind::Gmail | ProviderKind::MicrosoftGraph),
             oauth_client_id: overrides
                 .oauth_client_id
@@ -257,6 +275,7 @@ impl AccountConnectionProfile {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            oauth_tokens: overrides.oauth_tokens.clone(),
             proton_session: None,
             bridge_mode: overrides.bridge_mode,
             bridge_tls_sha256: overrides
@@ -528,10 +547,14 @@ impl AccountConnectionProfile {
 pub struct FetchedRemoteMessage {
     /// Server-native message identifier.
     pub remote_id: String,
+    /// Remote mailbox identifier (used for bidirectional flag/move pushback).
+    pub remote_mailbox_id: String,
     /// Optional server UID.
     pub remote_uid: Option<u64>,
     /// Target local mailbox role.
     pub mailbox_role: MailboxRole,
+    /// Optional custom remote folder display name when `mailbox_role == MailboxRole::Custom`.
+    pub custom_folder_name: Option<String>,
     /// Canonical RFC 5322 `Message-ID`.
     pub canonical_msg_id: String,
     /// Mapped message status flags.
@@ -549,8 +572,14 @@ pub struct SyncAccountOutcome {
     pub account_email: String,
     /// Newly downloaded raw RFC 5322 messages.
     pub fetched: Vec<FetchedRemoteMessage>,
-    /// Refreshed Proton session tokens to persist when SRP login ran.
+    /// Updated per-mailbox delta cursors to persist in `VaultPool`.
+    pub updated_cursors: Vec<SyncCursor>,
+    /// Custom remote folder names discovered on the mail server.
+    pub discovered_folders: Vec<String>,
+    /// Refreshed Proton session tokens to persist when SRP login or refresh ran.
     pub updated_proton_session: Option<StoredProtonSession>,
+    /// Silently renewed OAuth2 token bundle to persist when refresh succeeded.
+    pub updated_oauth_tokens: Option<OAuthTokenSet>,
 }
 
 /// Returns a clear, human-friendly provider label suitable for Settings and badges.
@@ -613,20 +642,6 @@ fn plain_proton_error(err: &ProtonError) -> String {
     }
 }
 
-const fn map_proto_role(role: ProtoMailboxRole) -> MailboxRole {
-    match role {
-        ProtoMailboxRole::Inbox => MailboxRole::Inbox,
-        ProtoMailboxRole::Sent => MailboxRole::Sent,
-        ProtoMailboxRole::Drafts => MailboxRole::Drafts,
-        ProtoMailboxRole::Archive => MailboxRole::Archive,
-        ProtoMailboxRole::Trash => MailboxRole::Trash,
-        ProtoMailboxRole::Spam => MailboxRole::Spam,
-        ProtoMailboxRole::Flagged => MailboxRole::Starred,
-        ProtoMailboxRole::AllMail => MailboxRole::AllMail,
-        _ => MailboxRole::Custom,
-    }
-}
-
 fn map_proto_flags(flags: &FlagSet) -> MessageFlags {
     let mut out = MessageFlags::empty();
     if flags.contains(MessageFlag::Seen) {
@@ -647,56 +662,109 @@ fn map_proto_flags(flags: &FlagSet) -> MessageFlags {
     out
 }
 
+async fn ensure_fresh_oauth_token(
+    provider: ProviderKind,
+    profile: &mut AccountConnectionProfile,
+) -> Result<Option<OAuthTokenSet>, String> {
+    let Some(tok) = profile.oauth_tokens.clone() else {
+        return Ok(None);
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    if !tok.is_expired_or_soon(now_ms) {
+        if profile.secret.is_empty() && !tok.access_token.is_empty() {
+            profile.secret = tok.access_token;
+        }
+        return Ok(None);
+    }
+    let Some(refresh_token) = tok
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(client_id) = profile
+        .oauth_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let token_url = tok.token_url.as_deref().unwrap_or(match provider {
+        ProviderKind::Gmail => OAuthProviderPreset::Gmail.token_url(),
+        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
+            OAuthProviderPreset::Microsoft.token_url()
+        }
+        _ => OAuthProviderPreset::Fastmail.token_url(),
+    });
+    let refreshed = refresh_oauth2_access_token(token_url, client_id, refresh_token).await?;
+    profile.secret = refreshed.access_token.clone();
+    profile.use_xoauth2 = true;
+    profile.oauth_tokens = Some(refreshed.clone());
+    Ok(Some(refreshed))
+}
+
+struct ProviderSyncBatch {
+    fetched: Vec<FetchedRemoteMessage>,
+    updated_cursors: Vec<SyncCursor>,
+    discovered_folders: Vec<String>,
+}
+
 async fn sync_via_provider(
     provider: &dyn EmailProvider,
+    account_id: &AccountId,
+    cursors: &PersistedSyncCursors,
     max_messages: usize,
-) -> Result<Vec<FetchedRemoteMessage>, String> {
+    max_custom_folders: usize,
+) -> Result<ProviderSyncBatch, String> {
     let mailboxes = provider
         .list_mailboxes()
         .await
         .map_err(|e| plain_protocol_error(&e))?;
 
-    // Prioritize Inbox first, then Sent, up to `max_messages`.
-    let mut targets: Vec<(String, MailboxRole)> = Vec::new();
-    for mb in &mailboxes {
-        let role = map_proto_role(mb.role);
-        if role == MailboxRole::Inbox {
-            targets.push((mb.id.clone(), role));
+    let targets = prioritize_remote_mailboxes(&mailboxes, max_custom_folders);
+    let mut discovered_folders = Vec::new();
+    for (_, _, custom_name) in &targets {
+        if let Some(name) = custom_name
+            && !name.trim().is_empty()
+            && !discovered_folders
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(name))
+        {
+            discovered_folders.push(name.clone());
         }
-    }
-    for mb in &mailboxes {
-        let role = map_proto_role(mb.role);
-        if role == MailboxRole::Sent {
-            targets.push((mb.id.clone(), role));
-        }
-    }
-    if targets.is_empty()
-        && let Some(first) = mailboxes.first()
-    {
-        targets.push((first.id.clone(), MailboxRole::Inbox));
     }
 
     let mut fetched = Vec::new();
-    for (mb_id, role) in targets {
+    let mut updated_cursors = Vec::new();
+    for (mb_id, role, custom_folder_name) in targets {
         if fetched.len() >= max_messages {
             break;
         }
-        let cursor = SyncCursor {
-            mailbox_id: mb_id.clone(),
-            ..Default::default()
+        let cursor = cursors.get_cursor(account_id, &mb_id);
+        let delta = match provider.sync_delta(&cursor).await {
+            Ok(d) => d,
+            Err(err) => {
+                if role == MailboxRole::Inbox {
+                    return Err(plain_protocol_error(&err));
+                }
+                log::warn!("skipping folder {mb_id} during sync: {err}");
+                continue;
+            }
         };
-        let delta = provider
-            .sync_delta(&cursor)
-            .await
-            .map_err(|e| plain_protocol_error(&e))?;
+        updated_cursors.push(delta.next_cursor);
         let remaining = max_messages.saturating_sub(fetched.len());
         for env in delta.upserted.into_iter().take(remaining) {
             match provider.fetch_message(&mb_id, &env.remote_id).await {
                 Ok(raw_msg) => {
                     fetched.push(FetchedRemoteMessage {
                         remote_id: env.remote_id,
+                        remote_mailbox_id: mb_id.clone(),
                         remote_uid: env.remote_uid,
                         mailbox_role: role,
+                        custom_folder_name: custom_folder_name.clone(),
                         canonical_msg_id: env.canonical_msg_id,
                         flags: map_proto_flags(&env.flags),
                         raw_rfc5322: raw_msg.raw_rfc5322,
@@ -708,7 +776,11 @@ async fn sync_via_provider(
             }
         }
     }
-    Ok(fetched)
+    Ok(ProviderSyncBatch {
+        fetched,
+        updated_cursors,
+        discovered_folders,
+    })
 }
 
 fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter, String> {
@@ -897,15 +969,17 @@ async fn resolve_proton_session(
 }
 
 async fn sync_proton_direct_with_refresh(
+    account_id: &AccountId,
     profile: &AccountConnectionProfile,
+    cursors: &PersistedSyncCursors,
     max_messages: usize,
-) -> Result<(Vec<FetchedRemoteMessage>, Option<StoredProtonSession>), String> {
+) -> Result<(ProviderSyncBatch, Option<StoredProtonSession>), String> {
     let (session, mut new_stored) = resolve_proton_session(profile).await?;
     let cfg = ProtonDirectConfig::new(session.clone(), profile.api_base_url.as_deref(), None)
         .map_err(|e| plain_proton_error(&e))?;
     let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
-    match sync_via_provider(&adapter, max_messages).await {
-        Ok(fetched) => Ok((fetched, new_stored)),
+    match sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await {
+        Ok(batch) => Ok((batch, new_stored)),
         Err(first_err) if profile.proton_session.is_some() && !session.refresh_token.is_empty() => {
             // Attempt one seamless token refresh via POST /auth/v4/refresh before surfacing auth failure.
             let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
@@ -920,124 +994,145 @@ async fn sync_proton_direct_with_refresh(
                     .map_err(|e| plain_proton_error(&e))?;
             let retry_adapter =
                 ProtonDirectAdapter::new(retry_cfg).map_err(|e| plain_proton_error(&e))?;
-            let fetched = sync_via_provider(&retry_adapter, max_messages).await?;
-            Ok((fetched, new_stored))
+            let batch =
+                sync_via_provider(&retry_adapter, account_id, cursors, max_messages, 8).await?;
+            Ok((batch, new_stored))
         }
         Err(err) => Err(err),
     }
 }
 
-/// Synchronizes one connected external account over its real protocol adapter.
+/// Synchronizes one connected external account over its real protocol adapter using persisted
+/// incremental delta cursors across all standard folders and up to 12 custom folders.
 ///
 /// # Errors
 /// Returns a plain-language error string when authentication, DNS/TLS, or protocol sync fails.
 pub async fn sync_account_live(
     account: &AccountRecord,
     profile: &AccountConnectionProfile,
+    cursors: &PersistedSyncCursors,
     max_messages: usize,
 ) -> Result<SyncAccountOutcome, String> {
+    let mut effective_profile = profile.clone();
+    let updated_oauth_tokens =
+        ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
     let mut updated_proton_session = None;
-    let fetched = match account.provider {
-        ProviderKind::LocalOnly => Vec::new(),
+    let batch = match account.provider {
+        ProviderKind::LocalOnly => ProviderSyncBatch {
+            fetched: Vec::new(),
+            updated_cursors: Vec::new(),
+            discovered_folders: Vec::new(),
+        },
         ProviderKind::Imap => {
-            let adapter = build_imap_adapter(profile)?;
-            sync_via_provider(&adapter, max_messages).await?
+            let adapter = build_imap_adapter(&effective_profile)?;
+            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Jmap => {
-            let session_url = profile
+            let session_url = effective_profile
                 .jmap_session_url
                 .clone()
                 .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
-            let adapter = build_jmap_adapter(profile, session_url)?;
-            sync_via_provider(&adapter, max_messages).await?
+            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Gmail => {
-            if profile.secret.is_empty() {
+            if effective_profile.secret.is_empty() {
                 return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
             }
             let adapter = GmailRestAdapter::new(GmailConfig {
-                api_base_url: profile
+                api_base_url: effective_profile
                     .api_base_url
                     .clone()
                     .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
-                access_token: Zeroizing::new(profile.secret.clone()),
+                access_token: Zeroizing::new(effective_profile.secret.clone()),
                 user_id: "me".to_owned(),
             })
             .map_err(|e| plain_protocol_error(&e))?;
-            sync_via_provider(&adapter, max_messages).await?
+            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
-            if profile.secret.is_empty() {
+            if effective_profile.secret.is_empty() {
                 return Err("Missing Microsoft OAuth2 access token for this account.".to_owned());
             }
             let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
-                graph_base_url: profile
+                graph_base_url: effective_profile
                     .api_base_url
                     .clone()
                     .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
-                ews_url: profile.ews_url.clone(),
-                eas_url: profile.eas_url.clone(),
-                access_token: Zeroizing::new(profile.secret.clone()),
+                ews_url: effective_profile.ews_url.clone(),
+                eas_url: effective_profile.eas_url.clone(),
+                access_token: Zeroizing::new(effective_profile.secret.clone()),
                 shared_mailbox: None,
             })
             .map_err(|e| plain_protocol_error(&e))?;
-            sync_via_provider(&adapter, max_messages).await?
+            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Pop3 => {
-            let host = profile
+            let host = effective_profile
                 .inbound_host
                 .clone()
                 .ok_or_else(|| "Missing POP3 server host for this account.".to_owned())?;
-            if profile.secret.is_empty() {
+            if effective_profile.secret.is_empty() {
                 return Err("Missing POP3 password for this account.".to_owned());
             }
             let mut adapter = Pop3Adapter::new(
                 Pop3Config {
                     host: host.clone(),
-                    port: profile.inbound_port.unwrap_or(995),
-                    tls_mode: profile.inbound_tls.unwrap_or(TlsMode::ImplicitTls),
-                    username: profile.effective_username(),
-                    password: Zeroizing::new(profile.secret.clone()),
+                    port: effective_profile.inbound_port.unwrap_or(995),
+                    tls_mode: effective_profile
+                        .inbound_tls
+                        .unwrap_or(TlsMode::ImplicitTls),
+                    username: effective_profile.effective_username(),
+                    password: Zeroizing::new(effective_profile.secret.clone()),
                     leave_policy: LeaveOnServerPolicy::AlwaysKeep,
                 },
                 Pop3UidlLedger::new(),
             );
             if is_loopback_host(&host) {
-                let bridge_tls =
-                    build_loopback_bridge_tls_config(&host, profile.bridge_tls_sha256.as_deref())
-                        .map_err(|e| plain_protocol_error(&e))?;
+                let bridge_tls = build_loopback_bridge_tls_config(
+                    &host,
+                    effective_profile.bridge_tls_sha256.as_deref(),
+                )
+                .map_err(|e| plain_protocol_error(&e))?;
                 adapter = adapter.with_tls_config(bridge_tls);
             }
-            sync_via_provider(&adapter, max_messages).await?
+            sync_via_provider(&adapter, &account.id, cursors, max_messages, 0).await?
         }
         ProviderKind::ProtonDirect => {
-            if profile.bridge_mode == BridgeTransportMode::ProtonBridge {
-                let adapter = build_imap_adapter(profile)?;
-                sync_via_provider(&adapter, max_messages).await?
+            if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge {
+                let adapter = build_imap_adapter(&effective_profile)?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
             } else {
-                let (msgs, new_stored) =
-                    sync_proton_direct_with_refresh(profile, max_messages).await?;
+                let (sync_batch, new_stored) = sync_proton_direct_with_refresh(
+                    &account.id,
+                    &effective_profile,
+                    cursors,
+                    max_messages,
+                )
+                .await?;
                 updated_proton_session = new_stored;
-                msgs
+                sync_batch
             }
         }
-        ProviderKind::AsterPack => match profile.bridge_mode {
-            BridgeTransportMode::AsterBridgeJmap => {
-                let session_url = profile.jmap_session_url.clone().unwrap_or_else(|| {
+        ProviderKind::AsterPack => {
+            match effective_profile.bridge_mode {
+                BridgeTransportMode::AsterBridgeJmap => {
+                    let session_url = effective_profile.jmap_session_url.clone().unwrap_or_else(|| {
                     format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
                 });
-                let adapter = build_jmap_adapter(profile, session_url)?;
-                sync_via_provider(&adapter, max_messages).await?
+                    let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                }
+                BridgeTransportMode::AsterBridgeImap => {
+                    let adapter = build_imap_adapter(&effective_profile)?;
+                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                }
+                BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                    let adapter = build_aster_direct_adapter(&effective_profile)?;
+                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                }
             }
-            BridgeTransportMode::AsterBridgeImap => {
-                let adapter = build_imap_adapter(profile)?;
-                sync_via_provider(&adapter, max_messages).await?
-            }
-            BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
-                let adapter = build_aster_direct_adapter(profile)?;
-                sync_via_provider(&adapter, max_messages).await?
-            }
-        },
+        }
         ProviderKind::TutaPack => {
             return Err(
                 "Tuta uses a closed proprietary protocol without public IMAP/JMAP access. Connect a local IMAP gateway via Custom IMAP, or await official Tuta partner API access."
@@ -1049,9 +1144,163 @@ pub async fn sync_account_live(
     Ok(SyncAccountOutcome {
         account_id: account.id.clone(),
         account_email: account.email.clone(),
-        fetched,
+        fetched: batch.fetched,
+        updated_cursors: batch.updated_cursors,
+        discovered_folders: batch.discovered_folders,
         updated_proton_session,
+        updated_oauth_tokens,
     })
+}
+
+/// Pushes a local triage mutation (Read/Unread, Star/Unstar, Archive, Trash, Spam, Folder move)
+/// back to the remote mail server for bidirectional sync.
+///
+/// # Errors
+/// Returns a plain-language error string if the server rejects the flag or move operation.
+pub async fn push_remote_mutation_live(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    mutation: &RemoteSyncMutation,
+) -> Result<Option<OAuthTokenSet>, String> {
+    let mut effective_profile = profile.clone();
+    let updated_oauth = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
+    match account.provider {
+        ProviderKind::LocalOnly | ProviderKind::Pop3 | ProviderKind::TutaPack => {}
+        ProviderKind::Imap => {
+            let adapter = build_imap_adapter(&effective_profile)?;
+            push_mutation_to_provider(&adapter, mutation).await?;
+        }
+        ProviderKind::Jmap => {
+            let session_url = effective_profile
+                .jmap_session_url
+                .clone()
+                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+            push_mutation_to_provider(&adapter, mutation).await?;
+        }
+        ProviderKind::Gmail => {
+            if effective_profile.secret.is_empty() {
+                return Err("Missing Gmail OAuth2 access token.".to_owned());
+            }
+            let adapter = GmailRestAdapter::new(GmailConfig {
+                api_base_url: effective_profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned()),
+                access_token: Zeroizing::new(effective_profile.secret.clone()),
+                user_id: "me".to_owned(),
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            push_mutation_to_provider(&adapter, mutation).await?;
+        }
+        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
+            if effective_profile.secret.is_empty() {
+                return Err("Missing Microsoft OAuth2 access token.".to_owned());
+            }
+            let adapter = GraphEwsEasAdapter::new(GraphEwsEasConfig {
+                graph_base_url: effective_profile
+                    .api_base_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_GRAPH_API_BASE.to_owned()),
+                ews_url: effective_profile.ews_url.clone(),
+                eas_url: effective_profile.eas_url.clone(),
+                access_token: Zeroizing::new(effective_profile.secret.clone()),
+                shared_mailbox: None,
+            })
+            .map_err(|e| plain_protocol_error(&e))?;
+            push_mutation_to_provider(&adapter, mutation).await?;
+        }
+        ProviderKind::ProtonDirect => {
+            if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge {
+                let adapter = build_imap_adapter(&effective_profile)?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            } else {
+                let (session, _) = resolve_proton_session(&effective_profile).await?;
+                let cfg = ProtonDirectConfig::new(
+                    session,
+                    effective_profile.api_base_url.as_deref(),
+                    None,
+                )
+                .map_err(|e| plain_proton_error(&e))?;
+                let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            }
+        }
+        ProviderKind::AsterPack => {
+            match effective_profile.bridge_mode {
+                BridgeTransportMode::AsterBridgeJmap => {
+                    let session_url = effective_profile.jmap_session_url.clone().unwrap_or_else(|| {
+                    format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
+                });
+                    let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                    push_mutation_to_provider(&adapter, mutation).await?;
+                }
+                BridgeTransportMode::AsterBridgeImap => {
+                    let adapter = build_imap_adapter(&effective_profile)?;
+                    push_mutation_to_provider(&adapter, mutation).await?;
+                }
+                BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                    let adapter = build_aster_direct_adapter(&effective_profile)?;
+                    push_mutation_to_provider(&adapter, mutation).await?;
+                }
+            }
+        }
+    }
+    Ok(updated_oauth)
+}
+
+/// Waits for a real server push / IMAP IDLE / JMAP push event on `account`'s Inbox up to
+/// `watch_timeout`, returning `true` when new remote changes arrived.
+///
+/// # Errors
+/// Returns an error if the provider adapter cannot be constructed.
+pub async fn watch_account_push_live(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    watch_timeout: Duration,
+) -> Result<bool, String> {
+    let mut effective_profile = profile.clone();
+    let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
+    match account.provider {
+        ProviderKind::Imap => {
+            let adapter = build_imap_adapter(&effective_profile)?;
+            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+        }
+        ProviderKind::Jmap => {
+            let session_url = effective_profile
+                .jmap_session_url
+                .clone()
+                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+        }
+        ProviderKind::ProtonDirect
+            if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge =>
+        {
+            let adapter = build_imap_adapter(&effective_profile)?;
+            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+        }
+        ProviderKind::AsterPack => {
+            match effective_profile.bridge_mode {
+                BridgeTransportMode::AsterBridgeJmap => {
+                    let session_url = effective_profile.jmap_session_url.clone().unwrap_or_else(|| {
+                    format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
+                });
+                    let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                }
+                BridgeTransportMode::AsterBridgeImap => {
+                    let adapter = build_imap_adapter(&effective_profile)?;
+                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                }
+                BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
+                    let adapter = build_aster_direct_adapter(&effective_profile)?;
+                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                }
+            }
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Dispatches an outbound RFC 5322 message over the account's live mail transport.
@@ -1063,6 +1312,9 @@ pub async fn send_message_live(
     profile: &AccountConnectionProfile,
     outbound: &OutboundMessage,
 ) -> Result<SendReceipt, String> {
+    let mut effective_profile = profile.clone();
+    let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
+    let profile = &effective_profile;
     match account.provider {
         ProviderKind::Imap | ProviderKind::Pop3 => send_esmtp_for_profile(profile, outbound).await,
         ProviderKind::Jmap => {
@@ -1254,7 +1506,8 @@ pub async fn test_account_connection(
         | ProviderKind::ExchangeEas
         | ProviderKind::Pop3
         | ProviderKind::ProtonDirect => {
-            let outcome = sync_account_live(account, profile, 1).await?;
+            let empty_cursors = PersistedSyncCursors::default();
+            let outcome = sync_account_live(account, profile, &empty_cursors, 1).await?;
             Ok(format!(
                 "Connected cleanly to {} ({} recent message(s) checked).",
                 account.display_name,

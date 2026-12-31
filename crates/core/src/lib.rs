@@ -39,8 +39,9 @@ pub mod rules;
 pub mod threading;
 
 pub use linter::{
-    ComposedDraft, DraftAttachment, LintCode, LintError, LintSeverity, LintWarning, LintedMessage,
-    MAX_REFERENCES_TAIL_IDS, RFC5322_MAX_LINE_OCTETS, build_and_lint_rfc5322,
+    ComposedDraft, DraftAttachment, InlineImagePart, LintCode, LintError, LintSeverity,
+    LintWarning, LintedMessage, MAX_REFERENCES_TAIL_IDS, RFC5322_MAX_LINE_OCTETS,
+    build_and_lint_rfc5322, build_and_lint_rfc5322_with_inline,
 };
 pub use models::{
     AccountId, AccountRecord, AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta,

@@ -6,19 +6,25 @@
 
 pub mod about_ui;
 pub mod app_icon;
+pub mod bimi;
 pub mod calendar_ui;
 pub mod cli_ipc;
 pub mod collab_ui;
 pub mod composer;
+pub mod crypto_bridge;
+pub mod dav_sync;
 pub mod dossier_ui;
+pub mod find_in_message;
 pub mod i18n;
 pub mod mail_sync;
+pub mod oauth_flow;
 pub mod onboarding;
 pub mod persistence;
 pub mod rules_ui;
 pub mod settings_window;
 pub mod shell;
 pub mod state;
+pub mod sync_worker;
 pub mod theme;
 pub mod triage;
 pub mod ui;
@@ -76,6 +82,22 @@ pub fn App() -> impl IntoElement {
             .title("EcclesiaMail".to_owned())
             .default_size(initial_size)
             .restore_bounds(true)
+            .attributes(move || {
+                let mut attrs = WindowAttributes::default();
+                let mut title_bar = TitleBarOptions::default();
+                title_bar.style = TitleBarStyle::Hidden;
+                attrs.title_bar = Some(title_bar);
+                attrs.close_on_press = Some(!store.close_to_tray.get());
+                attrs
+            })
+            .on_close_press(move |_| {
+                if store.close_to_tray.get_untracked()
+                    && !ecclesiamail_platform::notifications::hide_main_window_to_tray()
+                    && !main_closed.replace(true)
+                {
+                    quit();
+                }
+            })
             .on_open_change(move |event: &OpenChange| {
                 if !event.open && !main_closed.replace(true) {
                     quit();
@@ -84,11 +106,6 @@ pub fn App() -> impl IntoElement {
             .content(move || {
                 provide_context(store);
                 let win = current_window();
-                let mut attrs = WindowAttributes::default();
-                let mut title_bar = TitleBarOptions::default();
-                title_bar.style = TitleBarStyle::Hidden;
-                attrs.title_bar = Some(title_bar);
-                win.set(attrs);
                 if let Some(saved) = saved_placement {
                     win.set_placement(saved);
                 }
@@ -97,6 +114,8 @@ pub fn App() -> impl IntoElement {
                     crate::updater::cleanup_leftovers_on_startup();
                 }
                 store.schedule_startup_update_check();
+                store.wake_due_snoozed_threads();
+                store.start_background_push_watchers();
 
                 effect(move || {
                     if let Some(state) = win.state() {
@@ -114,6 +133,9 @@ pub fn App() -> impl IntoElement {
                 effect(move || {
                     if window_ready.get() {
                         crate::app_icon::refresh_open_window_icons();
+                        ecclesiamail_platform::notifications::set_tray_mode(
+                            store.close_to_tray.get(),
+                        );
                     }
                     ecclesiamail_platform::notifications::update_taskbar_unread_badge(
                         store.inbox_unread_count.get(),

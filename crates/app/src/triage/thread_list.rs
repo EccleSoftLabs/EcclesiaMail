@@ -12,9 +12,11 @@
 
 use ecclesiamail_core::{GmailCategory, MailboxRole, ProviderBrand};
 use nsh_base::theme;
+use nsh_core::element::ImageSrc;
 use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
+use crate::find_in_message::DraggedThreadsPayload;
 use crate::state::{AppStore, ListDensity, ThreadRow};
 use crate::theme::vip;
 use crate::ui::{
@@ -90,6 +92,15 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 .w_full()
                 .min_w(px(0.0))
                 .relative()
+                .drag_value(move || {
+                    let tid = row
+                        .with(|r| r.as_ref().map(|item| item.thread_id.clone()))
+                        .unwrap_or_else(|| ecclesiamail_core::ThreadId::new(""));
+                    let multi: Vec<_> = store
+                        .multi_selected
+                        .with(|s| s.iter().cloned().collect());
+                    DragValue::new(DraggedThreadsPayload::from_selection(tid, &multi))
+                })
                 .border_b_1()
                 .border_color(move || theme().border.opacity(0.45))
                 .hover(|s| s.bg(move || theme().accent.opacity(0.45)))
@@ -126,6 +137,13 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         })
                         .on_press(move || {
                             if let Some(item) = row.get_untracked() {
+                                if item.mailbox == MailboxRole::Drafts
+                                    || store.active_mailbox.get_untracked() == MailboxRole::Drafts
+                                {
+                                    store.select_thread(item.thread_id.clone());
+                                    let _ = store.open_draft_thread(&item.thread_id);
+                                    return;
+                                }
                                 store.select_thread(item.thread_id);
                                 if store.window_width.get_untracked() < 900.0 {
                                     store.mobile_reader_open.set(true);
@@ -145,13 +163,27 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .focus_visible(|s| {
                             s.outline(px(2.0)).outline_color(move || theme().ring)
                         })
-                        // Prominent circular sender avatar rail on the left.
+                        // Prominent circular sender avatar rail on the left (upgraded to verified
+                        // DMARC-gated BIMI SVG logo when present).
                         .child(
                             view()
                                 .pt_0p5()
                                 .flex_shrink(0.0)
                                 .child(dynamic(move || {
                                     let avatar_sz = if is_compact.get() { 32.0 } else { 38.0 };
+                                    if let Some(badge) = row.with(|r| {
+                                        r.as_ref()
+                                            .and_then(|item| store.bimi_badge_for_thread(&item.thread_id))
+                                    }) {
+                                        let uri = badge.to_data_uri();
+                                        return image(ImageSrc::from(SharedString::from(uri)))
+                                            .w(px(avatar_sz))
+                                            .h(px(avatar_sz))
+                                            .rounded_full()
+                                            .object_fit(ResizeMode::Cover)
+                                            .accessibility_elements_hidden(true)
+                                            .into_element();
+                                    }
                                     ui_avatar_tinted(
                                         move || {
                                             row.with(|r| {

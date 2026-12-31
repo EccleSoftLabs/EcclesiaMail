@@ -41,6 +41,20 @@ pub struct DraftAttachment {
     pub bytes: Vec<u8>,
 }
 
+/// An inline image attachment referenced inside an HTML message body via
+/// `src="cid:<content_id>"` (RFC 2387 `multipart/related`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineImagePart {
+    /// Content-ID token without enclosing angle brackets (for example `inline-a1b2c3d4@ecclesiamail.local`).
+    pub content_id: String,
+    /// Clean filename for the inline MIME part (for example `inline-a1b2c3d4.png`).
+    pub filename: String,
+    /// Validated MIME media type (for example `image/png`, `image/jpeg`, `image/gif`, `image/webp`).
+    pub content_type: String,
+    /// Raw decoded image payload bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// Outbound message draft submitted to [`build_and_lint_rfc5322`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposedDraft {
@@ -146,6 +160,23 @@ pub struct LintedMessage {
 /// Returns [`LintError`] if the draft has no recipients, contains an invalid email address,
 /// or attempts CR/LF/NUL header injection.
 pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, LintError> {
+    build_and_lint_rfc5322_with_inline(draft, &[])
+}
+
+/// Validates, lints, and assembles a [`ComposedDraft`] together with optional RFC 2387
+/// `multipart/related` [`InlineImagePart`] payloads referenced by `cid:` links in the HTML body.
+///
+/// When `inline_images` is empty, the emitted MIME structure is identical to
+/// [`build_and_lint_rfc5322`].
+///
+/// # Errors
+///
+/// Returns [`LintError`] if the draft has no recipients, contains an invalid email address,
+/// or attempts CR/LF/NUL header injection.
+pub fn build_and_lint_rfc5322_with_inline(
+    draft: &ComposedDraft,
+    inline_images: &[InlineImagePart],
+) -> Result<LintedMessage, LintError> {
     // Reject CR, LF, NUL, and ASCII control characters across EVERY header field first so
     // injection attempts are always blocked cleanly regardless of downstream validation.
     reject_address_header_controls("From", &draft.from)?;
@@ -177,6 +208,11 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
     for attachment in &draft.attachments {
         reject_header_controls("Content-Disposition", &attachment.filename)?;
         reject_header_controls("Content-Type", &attachment.content_type)?;
+    }
+    for inline in inline_images {
+        reject_header_controls("Content-ID", &inline.content_id)?;
+        reject_header_controls("Content-Disposition", &inline.filename)?;
+        reject_header_controls("Content-Type", &inline.content_type)?;
     }
 
     let from_domain = validate_email_address(&draft.from)
@@ -253,6 +289,7 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
     let date_header = timestamp.to_rfc2822();
     let message_id = generate_domain_message_id(from_domain);
     let alt_boundary = generate_boundary("alt");
+    let rel_boundary = generate_boundary("rel");
     let mixed_boundary = generate_boundary("mix");
 
     let mut raw = String::with_capacity(2048);
@@ -312,7 +349,7 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
 
     raw.push_str("MIME-Version: 1.0\r\n");
 
-    if draft.attachments.is_empty() {
+    if draft.attachments.is_empty() && inline_images.is_empty() {
         let _ = push_folded_mime_header(
             &mut raw,
             "Content-Type",
@@ -321,6 +358,22 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
         );
         raw.push_str("\r\n");
         append_multipart_alternative(&mut raw, &alt_boundary, &plain_body, &html_body);
+    } else if draft.attachments.is_empty() {
+        let _ = push_folded_mime_header(
+            &mut raw,
+            "Content-Type",
+            "multipart/related",
+            &[format!("boundary=\"{rel_boundary}\"")],
+        );
+        raw.push_str("\r\n");
+        append_multipart_related(
+            &mut raw,
+            &rel_boundary,
+            &alt_boundary,
+            &plain_body,
+            &html_body,
+            inline_images,
+        );
     } else {
         let _ = push_folded_mime_header(
             &mut raw,
@@ -331,14 +384,32 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
         raw.push_str("\r\n");
 
         raw.push_str(&format!("--{mixed_boundary}\r\n"));
-        let _ = push_folded_mime_header(
-            &mut raw,
-            "Content-Type",
-            "multipart/alternative",
-            &[format!("boundary=\"{alt_boundary}\"")],
-        );
-        raw.push_str("\r\n");
-        append_multipart_alternative(&mut raw, &alt_boundary, &plain_body, &html_body);
+        if inline_images.is_empty() {
+            let _ = push_folded_mime_header(
+                &mut raw,
+                "Content-Type",
+                "multipart/alternative",
+                &[format!("boundary=\"{alt_boundary}\"")],
+            );
+            raw.push_str("\r\n");
+            append_multipart_alternative(&mut raw, &alt_boundary, &plain_body, &html_body);
+        } else {
+            let _ = push_folded_mime_header(
+                &mut raw,
+                "Content-Type",
+                "multipart/related",
+                &[format!("boundary=\"{rel_boundary}\"")],
+            );
+            raw.push_str("\r\n");
+            append_multipart_related(
+                &mut raw,
+                &rel_boundary,
+                &alt_boundary,
+                &plain_body,
+                &html_body,
+                inline_images,
+            );
+        }
 
         for attachment in &draft.attachments {
             raw.push_str(&format!("--{mixed_boundary}\r\n"));
@@ -369,6 +440,50 @@ pub fn build_and_lint_rfc5322(draft: &ComposedDraft) -> Result<LintedMessage, Li
         raw_rfc5322: raw,
         warnings,
     })
+}
+
+fn append_multipart_related(
+    out: &mut String,
+    rel_boundary: &str,
+    alt_boundary: &str,
+    plain_body: &str,
+    html_body: &str,
+    inline_images: &[InlineImagePart],
+) {
+    out.push_str(&format!("--{rel_boundary}\r\n"));
+    let _ = push_folded_mime_header(
+        out,
+        "Content-Type",
+        "multipart/alternative",
+        &[format!("boundary=\"{alt_boundary}\"")],
+    );
+    out.push_str("\r\n");
+    append_multipart_alternative(out, alt_boundary, plain_body, html_body);
+
+    for inline in inline_images {
+        out.push_str(&format!("--{rel_boundary}\r\n"));
+        let safe_name = sanitize_filename(&inline.filename);
+        let safe_ct = sanitize_content_type(&inline.content_type);
+        let ct_params = build_mime_filename_params("name", &inline.filename, &safe_name);
+        let _ = push_folded_mime_header(out, "Content-Type", safe_ct, &ct_params);
+        let clean_cid = inline
+            .content_id
+            .trim()
+            .trim_matches(|c| c == '<' || c == '>');
+        let _ = push_folded_structured_header(out, "Content-ID", &format!("<{clean_cid}>"));
+        let cd_params = build_mime_filename_params("filename", &inline.filename, &safe_name);
+        let _ = push_folded_mime_header(out, "Content-Disposition", "inline", &cd_params);
+        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        let encoded = BASE64_STANDARD.encode(&inline.bytes);
+        for chunk in encoded.as_bytes().chunks(76) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+        }
+    }
+
+    out.push_str(&format!("--{rel_boundary}--\r\n"));
 }
 
 fn append_multipart_alternative(
@@ -938,4 +1053,55 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod inline_cid_tests {
+    use super::*;
+
+    #[test]
+    fn emits_multipart_related_with_content_id_for_inline_images() {
+        let draft = ComposedDraft {
+            from: EmailAddress::bare("alice@example.org"),
+            to: vec![EmailAddress::bare("bob@example.org")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: None,
+            subject: "Inline screenshot".to_owned(),
+            body_plain: Some("See screenshot.".to_owned()),
+            body_html: Some("<p>See <img src=\"cid:shot-1@ecclesiamail.local\"></p>".to_owned()),
+            in_reply_to: None,
+            references: Vec::new(),
+            attachments: vec![DraftAttachment {
+                filename: "report.pdf".to_owned(),
+                content_type: "application/pdf".to_owned(),
+                bytes: b"%PDF-1.7".to_vec(),
+            }],
+            timestamp_utc: None,
+            extra_headers: Vec::new(),
+        };
+        let inline = vec![InlineImagePart {
+            content_id: "shot-1@ecclesiamail.local".to_owned(),
+            filename: "shot-1.png".to_owned(),
+            content_type: "image/png".to_owned(),
+            bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+        }];
+
+        let linted =
+            build_and_lint_rfc5322_with_inline(&draft, &inline).expect("inline MIME builds");
+        assert!(linted.raw_rfc5322.contains("multipart/mixed"));
+        assert!(linted.raw_rfc5322.contains("multipart/related"));
+        assert!(linted.raw_rfc5322.contains("multipart/alternative"));
+        assert!(
+            linted
+                .raw_rfc5322
+                .contains("Content-ID: <shot-1@ecclesiamail.local>")
+        );
+        assert!(linted.raw_rfc5322.contains("Content-Disposition: inline"));
+        assert!(
+            linted
+                .raw_rfc5322
+                .contains("Content-Disposition: attachment")
+        );
+    }
 }

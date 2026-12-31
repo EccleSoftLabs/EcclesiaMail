@@ -32,6 +32,8 @@ use nsh_core::desktop::WindowPlacement;
 use nsh_core::platform::Appearance;
 use serde::{Deserialize, Serialize};
 
+use crate::composer::rich_html::HtmlSignature;
+use crate::dav_sync::DavAccountConfig;
 use crate::i18n::AppLanguage;
 use crate::theme::{Contrast, LookConfig, ReadingFont, ThemeChoice, find_family};
 
@@ -156,8 +158,16 @@ pub struct AppSettings {
     pub sender_focused_overrides: BTreeMap<String, bool>,
     /// Snoozed conversation entries (`thread_id -> snooze preset/until label`).
     pub snoozed_threads: BTreeMap<String, String>,
-    /// Custom default outbound signature text.
+    /// Real UTC wake timestamps in milliseconds for snoozed threads (`thread_id -> wake_utc_ms`).
+    pub snoozed_until_ms: BTreeMap<String, i64>,
+    /// Custom default outbound signature text (legacy plain-text fallback).
     pub signature_text: String,
+    /// Named visual HTML signatures bound globally or per-account/alias.
+    pub html_signatures: Vec<HtmlSignature>,
+    /// Configured CalDAV / CardDAV accounts (including local Aster Bridge on `127.0.0.1:1081`).
+    pub dav_configs: Vec<DavAccountConfig>,
+    /// Whether closing the main window hides EcclesiaMail to the system tray instead of exiting.
+    pub close_to_tray: bool,
     /// Whether the automatic vacation responder is enabled.
     pub vacation_responder_enabled: bool,
     /// Automatic reply body sent when vacation responder is active.
@@ -264,7 +274,11 @@ impl Default for AppSettings {
             sender_category_overrides: BTreeMap::new(),
             sender_focused_overrides: BTreeMap::new(),
             snoozed_threads: BTreeMap::new(),
+            snoozed_until_ms: BTreeMap::new(),
             signature_text: String::new(),
+            html_signatures: Vec::new(),
+            dav_configs: Vec::new(),
+            close_to_tray: false,
             vacation_responder_enabled: false,
             vacation_responder_message: String::new(),
             recovery_key_backed_up: false,

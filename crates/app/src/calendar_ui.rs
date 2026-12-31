@@ -45,6 +45,23 @@ pub fn calendar_view(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .child(
+                            ui_button(
+                                move || {
+                                    SharedString::from(if store.dav_syncing.get() {
+                                        t!("dav.syncing_btn")
+                                    } else {
+                                        t!("dav.sync_caldav_btn")
+                                    })
+                                },
+                                ButtonVariant::Secondary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Refresh),
+                                move || store.sync_dav_accounts_now(),
+                            )
+                            .disabled(move || store.dav_syncing.get())
+                            .test_id("calendar-sync-dav-btn"),
+                        )
                         .child(ui_button(
                             move || SharedString::from(t!("calendar.import_ics")),
                             ButtonVariant::Outline,

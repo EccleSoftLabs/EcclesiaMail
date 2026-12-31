@@ -1,4 +1,5 @@
-//! Native desktop taskbar unread badge and quiet-hours notification dispatch.
+//! Native desktop taskbar unread badge, persistent Windows System Tray ("Close to Tray"), and
+//! quiet-hours notification dispatch.
 //!
 //! Provides:
 //! - [`QuietHours`]: 24-hour quiet-hours schedule supporting midnight-wrapping windows (for example
@@ -7,15 +8,20 @@
 //!   alerts.
 //! - [`update_taskbar_unread_badge`]: Best-effort non-blocking Windows `ITaskbarList3` overlay
 //!   icon badge renderer (safe no-op when headless or on platforms without a taskbar overlay API).
+//! - [`set_tray_mode`], [`is_tray_mode_enabled`], [`hide_main_window_to_tray`], and
+//!   [`restore_main_window_from_tray`]: Persistent system tray icon with left-click restore and
+//!   right-click Open/Quit menu so EcclesiaMail can stay quietly active in the tray for push sync
+//!   and auto-waking snooze reminders.
 //! - [`dispatch_desktop_notification`]: Evaluates [`QuietHours`] and dispatches a best-effort
-//!   native desktop alert (`Shell_NotifyIconW` balloon on Windows when a visible window is active;
-//!   safe no-op when headless).
+//!   native desktop alert (`Shell_NotifyIconW` notification on Windows even while minimized to
+//!   tray; safe no-op when headless).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 static LAST_UNREAD_BADGE: AtomicUsize = AtomicUsize::new(0);
+static TRAY_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Payload for a native desktop email notification.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -85,6 +91,57 @@ impl QuietHours {
 #[must_use]
 pub fn last_taskbar_unread_badge() -> usize {
     LAST_UNREAD_BADGE.load(Ordering::Relaxed)
+}
+
+/// Returns whether persistent system-tray / close-to-tray background mode is currently enabled.
+#[must_use]
+pub fn is_tray_mode_enabled() -> bool {
+    TRAY_MODE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enables or disables persistent system-tray mode (`Close to Tray`).
+///
+/// On Windows, when a visible desktop application window exists, enabling tray mode spawns a
+/// lightweight background tray host window with an icon in the notification area (left-click
+/// restores EcclesiaMail, right-click offers `Open EcclesiaMail` / `Exit EcclesiaMail`). Safe
+/// no-op in headless test environments and on platforms without a Win32 tray API.
+pub fn set_tray_mode(enabled: bool) {
+    TRAY_MODE_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(windows)]
+    win::sync_tray_presence(enabled);
+}
+
+/// Hides the visible top-level EcclesiaMail window(s) into the system tray so background sync and
+/// snooze wakeups keep running quietly.
+///
+/// Returns `true` when at least one window was hidden to the tray, or `false` in headless/non-tray
+/// environments.
+#[must_use]
+pub fn hide_main_window_to_tray() -> bool {
+    #[cfg(windows)]
+    {
+        win::hide_to_tray()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Restores any EcclesiaMail top-level window previously hidden to the system tray and brings it
+/// to the foreground.
+///
+/// Returns `true` when at least one window was restored.
+#[must_use]
+pub fn restore_main_window_from_tray() -> bool {
+    #[cfg(windows)]
+    {
+        win::restore_from_tray()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Updates the native desktop taskbar unread badge for the current application.
@@ -271,8 +328,9 @@ fn build_unread_badge_dib(unread_count: usize) -> Vec<u8> {
 #[cfg(windows)]
 mod win {
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
         CoInitializeEx, CoUninitialize,
@@ -280,13 +338,19 @@ mod win {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Shell::{
-        ITaskbarList3, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD,
-        NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, TaskbarList,
+        ITaskbarList3, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+        NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NIN_SELECT,
+        NOTIFYICONDATAW, Shell_NotifyIconW, TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, DestroyIcon, EnumWindows, GW_OWNER, GetSystemMetrics, GetWindow,
-        GetWindowThreadProcessId, HICON, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED,
-        LoadImageW, SM_CXSMICON, SM_CYSMICON,
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DispatchMessageW, EnumWindows, GW_OWNER, GetCursorPos,
+        GetMessageW, GetSystemMetrics, GetWindow, GetWindowThreadProcessId, HICON, HWND_MESSAGE,
+        IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_STRING, MSG,
+        RegisterClassW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
     use windows::core::{BOOL, HSTRING, PCWSTR};
 
@@ -296,6 +360,14 @@ mod win {
     };
 
     const TRAY_NOTIFICATION_ICON_ID: u32 = 0xEC01;
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 0x42;
+    const TRAY_CMD_OPEN: usize = 1001;
+    const TRAY_CMD_QUIT: usize = 1002;
+
+    static TRAY_HOST_STARTED: AtomicBool = AtomicBool::new(false);
+    static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HIDDEN_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
 
     pub(super) struct OwnedIcon(HICON);
 
@@ -394,48 +466,266 @@ mod win {
         }
     }
 
-    pub(super) fn dispatch_balloon(payload: &NotificationPayload) {
-        let windows = find_visible_process_windows();
-        let Some(&hwnd) = windows.first() else {
-            return;
-        };
+    fn load_embedded_small_icon() -> Option<HICON> {
+        // SAFETY: loads the OS-owned `LR_SHARED` embedded app icon (`RT_GROUP_ICON 1`) when
+        // present in the current executable image.
+        unsafe {
+            let instance = GetModuleHandleW(None).ok()?;
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let handle = LoadImageW(
+                Some(instance.into()),
+                PCWSTR(std::ptr::without_provenance::<u16>(usize::from(
+                    crate::app_icon::APP_ICON_RESOURCE_ID,
+                ))),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_SHARED,
+            )
+            .ok()?;
+            Some(HICON(handle.0))
+        }
+    }
 
+    fn install_or_update_tray_icon(host_hwnd: HWND, tip: &str, info: Option<(&str, &str)>) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
-            hWnd: hwnd,
+            hWnd: host_hwnd,
             uID: TRAY_NOTIFICATION_ICON_ID,
-            uFlags: NIF_TIP | NIF_INFO,
-            szTip: encode_utf16_nul_truncated::<128>("EcclesiaMail"),
-            szInfoTitle: encode_utf16_nul_truncated::<64>(&payload.title),
-            szInfo: encode_utf16_nul_truncated::<256>(&payload.body),
-            dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+            uFlags: NIF_TIP | NIF_MESSAGE,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            szTip: encode_utf16_nul_truncated::<128>(tip),
             ..Default::default()
         };
-
-        // SAFETY: loads the OS-owned `LR_SHARED` embedded app icon (`RT_GROUP_ICON 1`) when
-        // present and passes `&raw const nid` synchronously to `Shell_NotifyIconW`.
+        if let Some(hicon) = load_embedded_small_icon() {
+            nid.hIcon = hicon;
+            nid.uFlags |= NIF_ICON;
+        }
+        if let Some((title, body)) = info {
+            nid.uFlags |= NIF_INFO;
+            nid.szInfoTitle = encode_utf16_nul_truncated::<64>(title);
+            nid.szInfo = encode_utf16_nul_truncated::<256>(body);
+            nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        }
+        // SAFETY: `nid` is initialized for the synchronous `Shell_NotifyIconW` call on valid `host_hwnd`.
         unsafe {
-            if let Ok(instance) = GetModuleHandleW(None) {
-                let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-                let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-                if let Ok(handle) = LoadImageW(
-                    Some(instance.into()),
-                    PCWSTR(std::ptr::without_provenance::<u16>(usize::from(
-                        crate::app_icon::APP_ICON_RESOURCE_ID,
-                    ))),
-                    IMAGE_ICON,
-                    cx,
-                    cy,
-                    LR_SHARED,
-                ) {
-                    nid.hIcon = HICON(handle.0);
-                    nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
-                }
-            }
             if !Shell_NotifyIconW(NIM_MODIFY, &raw const nid).as_bool() {
                 let _ = Shell_NotifyIconW(NIM_ADD, &raw const nid);
             }
         }
+    }
+
+    fn remove_tray_icon(host_hwnd: HWND) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+            hWnd: host_hwnd,
+            uID: TRAY_NOTIFICATION_ICON_ID,
+            ..Default::default()
+        };
+        // SAFETY: deletes the tray icon previously registered on `host_hwnd`.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &raw const nid);
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_TRAY_CALLBACK {
+            let event = (lparam.0 as u32) & 0xFFFF;
+            if matches!(
+                event,
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_BALLOONUSERCLICK
+            ) {
+                let _ = restore_from_tray();
+                return LRESULT(0);
+            }
+            if event == WM_RBUTTONUP {
+                // SAFETY: creates a short-lived Win32 popup menu at cursor coordinates, handles the
+                // chosen command synchronously via `TPM_RETURNCMD`, and destroys the menu immediately.
+                unsafe {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let open_label = HSTRING::from("Open EcclesiaMail");
+                        let quit_label = HSTRING::from("Exit EcclesiaMail");
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN, &open_label);
+                        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, &quit_label);
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&raw mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+                        let chosen = TrackPopupMenu(
+                            menu,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                            pt.x,
+                            pt.y,
+                            None,
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(menu);
+                        if chosen.0 as usize == TRAY_CMD_OPEN {
+                            let _ = restore_from_tray();
+                        } else if chosen.0 as usize == TRAY_CMD_QUIT {
+                            remove_tray_icon(hwnd);
+                            std::process::exit(0);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        // SAFETY: forwards all unhandled Win32 messages to the default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn ensure_tray_host_started() -> Option<HWND> {
+        let existing = TRAY_HOST_HWND.load(Ordering::Acquire);
+        if existing != 0 {
+            return Some(HWND(existing as *mut _));
+        }
+        // Never spawn a tray host when no visible GUI window exists (headless tests / CLI).
+        if find_visible_process_windows().is_empty()
+            && HIDDEN_MAIN_HWND.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        if TRAY_HOST_STARTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("ecclesiamail-tray".to_owned())
+                .spawn(|| {
+                    // SAFETY: registers a private message-only Win32 window class and runs its
+                    // dedicated message loop for system-tray click and context-menu notifications.
+                    unsafe {
+                        let Ok(instance) = GetModuleHandleW(None) else {
+                            TRAY_HOST_STARTED.store(false, Ordering::Release);
+                            return;
+                        };
+                        let class_name = HSTRING::from("EcclesiaMailTrayHostWindow");
+                        let wc = WNDCLASSW {
+                            lpfnWndProc: Some(tray_wnd_proc),
+                            hInstance: instance.into(),
+                            lpszClassName: PCWSTR(class_name.as_ptr()),
+                            ..Default::default()
+                        };
+                        let _ = RegisterClassW(&raw const wc);
+                        let Ok(hwnd) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            &class_name,
+                            &class_name,
+                            WINDOW_STYLE(0),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(HWND_MESSAGE),
+                            None,
+                            Some(instance.into()),
+                            None,
+                        ) else {
+                            TRAY_HOST_STARTED.store(false, Ordering::Release);
+                            return;
+                        };
+                        TRAY_HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+                        if super::is_tray_mode_enabled() {
+                            install_or_update_tray_icon(
+                                hwnd,
+                                "EcclesiaMail - Private Local-First Mail",
+                                None,
+                            );
+                        }
+                        let mut msg = MSG::default();
+                        while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+                            let _ = TranslateMessage(&raw const msg);
+                            let _ = DispatchMessageW(&raw const msg);
+                        }
+                    }
+                });
+        }
+        let raw = TRAY_HOST_HWND.load(Ordering::Acquire);
+        (raw != 0).then_some(HWND(raw as *mut _))
+    }
+
+    pub(super) fn sync_tray_presence(enabled: bool) {
+        if enabled {
+            if let Some(hwnd) = ensure_tray_host_started() {
+                install_or_update_tray_icon(hwnd, "EcclesiaMail - Private Local-First Mail", None);
+            }
+        } else {
+            let raw = TRAY_HOST_HWND.load(Ordering::Acquire);
+            if raw != 0 {
+                remove_tray_icon(HWND(raw as *mut _));
+            }
+            let _ = restore_from_tray();
+        }
+    }
+
+    pub(super) fn hide_to_tray() -> bool {
+        let windows = find_visible_process_windows();
+        let Some(&main_hwnd) = windows.first() else {
+            return false;
+        };
+        let host_hwnd = ensure_tray_host_started().unwrap_or(main_hwnd);
+        let hint = if !TRAY_HINT_SHOWN.swap(true, Ordering::AcqRel) {
+            Some((
+                "EcclesiaMail is running in the background",
+                "Click the EcclesiaMail tray icon any time to reopen your inbox.",
+            ))
+        } else {
+            None
+        };
+        install_or_update_tray_icon(host_hwnd, "EcclesiaMail (Running in tray)", hint);
+        HIDDEN_MAIN_HWND.store(main_hwnd.0 as isize, Ordering::Release);
+        // SAFETY: `main_hwnd` is an active top-level window belonging to the current process.
+        unsafe {
+            let _ = ShowWindow(main_hwnd, SW_HIDE);
+        }
+        true
+    }
+
+    pub(super) fn restore_from_tray() -> bool {
+        let saved = HIDDEN_MAIN_HWND.swap(0, Ordering::AcqRel);
+        let target = if saved != 0 {
+            Some(HWND(saved as *mut _))
+        } else {
+            find_visible_process_windows().first().copied()
+        };
+        let Some(hwnd) = target else {
+            return false;
+        };
+        // SAFETY: `hwnd` belongs to the current process and is being restored to visible focus.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    pub(super) fn dispatch_balloon(payload: &NotificationPayload) {
+        let tray_raw = TRAY_HOST_HWND.load(Ordering::Acquire);
+        let hwnd = if tray_raw != 0 {
+            HWND(tray_raw as *mut _)
+        } else {
+            let windows = find_visible_process_windows();
+            if let Some(&w) = windows.first() {
+                w
+            } else {
+                let hidden = HIDDEN_MAIN_HWND.load(Ordering::Acquire);
+                if hidden != 0 {
+                    HWND(hidden as *mut _)
+                } else {
+                    return;
+                }
+            }
+        };
+
+        install_or_update_tray_icon(hwnd, "EcclesiaMail", Some((&payload.title, &payload.body)));
     }
 }
 
@@ -531,6 +821,13 @@ mod tests {
 
         let empty = NotificationPayload::default();
         assert!(!dispatch_desktop_notification(&empty, &quiet, 10, true));
+
+        set_tray_mode(true);
+        assert!(is_tray_mode_enabled());
+        assert!(!hide_main_window_to_tray());
+        assert!(!restore_main_window_from_tray());
+        set_tray_mode(false);
+        assert!(!is_tray_mode_enabled());
     }
 
     #[test]

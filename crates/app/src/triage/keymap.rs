@@ -45,6 +45,10 @@ pub enum CommandAction {
     Undo,
     /// Focus vault search bar (`/`).
     FocusSearch,
+    /// Find text inside the open conversation (`mod+f`).
+    FindInMessage,
+    /// Open the selected conversation in an independent pop-out reader window.
+    PopoutReader,
     /// Toggle light vs dark message canvas (`d`).
     ToggleSurface,
     /// Toggle Mode A Structured Grid vs Mode B Editorial Reader.
@@ -89,7 +93,7 @@ pub enum CommandAction {
 
 /// Complete ordered list of commands exposed in the Command Palette and Shortcuts Settings tab,
 /// grouped contiguously by palette section (`Triage`, `Preferences`, `View`, `Workspace`).
-pub const ALL_COMMANDS: [CommandAction; 34] = [
+pub const ALL_COMMANDS: [CommandAction; 36] = [
     // Triage
     CommandAction::Compose,
     CommandAction::Reply,
@@ -110,6 +114,8 @@ pub const ALL_COMMANDS: [CommandAction; 34] = [
     CommandAction::OpenOnboarding,
     // View
     CommandAction::FocusSearch,
+    CommandAction::FindInMessage,
+    CommandAction::PopoutReader,
     CommandAction::ToggleSurface,
     CommandAction::ToggleReaderMode,
     CommandAction::ToggleFocusMode,
@@ -149,6 +155,8 @@ impl CommandAction {
             Self::ToggleRead => "mark_unread",
             Self::Undo => "undo",
             Self::FocusSearch => "search",
+            Self::FindInMessage => "find_in_message",
+            Self::PopoutReader => "popout_reader",
             Self::ToggleSurface => "toggle_surface",
             Self::ToggleReaderMode => "reader_mode",
             Self::ToggleFocusMode => "toggle_focus_mode",
@@ -196,6 +204,8 @@ impl CommandAction {
             Self::ToggleRead => "command.mark_unread",
             Self::Undo => "command.undo",
             Self::FocusSearch => "command.search",
+            Self::FindInMessage => "command.find_in_message",
+            Self::PopoutReader => "command.popout_reader",
             Self::ToggleSurface => "command.toggle_surface",
             Self::ToggleReaderMode => "command.reader_mode",
             Self::ToggleFocusMode => "viewport.focus_mode",
@@ -236,6 +246,7 @@ impl CommandAction {
             Self::ToggleStar => "s",
             Self::Undo => "u",
             Self::FocusSearch => "/",
+            Self::FindInMessage => "mod+f",
             Self::ToggleSurface => "d",
             Self::ToggleFocusMode => "shift+f",
             Self::Print => "mod+p",
@@ -283,6 +294,8 @@ impl CommandAction {
             | Self::ToggleRead
             | Self::Undo => "palette.group_triage",
             Self::FocusSearch
+            | Self::FindInMessage
+            | Self::PopoutReader
             | Self::ToggleSurface
             | Self::ToggleReaderMode
             | Self::ToggleFocusMode
@@ -326,6 +339,12 @@ pub fn execute_command(store: AppStore, action: CommandAction) {
         CommandAction::ToggleRead => store.toggle_read_selected(),
         CommandAction::Undo => store.undo_last(),
         CommandAction::FocusSearch => store.focus_search_input(),
+        CommandAction::FindInMessage => store.open_find_in_message(),
+        CommandAction::PopoutReader => {
+            if let Some(tid) = store.selected_thread_id.get_untracked() {
+                store.open_popout_reader(tid);
+            }
+        }
         CommandAction::ToggleSurface => store.toggle_message_surface(),
         CommandAction::ToggleReaderMode => store.toggle_reader_mode(),
         CommandAction::ToggleFocusMode => store.toggle_focus_mode(),
@@ -407,6 +426,14 @@ pub fn bind_workspace_shortcuts(store: AppStore, search_ref: ComponentRef<nsh_ui
     on_key_with("mod+u", always, move |_| {
         if not_recording() && store.active_section.get_untracked() == WorkspaceSection::Mail {
             execute_command(store, CommandAction::ViewRawSource);
+        }
+    });
+    on_key_with("mod+f", always, move |_| {
+        if not_recording()
+            && !store.any_modal_open()
+            && store.active_section.get_untracked() == WorkspaceSection::Mail
+        {
+            execute_command(store, CommandAction::FindInMessage);
         }
     });
     on_key_with("mod+,", always, move |_| {

@@ -32,6 +32,8 @@ use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 
 use crate::app_icon::{preview_data_uri, refresh_open_window_icons};
+use crate::composer::signature_builder::html_signature_builder_card;
+use crate::dav_sync::{DavAccountConfig, DavAuth, DavProviderPreset};
 use crate::i18n::{AppLanguage, current_direction};
 use crate::state::{
     AppStore, ListDensity, ReadingPaneLayout, SidebarMode, ThreadStyle, toggle_contrast,
@@ -1399,8 +1401,15 @@ fn appearance_tab(store: AppStore) -> View {
 }
 
 fn accounts_tab(store: AppStore) -> View {
-    let signature_draft = signal(store.custom_signature_text.get_untracked());
     let vacation_draft = signal(store.vacation_responder_message.get_untracked());
+    let dav_preset = signal(DavProviderPreset::AsterBridge);
+    let dav_user = signal(String::new());
+    let dav_secret = signal(String::new());
+    let dav_custom_url = signal(String::new());
+    let dav_preset_items: Vec<SelectItem> = DavProviderPreset::ALL
+        .iter()
+        .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
+        .collect();
 
     view()
         .gap(px(10.0))
@@ -1515,37 +1524,204 @@ fn accounts_tab(store: AppStore) -> View {
                     move || store.open_onboarding(),
                 )),
         )
+        .child(html_signature_builder_card(store))
         .child(
             ui_card()
+                .test_id("dav-sync-settings-card")
+                .gap_2p5()
                 .child(
-                    text(move || t!("settings.signature_custom"))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    ui_textarea(
-                        signature_draft,
-                        move || SharedString::from(t!("composer.signature_default")),
-                        72.0,
-                    )
-                    .test_id("settings-signature-input"),
-                )
-                .child(
-                    view().flex_row().justify_end().child(
-                        ui_button(
-                            "Save",
-                            ButtonVariant::Secondary,
-                            ControlSize::Sm,
-                            Some(UiIcon::Save),
-                            move || {
-                                store.save_custom_signature(&signature_draft.get_untracked());
-                                store.cues.play(CueKind::Commit);
-                            },
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .gap_0p5()
+                                .child(
+                                    text(move || t!("dav.settings_title"))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(
+                                    text(move || t!("dav.settings_desc"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
                         )
-                        .test_id("settings-signature-save-btn"),
-                    ),
-                ),
+                        .child(
+                            ui_button(
+                                move || {
+                                    SharedString::from(if store.dav_syncing.get() {
+                                        t!("dav.syncing_btn")
+                                    } else {
+                                        t!("dav.sync_now_btn")
+                                    })
+                                },
+                                ButtonVariant::Secondary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Refresh),
+                                move || store.sync_dav_accounts_now(),
+                            )
+                            .disabled(move || store.dav_syncing.get())
+                            .test_id("dav-sync-now-btn"),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui_select(
+                                dav_preset_items,
+                                move || Some(SharedString::from(dav_preset.get().id())),
+                                move || SharedString::from(t!(dav_preset.get().label_key())),
+                                move || Some(SharedString::from(t!("dav.preset_label"))),
+                                move |next: &Option<SharedString>| {
+                                    if let Some(id) = next {
+                                        dav_preset.set(DavProviderPreset::from_id(id.as_ref()));
+                                    }
+                                },
+                            )
+                            .min_w(px(180.0))
+                            .test_id("dav-preset-select"),
+                        )
+                        .child(
+                            ui_input(
+                                dav_user,
+                                move || SharedString::from(t!("dav.username_placeholder")),
+                                ControlSize::Sm,
+                            )
+                            .flex_1()
+                            .min_w(px(160.0)),
+                        )
+                        .child(
+                            ui_input(
+                                dav_secret,
+                                move || SharedString::from(t!("dav.password_placeholder")),
+                                ControlSize::Sm,
+                            )
+                            .masked(true)
+                            .flex_1()
+                            .min_w(px(160.0)),
+                        ),
+                )
+                .child(when(
+                    move || {
+                        matches!(
+                            dav_preset.get(),
+                            DavProviderPreset::Nextcloud | DavProviderPreset::Custom
+                        )
+                    },
+                    move || {
+                        ui_input(
+                            dav_custom_url,
+                            move || SharedString::from(t!("dav.custom_url_placeholder")),
+                            ControlSize::Sm,
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(when(
+                            move || store.dav_last_status.with(Option::is_some),
+                            move || {
+                                text(move || store.dav_last_status.get().unwrap_or_default())
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(
+                            ui_button(
+                                move || SharedString::from(t!("dav.add_account_btn")),
+                                ButtonVariant::Primary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Plus),
+                                move || {
+                                    let preset = dav_preset.get_untracked();
+                                    let user = dav_user.get_untracked();
+                                    let secret = dav_secret.get_untracked();
+                                    if user.trim().is_empty()
+                                        && preset != DavProviderPreset::AsterBridge
+                                    {
+                                        return;
+                                    }
+                                    let mut cfg = if preset == DavProviderPreset::AsterBridge {
+                                        DavAccountConfig::for_aster_bridge(
+                                            user.trim().to_owned(),
+                                            secret,
+                                        )
+                                    } else {
+                                        DavAccountConfig::for_preset(
+                                            preset,
+                                            user.trim().to_owned(),
+                                            DavAuth::Basic {
+                                                username: user.trim().to_owned(),
+                                                password: secret,
+                                            },
+                                        )
+                                    };
+                                    let custom = dav_custom_url.get_untracked();
+                                    if !custom.trim().is_empty() {
+                                        cfg.caldav_url = Some(custom.trim().to_owned());
+                                        cfg.carddav_url = Some(custom.trim().to_owned());
+                                    }
+                                    store.save_dav_config(cfg);
+                                    dav_secret.set(String::new());
+                                },
+                            )
+                            .test_id("dav-add-btn"),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let cfgs = store.dav_configs.get();
+                    if cfgs.is_empty() {
+                        return view().into_element();
+                    }
+                    let mut list = view().gap_1p5();
+                    for (idx, cfg) in cfgs.into_iter().enumerate() {
+                        let label = format!(
+                            "{} ({})",
+                            t!(cfg.preset.label_key()),
+                            if cfg.username.is_empty() {
+                                "127.0.0.1:1081"
+                            } else {
+                                cfg.username.as_str()
+                            }
+                        );
+                        list = list.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(label)
+                                        .text_xs()
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(ui_button(
+                                    move || SharedString::from(t!("settings.account_remove")),
+                                    ButtonVariant::Ghost,
+                                    ControlSize::Sm,
+                                    Some(UiIcon::Trash),
+                                    move || store.remove_dav_config(idx),
+                                )),
+                        );
+                    }
+                    list.into_element()
+                })),
         )
         .child(
             ui_card()
@@ -1732,6 +1908,17 @@ fn privacy_tab(store: AppStore) -> View {
                             );
                         },
                     ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.close_to_tray")),
+                    move || SharedString::from(t!("settings.close_to_tray_desc")),
+                    ui_switch(
+                        move || store.close_to_tray.get(),
+                        move || Some(SharedString::from(t!("settings.close_to_tray"))),
+                        move |on: &bool| store.set_close_to_tray(*on),
+                    )
+                    .test_id("settings-close-to-tray-switch"),
                 )),
         )
         .child(
@@ -1888,8 +2075,8 @@ fn privacy_tab(store: AppStore) -> View {
                             move || {
                                 let em = e2ee_email.get_untracked();
                                 let pk = e2ee_pubkey.get_untracked();
-                                match store.import_recipient_pqc_key(&em, &pk) {
-                                    Ok(()) => {
+                                match store.import_public_key_text(&em, &pk) {
+                                    Ok(_) => {
                                         e2ee_error.set(None);
                                         e2ee_email.set(String::new());
                                         e2ee_pubkey.set(String::new());

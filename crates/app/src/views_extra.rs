@@ -1125,9 +1125,12 @@ pub fn move_to_modal(store: AppStore) -> impl IntoElement {
     )
 }
 
-/// Renders the `h` Snooze preset picker modal offering four scheduling presets with Undo support.
+/// Renders the `h` Snooze preset picker modal offering four scheduling presets plus a custom
+/// date/time picker (`YYYY-MM-DD HH:MM`) with automatic wakeup and Undo support.
 pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
     let close = move || store.snooze_picker_open.set(false);
+    let custom_dt_input = signal(String::new());
+    let custom_error = signal(false);
     let presets: [(&'static str, &'static str); 4] = [
         ("triage.snooze_later_today", "snooze-preset-today"),
         ("triage.snooze_tomorrow", "snooze-preset-tomorrow"),
@@ -1142,7 +1145,7 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
         dialog_card(
             view()
                 .test_id("snooze-picker-modal")
-                .w(px(400.0))
+                .w(px(420.0))
                 .child(dialog_close_button(close))
                 .child(dialog_header(
                     view()
@@ -1159,21 +1162,83 @@ pub fn snooze_picker_modal(store: AppStore) -> impl IntoElement {
                         ),
                 ))
                 .child(ui_separator())
-                .child(dialog_body().gap_1p5().children(presets.iter().map(
-                    |&(label_key, tid)| {
-                        ui_nav_row(
-                            UiIcon::Clock,
-                            move || SharedString::from(t!(label_key)),
-                            || false,
-                            || None,
-                            move || {
-                                let label = t!(label_key);
-                                store.snooze_selected_thread(&label);
-                            },
-                        )
-                        .test_id(tid)
-                    },
-                ))),
+                .child(
+                    dialog_body()
+                        .gap_1p5()
+                        .children(presets.iter().map(|&(label_key, tid)| {
+                            ui_nav_row(
+                                UiIcon::Clock,
+                                move || SharedString::from(t!(label_key)),
+                                || false,
+                                || None,
+                                move || {
+                                    let label = t!(label_key);
+                                    store.snooze_selected_thread(&label);
+                                },
+                            )
+                            .test_id(tid)
+                        }))
+                        .child(ui_separator())
+                        .child(
+                            view()
+                                .gap_1p5()
+                                .child(
+                                    text(move || t!("triage.snooze_custom_label"))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            ui_input(
+                                                custom_dt_input,
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "triage.snooze_custom_placeholder"
+                                                    ))
+                                                },
+                                                ControlSize::Sm,
+                                            )
+                                            .flex_1()
+                                            .test_id("snooze-custom-datetime-input"),
+                                        )
+                                        .child(
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "triage.snooze_custom_apply"
+                                                    ))
+                                                },
+                                                ButtonVariant::Primary,
+                                                ControlSize::Sm,
+                                                Some(UiIcon::Clock),
+                                                move || {
+                                                    let raw = custom_dt_input.get_untracked();
+                                                    if let Some(ts) = crate::state::parse_custom_snooze_datetime_ms(&raw) {
+                                                        custom_error.set(false);
+                                                        store.snooze_selected_thread_until(
+                                                            raw.trim(),
+                                                            Some(ts),
+                                                        );
+                                                    } else {
+                                                        custom_error.set(true);
+                                                    }
+                                                },
+                                            )
+                                            .test_id("snooze-custom-apply-btn"),
+                                        ),
+                                )
+                                .child(when(custom_error, move || {
+                                    text(move || t!("triage.snooze_custom_invalid"))
+                                        .text_xs()
+                                        .text_color(move || theme().destructive)
+                                })),
+                        ),
+                ),
         ),
     )
 }

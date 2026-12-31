@@ -14,8 +14,11 @@ use std::collections::BTreeSet;
 use ecclesiamail_core::{MailboxRole, ProviderBrand};
 use ecclesiamail_sync::dossier::RelationshipCadence;
 use nsh_base::theme;
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
+use crate::crypto_bridge::MessageCryptoStatus;
+use crate::find_in_message::find_in_message_bar;
 use crate::state::{
     AppStore, ComposerOpenMode, ConversationMessage, ReaderMode, ThreadStyle, WorkspaceSection,
 };
@@ -48,6 +51,20 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
     .test_id("email-viewport")
     .child(viewport_header(store))
     .child(ui_separator())
+    .child(
+        view()
+            .w_full()
+            .px_4()
+            .pt_1p5()
+            .items_end()
+            .child(find_in_message_bar(store.find_in_message, move || {
+                store
+                    .selected_thread_id
+                    .get()
+                    .map(|tid| store.searchable_text_for_thread(&tid))
+                    .unwrap_or_default()
+            })),
+    )
     .child(
         scroll()
             .flex_1()
@@ -127,9 +144,88 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             .map(|r| r.account_email.clone())
                             .unwrap_or_default();
                         let row_is_pinned = row_meta.as_ref().is_some_and(|r| r.is_pinned);
-                        if conv.len() > 1 || row_brand != ProviderBrand::LocalVault || row_is_pinned
+                        let bimi_badge = store.bimi_badge_for_thread(&tid);
+                        let crypto_report = store.crypto_report_for_thread(&tid);
+                        let has_crypto_badge = crypto_report
+                            .as_ref()
+                            .is_some_and(|r| !matches!(r.status, MessageCryptoStatus::Unsigned));
+                        if conv.len() > 1
+                            || row_brand != ProviderBrand::LocalVault
+                            || row_is_pinned
+                            || bimi_badge.is_some()
+                            || has_crypto_badge
                         {
                             let mut meta_bar = view().flex_row().flex_wrap().items_center().gap_2();
+                            if let Some(badge) = bimi_badge {
+                                let uri = badge.to_data_uri();
+                                let label = if badge.vmc_verified {
+                                    t!(
+                                        "bimi.verified_vmc_badge",
+                                        brand = badge.brand_label.as_str()
+                                    )
+                                } else {
+                                    t!(
+                                        "bimi.verified_brand_badge",
+                                        brand = badge.brand_label.as_str()
+                                    )
+                                };
+                                meta_bar = meta_bar.child(
+                                    view()
+                                        .test_id("viewport-bimi-badge")
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(999.0))
+                                        .bg(move || theme().muted.opacity(0.65))
+                                        .child(
+                                            image(ImageSrc::from(SharedString::from(uri)))
+                                                .w(px(15.0))
+                                                .h(px(15.0))
+                                                .rounded_sm()
+                                                .object_fit(ResizeMode::Contain)
+                                                .accessibility_elements_hidden(true),
+                                        )
+                                        .child(
+                                            text(label)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                );
+                            }
+                            if let Some(report) = crypto_report
+                                .filter(|r| !matches!(r.status, MessageCryptoStatus::Unsigned))
+                            {
+                                let tone = match report.status {
+                                    MessageCryptoStatus::VerifiedEncrypted
+                                    | MessageCryptoStatus::VerifiedSigned => BadgeTone::Encrypted,
+                                    MessageCryptoStatus::EncryptedOnly => BadgeTone::Primary,
+                                    MessageCryptoStatus::UntrustedSignature => BadgeTone::Warning,
+                                    MessageCryptoStatus::DecryptionFailed(_) => BadgeTone::Danger,
+                                    MessageCryptoStatus::Unsigned => BadgeTone::Neutral,
+                                };
+                                let label_key = report.status.label_key();
+                                let proto_key = report.protocol.map(|p| p.label_key());
+                                meta_bar = meta_bar.child(
+                                    ui_badge(
+                                        move || {
+                                            let proto_suffix = proto_key
+                                                .map(|k| format!(" ({})", t!(k)))
+                                                .unwrap_or_default();
+                                            SharedString::from(format!(
+                                                "{}{}",
+                                                t!(label_key),
+                                                proto_suffix
+                                            ))
+                                        },
+                                        tone,
+                                        Some(UiIcon::Lock),
+                                    )
+                                    .test_id("viewport-crypto-badge"),
+                                );
+                            }
                             if row_brand != ProviderBrand::LocalVault {
                                 meta_bar = meta_bar.child(
                                     view()
@@ -484,6 +580,32 @@ fn viewport_header(store: AppStore) -> impl IntoElement {
                 ))
                 .child(
                     ui_icon_button_sized(
+                        UiIcon::Search,
+                        24.0,
+                        move || Some(SharedString::from(t!("command.find_in_message"))),
+                        ControlSize::Lg,
+                        move || store.find_in_message.with(|f| f.open),
+                        move || store.open_find_in_message(),
+                    )
+                    .test_id("viewport-find-btn"),
+                )
+                .child(
+                    ui_icon_button_sized(
+                        UiIcon::ExternalLink,
+                        24.0,
+                        move || Some(SharedString::from(t!("command.popout_reader"))),
+                        ControlSize::Lg,
+                        || false,
+                        move || {
+                            if let Some(tid) = store.selected_thread_id.get_untracked() {
+                                store.open_popout_reader(tid);
+                            }
+                        },
+                    )
+                    .test_id("viewport-popout-btn"),
+                )
+                .child(
+                    ui_icon_button_sized(
                         UiIcon::Code,
                         28.0,
                         move || Some(SharedString::from(t!("viewport.source_btn"))),
@@ -522,6 +644,22 @@ fn viewport_more_menu(store: AppStore) -> impl IntoElement {
                     .text_color(move || theme().foreground),
             ),
     )
+    .child(ui_menu_item(
+        move || SharedString::from(t!("command.find_in_message")),
+        Some(UiIcon::Search),
+        Some(SharedString::from(key_label("mod+f"))),
+        move || store.open_find_in_message(),
+    ))
+    .child(ui_menu_item(
+        move || SharedString::from(t!("command.popout_reader")),
+        Some(UiIcon::ExternalLink),
+        None,
+        move || {
+            if let Some(tid) = store.selected_thread_id.get_untracked() {
+                store.open_popout_reader(tid);
+            }
+        },
+    ))
     .child(ui_menu_item(
         move || SharedString::from(t!("viewport.print_btn")),
         Some(UiIcon::Printer),

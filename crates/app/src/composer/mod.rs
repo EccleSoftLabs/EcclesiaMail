@@ -4,6 +4,8 @@
 //! collapsible `Cc`/`Bcc` fields, `/` slash commands, multi-alias From & signature selector,
 //! native file attachment picker, draft auto-save, Send Later presets menu, and 5-60s Undo-Send.
 
+pub mod rich_html;
+pub mod signature_builder;
 pub mod slash;
 
 use std::time::Duration;
@@ -11,10 +13,14 @@ use std::time::Duration;
 use ecclesiamail_core::{
     DraftAttachment, LintCode, LintError, ProviderBrand, ProviderKind, build_and_lint_rfc5322,
 };
-use nsh_base::rich_editor::view::rich_editor;
+use nsh_base::rich_editor::view::{RichEditorPastedFiles, rich_editor};
 use nsh_base::{SelectItem, theme};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
+use crate::composer::rich_html::{
+    RichHtmlEditorHandle, plain_text_to_html_fragment, rich_bubble_menu, rich_formatting_toolbar,
+};
 use crate::composer::slash::slash_command_bar;
 use crate::state::{AppStore, SignaturePreset};
 use crate::theme::warning;
@@ -262,12 +268,25 @@ fn composer_surface(
     docked: bool,
 ) -> View {
     let slash_open = signal(false);
-    let rich_mode = signal(false);
+    // Pure-Rust WYSIWYG Rich HTML mode is ON by default on desktop; headless tests keep textarea.
+    let rich_mode = signal(data_dir().is_some());
+    let rich_rev = signal(0u64);
+    let initial_html = {
+        let h = store.draft_html.get_untracked();
+        if h.trim().is_empty() {
+            plain_text_to_html_fragment(&store.draft_body.get_untracked())
+        } else {
+            h
+        }
+    };
+    let rich_handle = RichHtmlEditorHandle::from_html(&initial_html);
     let show_cc_bcc = signal(
         !store.draft_cc.with_untracked(String::is_empty)
             || !store.draft_bcc.with_untracked(String::is_empty),
     );
     let send_error = signal(None::<SharedString>);
+
+    let rich_handle_for_img = rich_handle.clone();
 
     let lint_status = computed(move || {
         let _from = store.draft_from.get();
@@ -338,10 +357,34 @@ fn composer_surface(
         items
     });
 
-    let sig_items: Vec<SelectItem> = SignaturePreset::ALL
-        .iter()
-        .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
-        .collect();
+    let sig_items = computed(move || {
+        let mut items: Vec<SelectItem> = Vec::new();
+        store.html_signatures.with(|list| {
+            if !list.is_empty() {
+                items.push(SelectItem::new("__auto__", t!("signature.composer_auto")));
+                for sig in list {
+                    items.push(SelectItem::new(
+                        format!("html:{}", sig.id),
+                        sig.name.clone(),
+                    ));
+                }
+                items.push(SelectItem::new("__none__", t!("composer.signature_none")));
+            }
+        });
+        if items.is_empty() {
+            for s in SignaturePreset::ALL {
+                items.push(SelectItem::new(s.id(), t!(s.label_key())));
+            }
+        }
+        items
+    });
+
+    let rich_handle_for_toggle = rich_handle.clone();
+    let rich_handle_for_view = rich_handle.clone();
+    let rich_handle_for_change = rich_handle.clone();
+    let rich_handle_for_paste = rich_handle.clone();
+    let rich_handle_for_bubble = rich_handle.clone();
+    let rich_handle_for_discard = rich_handle;
 
     let base = if docked {
         view().w_full().min_w(px(0.0)).relative()
@@ -400,7 +443,23 @@ fn composer_surface(
                         ButtonVariant::Ghost,
                         ControlSize::Sm,
                         None,
-                        move || rich_mode.update(|v| *v = !*v),
+                        move || {
+                            let next = !rich_mode.get_untracked();
+                            if next {
+                                let html = store.draft_html.get_untracked();
+                                if html.trim().is_empty() {
+                                    rich_handle_for_toggle
+                                        .set_plain_text(&store.draft_body.get_untracked());
+                                } else {
+                                    rich_handle_for_toggle.set_html(&html);
+                                }
+                            } else {
+                                store.draft_html.set(rich_handle_for_toggle.to_html());
+                                store.draft_body.set(rich_handle_for_toggle.to_plain_text());
+                            }
+                            rich_mode.set(next);
+                            rich_rev.update(|n| *n += 1);
+                        },
                     ))
                     .child(
                         ui_icon_button(
@@ -481,14 +540,60 @@ fn composer_surface(
                 ))
                 .child(ui_select(
                     sig_items,
-                    move || Some(SharedString::from(store.draft_signature.get().id())),
-                    move || SharedString::from(t!(store.draft_signature.get().label_key())),
+                    move || {
+                        if store.html_signatures.with(|l| !l.is_empty()) {
+                            match store.draft_selected_signature_id.get() {
+                                None => Some(SharedString::from("__auto__")),
+                                Some(id) if id == "__none__" => {
+                                    Some(SharedString::from("__none__"))
+                                }
+                                Some(id) => Some(SharedString::from(format!("html:{id}"))),
+                            }
+                        } else {
+                            Some(SharedString::from(store.draft_signature.get().id()))
+                        }
+                    },
+                    move || {
+                        if store.html_signatures.with(|l| !l.is_empty()) {
+                            match store.draft_selected_signature_id.get() {
+                                None => SharedString::from(t!("signature.composer_auto")),
+                                Some(ref id) if id == "__none__" => {
+                                    SharedString::from(t!("composer.signature_none"))
+                                }
+                                Some(ref id) => store.html_signatures.with(|list| {
+                                    list.iter()
+                                        .find(|s| &s.id == id)
+                                        .map(|s| SharedString::from(s.name.clone()))
+                                        .unwrap_or_else(|| {
+                                            SharedString::from(t!("signature.composer_auto"))
+                                        })
+                                }),
+                            }
+                        } else {
+                            SharedString::from(t!(store.draft_signature.get().label_key()))
+                        }
+                    },
                     move || Some(SharedString::from(t!("composer.signature_default"))),
                     move |next: &Option<SharedString>| {
-                        if let Some(id) = next {
-                            store
-                                .draft_signature
-                                .set(SignaturePreset::from_id(id.as_ref()));
+                        if let Some(val) = next {
+                            let raw = val.as_ref();
+                            if raw == "__auto__" {
+                                store.draft_selected_signature_id.set(None);
+                                store.draft_signature.set(SignaturePreset::Standard);
+                            } else if raw == "__none__" {
+                                store
+                                    .draft_selected_signature_id
+                                    .set(Some("__none__".to_owned()));
+                                store.draft_signature.set(SignaturePreset::None);
+                            } else if let Some(sig_id) = raw.strip_prefix("html:") {
+                                store
+                                    .draft_selected_signature_id
+                                    .set(Some(sig_id.to_owned()));
+                                store.draft_signature.set(SignaturePreset::Standard);
+                            } else {
+                                store.draft_selected_signature_id.set(None);
+                                store.draft_signature.set(SignaturePreset::from_id(raw));
+                            }
                         }
                     },
                 )),
@@ -776,27 +881,113 @@ fn composer_surface(
         ))
         .child(
             when(rich_mode, move || {
+                let toolbar_ed = rich_handle_for_view.clone();
+                let view_session = rich_handle_for_view.session();
+                let chg_ed = rich_handle_for_change.clone();
+                let paste_ed = rich_handle_for_paste.clone();
+                let bubble_ed = rich_handle_for_bubble.clone();
+                let img_ed = rich_handle_for_img.clone();
                 view()
                     .w_full()
                     .min_w(px(0.0))
-                    .h(px(160.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(move || theme().input)
-                    .bg(move || theme().background)
-                    .p_2()
+                    .gap_2()
+                    .child(rich_formatting_toolbar(
+                        toolbar_ed,
+                        rich_rev,
+                        docked,
+                        move || {
+                            let ed_bg = img_ed.clone();
+                            spawn(async move {
+                                if let Ok(paths) = file_dialog()
+                                    .filter(FileFilter::new(
+                                        "Images",
+                                        ["png", "jpg", "jpeg", "gif", "webp"],
+                                    ))
+                                    .open_files()
+                                    .await
+                                    && let Some(path) = paths.first()
+                                    && let Ok(bytes) = std::fs::read(path)
+                                {
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("image.png");
+                                    let mime = guess_mime_from_ext(fname);
+                                    ed_bg.insert_image_bytes(&mime, &bytes, fname);
+                                    store.draft_html.set(ed_bg.to_html());
+                                    store.draft_body.set(ed_bg.to_plain_text());
+                                    rich_rev.update(|n| *n += 1);
+                                }
+                            });
+                        },
+                    ))
                     .child(
-                        rich_editor()
-                            .placeholder(Some(SharedString::from(t!("composer.body_placeholder"))))
-                            .accessibility_label(Some(SharedString::from(t!("composer.title"))))
-                            .flex_1(),
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .h(px(if docked { 200.0 } else { 260.0 }))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .p_2p5()
+                            .child(
+                                rich_editor()
+                                    .test_id("composer-body-input")
+                                    .editor(Some(view_session))
+                                    .placeholder(Some(SharedString::from(t!(
+                                        "composer.body_placeholder"
+                                    ))))
+                                    .accessibility_label(Some(SharedString::from(t!(
+                                        "composer.title"
+                                    ))))
+                                    .auto_correct(true)
+                                    .bubble_menu(Some(slot(rich_bubble_menu(
+                                        bubble_ed, rich_rev,
+                                    ))))
+                                    .on_change(move |_| {
+                                        store.draft_html.set(chg_ed.to_html());
+                                        store.draft_body.set(chg_ed.to_plain_text());
+                                        rich_rev.update(|n| *n += 1);
+                                    })
+                                    .on_selection_change(move |_| {
+                                        rich_rev.update(|n| *n += 1);
+                                    })
+                                    .on_paste_files(move |pasted: &RichEditorPastedFiles| {
+                                        let mut changed = false;
+                                        for file in &pasted.files {
+                                            if file.mime.starts_with("image/")
+                                                && !file.data.is_empty()
+                                            {
+                                                paste_ed.insert_image_bytes(
+                                                    &file.mime, &file.data, &file.name,
+                                                );
+                                                changed = true;
+                                            } else if !file.data.is_empty() {
+                                                store.draft_attachments.update(|list| {
+                                                    list.push(DraftAttachment {
+                                                        filename: file.name.clone(),
+                                                        content_type: file.mime.clone(),
+                                                        bytes: file.data.clone(),
+                                                    });
+                                                });
+                                            }
+                                        }
+                                        if changed {
+                                            store.draft_html.set(paste_ed.to_html());
+                                            store.draft_body.set(paste_ed.to_plain_text());
+                                            rich_rev.update(|n| *n += 1);
+                                        }
+                                    })
+                                    .flex_1(),
+                            ),
                     )
             })
             .otherwise(move || {
                 ui_textarea(
                     store.draft_body,
                     move || SharedString::from(t!("composer.body_placeholder")),
-                    160.0,
+                    if docked { 200.0 } else { 260.0 },
                 )
                 .test_id("composer-body-input")
             }),
@@ -905,6 +1096,9 @@ fn composer_surface(
                                     store.draft_cc.set(String::new());
                                     store.draft_bcc.set(String::new());
                                     store.draft_body.set(String::new());
+                                    store.draft_html.set(String::new());
+                                    store.draft_editing_message_id.set(None);
+                                    rich_handle_for_discard.set_plain_text("");
                                     store.draft_subject.set(String::new());
                                     store.draft_attachments.set(Vec::new());
                                     store.draft_send_later.set(None);

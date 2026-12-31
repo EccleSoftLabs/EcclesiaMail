@@ -18,6 +18,7 @@ use crate::calendar_ui::calendar_view;
 use crate::collab_ui::collab_view;
 use crate::composer::{composer_modal, undo_send_live_banner};
 use crate::dossier_ui::{contacts_section_view, dossier_drawer};
+use crate::find_in_message::{FindInMessageState, PopoutReaderSpec, find_in_message_bar};
 use crate::i18n::current_direction;
 use crate::onboarding::onboarding_modal;
 use crate::rules_ui::rules_view;
@@ -30,7 +31,7 @@ use crate::state::{
 use crate::theme::warning;
 use crate::triage::keymap::bind_workspace_shortcuts;
 use crate::triage::palette::{command_palette_modal, theme_picker_modal};
-use crate::triage::{sender_gate_view, triage_column};
+use crate::triage::{purge_confirm_dialog, sender_gate_view, triage_column};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, animate_structural_layout, icon, ui_alert, ui_button,
     ui_card, ui_icon_button, ui_icon_button_sized, ui_input, ui_separator,
@@ -288,8 +289,141 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
             move || store.update_dialog_open.get(),
             move || update_release_dialog(store),
         ))
+        .child(purge_confirm_dialog(store))
+        .child(popout_reader_windows_host(store))
         .child(phishing_confirm_modal(store))
         .child(store.toasts.view(on_toast_action))
+}
+
+/// Hosts independent top-level peer pop-out reader windows (`PopoutReaderSpec`) on desktop
+/// so users can read and compare multiple conversations side-by-side without blocking the main
+/// window.
+fn popout_reader_windows_host(store: AppStore) -> impl IntoElement {
+    when(
+        move || {
+            os().is_desktop()
+                && idiom() != nsh_core::platform::Idiom::Terminal
+                && !store.open_popout_threads.with(Vec::is_empty)
+        },
+        move || {
+            each(
+                store.open_popout_threads,
+                |tid| tid.as_str().to_owned(),
+                move |tid_sig, _| {
+                    let tid = tid_sig.get_untracked();
+                    let subject = store.threads.with_untracked(|rows| {
+                        rows.iter()
+                            .find(|r| r.thread_id == tid)
+                            .map(|r| r.subject.to_string())
+                            .unwrap_or_default()
+                    });
+                    let spec = PopoutReaderSpec::for_thread(tid.clone(), &subject);
+                    let find_state = signal(FindInMessageState::new());
+                    let spec_attrs = spec.clone();
+                    let tid_close = tid.clone();
+                    let tid_body = tid;
+
+                    nsh_core::element::desktop::window()
+                        .id(spec.window_id.clone())
+                        .kind(nsh_core::desktop::WindowKind::Normal)
+                        .modal(false)
+                        .title(spec.title.clone())
+                        .default_size(size(
+                            px(spec.default_width_pt as f32),
+                            px(spec.default_height_pt as f32),
+                        ))
+                        .attributes(move || {
+                            spec_attrs.window_attributes(find_state.with(|s| s.open))
+                        })
+                        .on_open_change(move |ev: &nsh_core::element::desktop::OpenChange| {
+                            if !ev.open {
+                                store.close_popout_reader(&tid_close);
+                            }
+                        })
+                        .content(move || {
+                            provide_context(store);
+                            let tid_search = tid_body.clone();
+                            let tid_render = tid_body.clone();
+                            let conv = store.conversation_messages(&tid_render);
+                            let title_text = spec.title.clone();
+                            let always = nsh_core::keymap::KeyOptions {
+                                when: nsh_core::keymap::When::Always,
+                                ..nsh_core::keymap::KeyOptions::default()
+                            };
+                            on_key_with("mod+f", always, move |_| {
+                                find_state.update(FindInMessageState::open);
+                            });
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .bg(move || theme().background)
+                                .direction(current_direction)
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_h(px(36.0))
+                                        .px_3()
+                                        .py_1()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .bg(move || theme().sidebar)
+                                        .window_drag(true)
+                                        .child(
+                                            text(title_text)
+                                                .flex_1()
+                                                .number_of_lines(1)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().sidebar_foreground),
+                                        ),
+                                )
+                                .child(ui_separator())
+                                .child(view().w_full().px_4().pt_1p5().items_end().child(
+                                    find_in_message_bar(find_state, move || {
+                                        store.searchable_text_for_thread(&tid_search)
+                                    }),
+                                ))
+                                .child(scroll().flex_1().min_h(px(0.0)).child(
+                                    view().p_6().gap_3().children(conv.into_iter().map(|m| {
+                                        ui_card()
+                                            .gap_1p5()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        text(m.sender_name)
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || {
+                                                                theme().card_foreground
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        text(m.date_label)
+                                                            .text_xs()
+                                                            .tabular_nums()
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                text(m.rendered_body_summary)
+                                                    .selectable(true)
+                                                    .text_sm()
+                                                    .text_color(move || theme().card_foreground),
+                                            )
+                                    })),
+                                ))
+                        })
+                },
+            )
+        },
+    )
 }
 
 fn vault_locked_recovery_screen(store: AppStore) -> impl IntoElement {

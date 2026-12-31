@@ -14,13 +14,15 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
 
+use crate::find_in_message::DestructivePurgeTarget;
 use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout, WorkspaceSection};
 use crate::triage::keymap::{CommandAction, execute_command};
 use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_badge_reactive, ui_button,
-    ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu, ui_menu_item,
-    ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_tooltip,
+    BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
+    dialog_close_button, dialog_header, dismissible_dialog, icon, ui_badge, ui_badge_reactive,
+    ui_button, ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu,
+    ui_menu_item, ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_tooltip,
 };
 
 /// Renders the persistent Outbox list when `MailboxRole::Outbox` or `MailFilterScope::Scheduled`
@@ -298,6 +300,33 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                 thread_list_view(store).into_element()
             }
         }))
+        .child(when(
+            move || {
+                store.has_connected_external_account()
+                    && store.active_mail_scope.get() != MailFilterScope::Scheduled
+                    && store.active_mailbox.get() != MailboxRole::Outbox
+            },
+            move || {
+                view()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_center()
+                    .border_t_1()
+                    .border_color(move || theme().border.opacity(0.6))
+                    .child(
+                        ui_button(
+                            move || SharedString::from(t!("triage.load_older_messages")),
+                            ButtonVariant::Ghost,
+                            ControlSize::Sm,
+                            Some(UiIcon::Refresh),
+                            move || store.load_older_messages(),
+                        )
+                        .test_id("load-older-messages-btn"),
+                    )
+            },
+        ))
         .child(when(
             move || !store.tip_dismissed.get(),
             move || {
@@ -721,6 +750,38 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                     )
                     .test_id("toolbar-undo-btn"),
                 )
+                .child(when(
+                    move || {
+                        DestructivePurgeTarget::from_mailbox(store.active_mailbox.get()).is_some()
+                            && store.active_mail_scope.get() == MailFilterScope::Mailbox
+                            && !store.threads.with(Vec::is_empty)
+                    },
+                    move || {
+                        ui_button(
+                            move || {
+                                let key = DestructivePurgeTarget::from_mailbox(
+                                    store.active_mailbox.get(),
+                                )
+                                .map_or(
+                                    "triage.empty_trash",
+                                    DestructivePurgeTarget::button_label_key,
+                                );
+                                SharedString::from(t!(key))
+                            },
+                            ButtonVariant::Danger,
+                            ControlSize::Sm,
+                            Some(UiIcon::Trash),
+                            move || {
+                                if let Some(target) = DestructivePurgeTarget::from_mailbox(
+                                    store.active_mailbox.get_untracked(),
+                                ) {
+                                    store.request_purge_mailbox(target);
+                                }
+                            },
+                        )
+                        .test_id("toolbar-empty-folder-btn")
+                    },
+                ))
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Refresh,
@@ -965,4 +1026,82 @@ pub fn sender_gate_view(store: AppStore) -> impl IntoElement {
                 )))
             }),
         )
+}
+
+/// Confirmation dialog shown before permanently purging Trash or Spam conversations.
+pub fn purge_confirm_dialog(store: AppStore) -> impl IntoElement {
+    let close = move || store.purge_confirm_target.set(None);
+
+    when(
+        move || store.purge_confirm_target.with(Option::is_some),
+        move || {
+            let target = store
+                .purge_confirm_target
+                .get_untracked()
+                .unwrap_or(DestructivePurgeTarget::Trash);
+            let count = store.count_threads_in_mailbox(target.mailbox_role());
+            dismissible_dialog(
+                t!(target.confirm_title_key()),
+                DialogPlacement::Centered { top: px(96.0) },
+                close,
+                dialog_card(
+                    view()
+                        .test_id("purge-confirm-dialog")
+                        .w(px(420.0))
+                        .child(dialog_close_button(close))
+                        .child(dialog_header(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(UiIcon::Trash, 16.0, move || theme().destructive))
+                                .child(
+                                    text(move || t!(target.confirm_title_key()))
+                                        .role(AccessibilityRole::Header)
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
+                                ),
+                        ))
+                        .child(ui_separator())
+                        .child(
+                            dialog_body()
+                                .gap_3()
+                                .child(
+                                    text(t!(target.confirm_body_key(), count = count.to_string()))
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || SharedString::from(t!("viewport.close")),
+                                            ButtonVariant::Outline,
+                                            ControlSize::Sm,
+                                            None,
+                                            close,
+                                        ))
+                                        .child(
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(
+                                                        t!(target.button_label_key()),
+                                                    )
+                                                },
+                                                ButtonVariant::Danger,
+                                                ControlSize::Sm,
+                                                Some(UiIcon::Trash),
+                                                move || store.confirm_purge_mailbox_permanently(),
+                                            )
+                                            .test_id("confirm-purge-btn"),
+                                        ),
+                                ),
+                        ),
+                ),
+            )
+        },
+    )
 }
