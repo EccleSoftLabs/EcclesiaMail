@@ -1225,5 +1225,15 @@
   "about.whats_new_v0100_item_2": "Calibrated Light and Dark icon stroke weights (Classic 1.75/1.65 px, Kubai Line 1.80/1.65 px, Light ink lightness 0.42) and normalized sidebar chevron, sort, and plus icon sizing uniformly across all four icon packs including Kubai Layered",
   "about.whats_new_v0100_item_3": "Completed all 43 audit reliability fixes: automatic startup sync, Gmail initial full-sync and 404 recovery, two-way remote flag and deletion reconciliation, persistent offline triage mutation replay, startup Outbox retry backoff, lossless Undo Send and 10-second draft autosave, and server Sent copy append",
   "about.whats_new_v0100_item_4": "Upgraded everyday workflows across all connected accounts: multi-account Undo, Block Sender, Rules, all-mailbox search, full-vault .mbox export with native Save As dialog, HTML-fallback snippets, temp-folder PDF printing, direct HTTPS image loading with privacy warning, and automatic cleanup of sample demo data on first real account",
-  "about.whats_new_v0100_item_5": "Added configurable Quiet Hours start and end hour pickers, persisted trusted S/MIME certificates for signature verification with management in Privacy Settings, honest local-only Snooze and offline Smart Features notices, and automatic cleanup of ephemeral test vault folders"
+  "about.whats_new_v0100_item_5": "Added configurable Quiet Hours start and end hour pickers, persisted trusted S/MIME certificates for signature verification with management in Privacy Settings, honest local-only Snooze and offline Smart Features notices, and automatic cleanup of ephemeral test vault folders",
+  "onboarding.get_app_password_btn": "Get App Password",
+  "onboarding.app_password_quick_hint": "For IMAP sign-in without OAuth2, paste a 16-character App Password above (spaces are stripped automatically; leave OTP empty).",
+  "onboarding.byo_oauth_secret_placeholder": "Client Secret (optional, for Google Desktop)",
+  "onboarding.oauth_setup_prompt": "Paste your %{provider} OAuth2 Client ID (and Client Secret for Google Desktop) below, then click Sign in with Browser.",
+  "onboarding.oauth_console_btn": "Create OAuth ID",
+  "about.whats_new_v0101_title": "Release v0.10.1",
+  "about.whats_new_v0101_date": "Dec 31, 2026",
+  "about.whats_new_v0101_item_1": "Fixed Gmail and Outlook IMAP host resolution so App Password sign-in connects to imap.gmail.com:993 and outlook.office365.com:993 instead of REST API URLs, and automatically heals already-saved profiles",
+  "about.whats_new_v0101_item_2": "Improved Gmail, Yahoo Mail, and iCloud App Password sign-in: auto-strips spaces from pasted 16-character App Passwords, warns clearly if an OTP code is entered on providers that reject password+OTP over IMAP, and surfaces exact server auth responses",
+  "about.whats_new_v0101_item_3": "Promoted Sign in with Browser (OAuth2 PKCE) and one-click Get App Password buttons directly into Step 2 of Add/Edit Account, and added Google Desktop Client Secret support plus optional build-time OAuth2 client credentials"
 }

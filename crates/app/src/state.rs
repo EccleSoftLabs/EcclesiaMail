@@ -7990,6 +7990,9 @@ impl AppStore {
                     merged_profile.use_xoauth2 = true;
                 }
             }
+            if merged_profile.oauth_client_secret.is_none() {
+                merged_profile.oauth_client_secret = prior.oauth_client_secret.clone();
+            }
             if merged_profile.proton_session.is_none()
                 && merged_profile.bridge_mode == prior.bridge_mode
             {

@@ -40,7 +40,10 @@ use ecclesiamail_protocols::{
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::oauth_flow::{OAuthProviderPreset, OAuthTokenSet, refresh_oauth2_access_token};
+use crate::oauth_flow::{
+    OAuthProviderPreset, OAuthTokenSet, builtin_oauth_client,
+    refresh_oauth2_access_token_with_secret,
+};
 use crate::sync_worker::{
     PersistedSyncCursors, RemoteSyncMutation, prioritize_remote_mailboxes,
     push_mutation_to_provider, resolve_remote_mailbox_for_role, watch_provider_push,
@@ -211,6 +214,9 @@ pub struct AccountConnectionProfile {
     /// Optional Bring-Your-Own OAuth2 `client_id`.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// Optional OAuth2 Desktop `client_secret` (required by Google Cloud Desktop OAuth clients).
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
     /// Sealed OAuth2 access + refresh token bundle for silent background renewal.
     #[serde(default)]
     pub oauth_tokens: Option<OAuthTokenSet>,
@@ -244,6 +250,10 @@ impl fmt::Debug for AccountConnectionProfile {
             .field("jmap_session_url", &self.jmap_session_url)
             .field("secret", &"[REDACTED]")
             .field(
+                "oauth_client_secret",
+                &self.oauth_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
                 "two_factor_code",
                 &self.two_factor_code.as_ref().map(|_| "[REDACTED]"),
             )
@@ -255,6 +265,9 @@ impl fmt::Debug for AccountConnectionProfile {
 impl Drop for AccountConnectionProfile {
     fn drop(&mut self) {
         self.secret.zeroize();
+        if let Some(sec) = &mut self.oauth_client_secret {
+            sec.zeroize();
+        }
         if let Some(code) = &mut self.two_factor_code {
             code.zeroize();
         }
@@ -274,6 +287,8 @@ pub struct ManualServerOverrides {
     pub smtp_port: Option<u16>,
     /// Optional Bring-Your-Own OAuth `client_id`.
     pub oauth_client_id: Option<String>,
+    /// Optional OAuth2 Desktop `client_secret` (required by Google Cloud Desktop OAuth clients).
+    pub oauth_client_secret: Option<String>,
     /// Optional OAuth2 token bundle obtained via one-click browser PKCE sign-in.
     pub oauth_tokens: Option<OAuthTokenSet>,
     /// Whether the provided credential should be treated as an OAuth2 bearer token.
@@ -335,6 +350,12 @@ impl AccountConnectionProfile {
             use_xoauth2,
             oauth_client_id: overrides
                 .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            oauth_client_secret: overrides
+                .oauth_client_secret
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -516,7 +537,92 @@ impl AccountConnectionProfile {
             });
         }
 
+        profile.sanitize_profile_hosts();
         profile
+    }
+
+    /// Repairs accidental HTTPS REST API URLs (`https://gmail.googleapis.com/gmail/v1`,
+    /// `https://graph.microsoft.com/v1.0`) stored in `inbound_host` / `smtp_host` so IMAP/SMTP
+    /// connections always target real mail server hostnames and standard ports.
+    pub fn sanitize_profile_hosts(&mut self) {
+        let is_url_or_api_host = |raw: &str, api_host: &str| -> bool {
+            let trimmed = raw.trim();
+            trimmed.is_empty()
+                || trimmed.contains("://")
+                || trimmed.contains('/')
+                || trimmed.eq_ignore_ascii_case(api_host)
+        };
+        match self.provider {
+            ProviderKind::Gmail => {
+                if self.api_base_url.is_none() {
+                    self.api_base_url = Some(DEFAULT_GMAIL_API_BASE.to_owned());
+                }
+                if self
+                    .inbound_host
+                    .as_deref()
+                    .is_none_or(|h| is_url_or_api_host(h, "gmail.googleapis.com"))
+                {
+                    self.inbound_host = Some("imap.gmail.com".to_owned());
+                    self.inbound_port = Some(993);
+                    self.inbound_tls = Some(TlsMode::ImplicitTls);
+                } else if self.inbound_port == Some(443) {
+                    self.inbound_port = Some(993);
+                    self.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                if self
+                    .smtp_host
+                    .as_deref()
+                    .is_none_or(|h| is_url_or_api_host(h, "gmail.googleapis.com"))
+                {
+                    self.smtp_host = Some("smtp.gmail.com".to_owned());
+                    self.smtp_port = Some(465);
+                    self.smtp_tls = Some(TlsMode::ImplicitTls);
+                }
+            }
+            ProviderKind::MicrosoftGraph => {
+                if self.api_base_url.is_none() {
+                    self.api_base_url = Some(DEFAULT_GRAPH_API_BASE.to_owned());
+                }
+                if self
+                    .inbound_host
+                    .as_deref()
+                    .is_none_or(|h| is_url_or_api_host(h, "graph.microsoft.com"))
+                {
+                    self.inbound_host = Some("outlook.office365.com".to_owned());
+                    self.inbound_port = Some(993);
+                    self.inbound_tls = Some(TlsMode::ImplicitTls);
+                } else if self.inbound_port == Some(443) {
+                    self.inbound_port = Some(993);
+                    self.inbound_tls = Some(TlsMode::ImplicitTls);
+                }
+                if self
+                    .smtp_host
+                    .as_deref()
+                    .is_none_or(|h| is_url_or_api_host(h, "graph.microsoft.com"))
+                {
+                    self.smtp_host = Some("smtp.office365.com".to_owned());
+                    self.smtp_port = Some(587);
+                    self.smtp_tls = Some(TlsMode::StartTls);
+                }
+            }
+            ProviderKind::Imap | ProviderKind::Pop3 => {
+                if let Some(raw) = self.inbound_host.clone()
+                    && raw.contains("://")
+                    && let Ok(parsed) = url::Url::parse(&raw)
+                    && let Some(h) = parsed.host_str()
+                {
+                    self.inbound_host = Some(h.to_owned());
+                }
+                if let Some(raw) = self.smtp_host.clone()
+                    && raw.contains("://")
+                    && let Ok(parsed) = url::Url::parse(&raw)
+                    && let Some(h) = parsed.host_str()
+                {
+                    self.smtp_host = Some(h.to_owned());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn apply_discovered_transport(&mut self, transport: &DiscoveredTransport) {
@@ -602,7 +708,8 @@ impl AccountConnectionProfile {
         raw: Option<&[u8]>,
     ) -> Self {
         if let Some(bytes) = raw {
-            if let Ok(profile) = serde_json::from_slice::<Self>(bytes) {
+            if let Ok(mut profile) = serde_json::from_slice::<Self>(bytes) {
+                profile.sanitize_profile_hosts();
                 return profile;
             }
             let legacy_secret = String::from_utf8_lossy(bytes).into_owned();
@@ -664,6 +771,158 @@ impl AccountConnectionProfile {
             OtpDeliveryMode::AppendColon => Zeroizing::new(format!("{}:{otp}", self.secret)),
         }
     }
+
+    /// Returns the wire password for IMAP/SMTP `LOGIN` / `AUTH PLAIN`, automatically stripping
+    /// decorative copy-paste spaces from 16-character Google and Yahoo/AOL App Passwords
+    /// (`"abcd efgh ijkl mnop"` -> `"abcdefghijklmnop"`) while preserving intentional spaces in
+    /// arbitrary custom passwords and hyphens in Apple iCloud app passwords.
+    #[must_use]
+    pub fn normalized_imap_smtp_password(&self) -> Zeroizing<String> {
+        let raw = self.effective_login_secret();
+        if self.use_xoauth2 {
+            return raw;
+        }
+        let domain = extract_domain(&self.email).unwrap_or("");
+        let strips_app_password_spaces = self.provider == ProviderKind::Gmail
+            || matches!(
+                domain,
+                "gmail.com"
+                    | "googlemail.com"
+                    | "yahoo.com"
+                    | "ymail.com"
+                    | "rocketmail.com"
+                    | "yahoo.co.uk"
+                    | "yahoo.fr"
+                    | "yahoo.de"
+                    | "aol.com"
+            );
+        let trimmed = raw.trim();
+        if strips_app_password_spaces
+            && trimmed.contains(' ')
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ' ')
+        {
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.len() == 16 {
+                return Zeroizing::new(compact);
+            }
+        }
+        raw
+    }
+}
+
+/// Checks whether a provider explicitly forbids combining a normal account password with a 6-digit
+/// 2FA OTP code over IMAP/SMTP (Gmail, Yahoo/AOL, Outlook/Hotmail, iCloud) and returns an
+/// immediate, actionable plain-language guide before attempting a doomed `LOGIN`.
+pub fn validate_otp_provider_compatibility(
+    profile: &AccountConnectionProfile,
+) -> Result<(), String> {
+    if profile.use_xoauth2 {
+        return Ok(());
+    }
+    let has_otp = profile
+        .two_factor_code
+        .as_deref()
+        .is_some_and(|c| !c.trim().is_empty());
+    if !has_otp {
+        return Ok(());
+    }
+    let domain = extract_domain(&profile.email).unwrap_or("");
+    if profile.provider == ProviderKind::Gmail || matches!(domain, "gmail.com" | "googlemail.com") {
+        return Err(
+            "Gmail does not accept your normal Google password + 2FA OTP code over IMAP. Click 'Sign in with Browser (OAuth2)' or generate a 16-character Google App Password (https://myaccount.google.com/apppasswords) and leave the OTP box empty."
+                .to_owned(),
+        );
+    }
+    if matches!(
+        domain,
+        "yahoo.com"
+            | "ymail.com"
+            | "rocketmail.com"
+            | "yahoo.co.uk"
+            | "yahoo.fr"
+            | "yahoo.de"
+            | "aol.com"
+    ) {
+        return Err(
+            "Yahoo Mail does not accept your normal Yahoo password + 2FA OTP code over IMAP. Click 'Get App Password' to generate a 16-character Yahoo App Password (https://login.yahoo.com/myaccount/security/app-password/) and leave the OTP box empty."
+                .to_owned(),
+        );
+    }
+    if profile.provider == ProviderKind::MicrosoftGraph
+        || matches!(
+            domain,
+            "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
+        )
+    {
+        return Err(
+            "Microsoft disabled basic password + OTP login on Outlook/Hotmail. Click 'Sign in with Browser (OAuth2)' to sign in with your Microsoft account."
+                .to_owned(),
+        );
+    }
+    if matches!(domain, "icloud.com" | "me.com" | "mac.com") {
+        return Err(
+            "iCloud Mail requires an Apple app-specific password (https://account.apple.com/account/manage) with the OTP box left empty."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn provider_auth_hint(profile: &AccountConnectionProfile) -> Option<&'static str> {
+    if profile.use_xoauth2 {
+        return None;
+    }
+    let domain = extract_domain(&profile.email).unwrap_or("");
+    if profile.provider == ProviderKind::Gmail || matches!(domain, "gmail.com" | "googlemail.com") {
+        return Some(
+            "Tip: Gmail requires either Browser OAuth2 sign-in or a 16-character Google App Password (not your normal Google password) with 2-Step Verification enabled.",
+        );
+    }
+    if matches!(
+        domain,
+        "yahoo.com"
+            | "ymail.com"
+            | "rocketmail.com"
+            | "yahoo.co.uk"
+            | "yahoo.fr"
+            | "yahoo.de"
+            | "aol.com"
+    ) {
+        return Some(
+            "Tip: Yahoo Mail requires a 16-character Yahoo App Password (Account Security -> Generate app password), not your regular Yahoo login password.",
+        );
+    }
+    if profile.provider == ProviderKind::MicrosoftGraph
+        || matches!(
+            domain,
+            "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
+        )
+    {
+        return Some(
+            "Tip: Outlook and Hotmail require Browser OAuth2 sign-in (Microsoft retired basic password IMAP login).",
+        );
+    }
+    if matches!(domain, "icloud.com" | "me.com" | "mac.com") {
+        return Some(
+            "Tip: iCloud Mail requires an Apple app-specific password generated at account.apple.com.",
+        );
+    }
+    None
+}
+
+fn format_provider_protocol_error(
+    profile: &AccountConnectionProfile,
+    err: &ProtocolError,
+) -> String {
+    let base = plain_protocol_error(err);
+    if matches!(err, ProtocolError::AuthenticationFailed(_))
+        && let Some(hint) = provider_auth_hint(profile)
+    {
+        return format!("{base} {hint}");
+    }
+    base
 }
 
 /// One raw RFC 5322 message downloaded during a live remote sync pass.
@@ -743,9 +1002,19 @@ pub const fn provider_display_label(provider: ProviderKind) -> &'static str {
 #[must_use]
 pub fn plain_protocol_error(err: &ProtocolError) -> String {
     match err {
-        ProtocolError::AuthenticationFailed(_) => {
-            "Sign-in was refused by the mail server. Check your password, app password, or token."
-                .to_owned()
+        ProtocolError::AuthenticationFailed(detail) => {
+            let clean: String = detail
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                "Sign-in was refused by the mail server. Check your password, app password, or token."
+                    .to_owned()
+            } else {
+                let excerpt: String = trimmed.chars().take(160).collect();
+                format!("Sign-in was refused by the mail server ({excerpt}).")
+            }
         }
         ProtocolError::RateLimited { .. } => {
             "The mail server asked us to slow down. Please try again in a moment.".to_owned()
@@ -839,22 +1108,41 @@ async fn ensure_fresh_oauth_token(
     else {
         return Ok(None);
     };
+    let domain = extract_domain(&profile.email).unwrap_or("");
+    let preset = match provider {
+        ProviderKind::Gmail => OAuthProviderPreset::Gmail,
+        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
+            OAuthProviderPreset::Microsoft
+        }
+        _ if matches!(
+            domain,
+            "yahoo.com" | "ymail.com" | "rocketmail.com" | "yahoo.co.uk" | "yahoo.fr" | "yahoo.de"
+        ) =>
+        {
+            OAuthProviderPreset::Yahoo
+        }
+        _ => OAuthProviderPreset::Fastmail,
+    };
+    let builtin = builtin_oauth_client(preset);
     let Some(client_id) = profile
         .oauth_client_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| builtin.map(|(id, _)| id))
     else {
         return Ok(None);
     };
-    let token_url = tok.token_url.as_deref().unwrap_or(match provider {
-        ProviderKind::Gmail => OAuthProviderPreset::Gmail.token_url(),
-        ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
-            OAuthProviderPreset::Microsoft.token_url()
-        }
-        _ => OAuthProviderPreset::Fastmail.token_url(),
-    });
-    let refreshed = refresh_oauth2_access_token(token_url, client_id, refresh_token).await?;
+    let client_secret = profile
+        .oauth_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| builtin.and_then(|(_, sec)| sec));
+    let token_url = tok.token_url.as_deref().unwrap_or(preset.token_url());
+    let refreshed =
+        refresh_oauth2_access_token_with_secret(token_url, client_id, client_secret, refresh_token)
+            .await?;
     profile.secret = refreshed.access_token.clone();
     profile.use_xoauth2 = true;
     profile.oauth_tokens = Some(refreshed.clone());
@@ -1010,7 +1298,7 @@ fn build_imap_adapter(profile: &AccountConnectionProfile) -> Result<ImapAdapter,
     } else {
         ImapAuth::Login {
             username: profile.effective_username(),
-            password: profile.effective_login_secret(),
+            password: profile.normalized_imap_smtp_password(),
         }
     };
     let mut adapter = ImapAdapter::new(ImapConfig {
@@ -1101,7 +1389,7 @@ fn build_esmtp_config(profile: &AccountConnectionProfile) -> Result<EsmtpConfig,
     } else {
         SmtpAuth::Plain {
             username: profile.effective_username(),
-            password: profile.effective_login_secret(),
+            password: profile.normalized_imap_smtp_password(),
         }
     };
     Ok(EsmtpConfig {
@@ -1217,6 +1505,8 @@ pub async fn sync_account_live(
     max_messages: usize,
 ) -> Result<SyncAccountOutcome, String> {
     let mut effective_profile = profile.clone();
+    effective_profile.sanitize_profile_hosts();
+    validate_otp_provider_compatibility(&effective_profile)?;
     let updated_oauth_tokens =
         ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
     let mut updated_proton_session = None;
@@ -1728,6 +2018,10 @@ pub async fn test_account_connection(
     account: &AccountRecord,
     profile: &AccountConnectionProfile,
 ) -> Result<String, String> {
+    let mut effective = profile.clone();
+    effective.sanitize_profile_hosts();
+    validate_otp_provider_compatibility(&effective)?;
+    let profile = &effective;
     match account.provider {
         ProviderKind::LocalOnly => Ok("Local mailbox ready on this device.".to_owned()),
         ProviderKind::Imap => {
@@ -1735,8 +2029,39 @@ pub async fn test_account_connection(
             let caps = adapter
                 .connect_and_probe_capabilities()
                 .await
-                .map_err(|e| plain_protocol_error(&e))?;
+                .map_err(|e| format_provider_protocol_error(profile, &e))?;
             let host = profile.inbound_host.as_deref().unwrap_or("IMAP server");
+            let rev = if caps.imap4rev2 {
+                "IMAP4rev2"
+            } else {
+                "IMAP4rev1"
+            };
+            Ok(format!("Connected to {host} ({rev})."))
+        }
+        ProviderKind::Gmail if !profile.use_xoauth2 => {
+            let adapter = build_imap_adapter(profile)?;
+            let caps = adapter
+                .connect_and_probe_capabilities()
+                .await
+                .map_err(|e| format_provider_protocol_error(profile, &e))?;
+            let host = profile.inbound_host.as_deref().unwrap_or("imap.gmail.com");
+            let rev = if caps.imap4rev2 {
+                "IMAP4rev2"
+            } else {
+                "IMAP4rev1"
+            };
+            Ok(format!("Connected to {host} ({rev})."))
+        }
+        ProviderKind::MicrosoftGraph if !profile.use_xoauth2 => {
+            let adapter = build_imap_adapter(profile)?;
+            let caps = adapter
+                .connect_and_probe_capabilities()
+                .await
+                .map_err(|e| format_provider_protocol_error(profile, &e))?;
+            let host = profile
+                .inbound_host
+                .as_deref()
+                .unwrap_or("outlook.office365.com");
             let rev = if caps.imap4rev2 {
                 "IMAP4rev2"
             } else {
@@ -1916,6 +2241,70 @@ mod tests {
         );
         assert_eq!(profile.inbound_host.as_deref(), Some("imap.gmail.com"));
         assert_eq!(profile.smtp_host.as_deref(), Some("smtp.gmail.com"));
+        assert_eq!(
+            profile.normalized_imap_smtp_password().as_str(),
+            "abcdefghijklmnop",
+            "Gmail 16-char App Password spaces must be stripped cleanly"
+        );
+
+        // Regression test: broken REST API URL passed via ManualServerOverrides must heal to
+        // `imap.gmail.com:993` rather than dialing `https://gmail.googleapis.com/gmail/v1:443`.
+        let broken_override = ManualServerOverrides {
+            inbound_host: Some("https://gmail.googleapis.com/gmail/v1".to_owned()),
+            inbound_port: Some(443),
+            ..ManualServerOverrides::default()
+        };
+        let healed = AccountConnectionProfile::build(
+            "alice@gmail.com",
+            ProviderKind::Gmail,
+            None,
+            "abcd efgh ijkl mnop",
+            &broken_override,
+        );
+        assert_eq!(healed.inbound_host.as_deref(), Some("imap.gmail.com"));
+        assert_eq!(healed.inbound_port, Some(993));
+
+        // Yahoo App Password spaces strip cleanly and OTP preflight gives actionable guidance.
+        let yahoo_app = AccountConnectionProfile::build(
+            "bob@yahoo.com",
+            ProviderKind::Imap,
+            None,
+            "qwer tyui opas dfgh",
+            &ManualServerOverrides::default(),
+        );
+        assert_eq!(
+            yahoo_app.normalized_imap_smtp_password().as_str(),
+            "qwertyuiopasdfgh"
+        );
+        assert!(validate_otp_provider_compatibility(&yahoo_app).is_ok());
+
+        let yahoo_with_otp = AccountConnectionProfile::build(
+            "bob@yahoo.com",
+            ProviderKind::Imap,
+            None,
+            "regular-pass",
+            &ManualServerOverrides {
+                two_factor_code: Some("402565".to_owned()),
+                ..ManualServerOverrides::default()
+            },
+        );
+        let yahoo_err =
+            validate_otp_provider_compatibility(&yahoo_with_otp).expect_err("rejects yahoo otp");
+        assert!(yahoo_err.contains("Yahoo App Password"));
+
+        let gmail_with_otp = AccountConnectionProfile::build(
+            "alice@gmail.com",
+            ProviderKind::Gmail,
+            None,
+            "regular-pass",
+            &ManualServerOverrides {
+                two_factor_code: Some("402565".to_owned()),
+                ..ManualServerOverrides::default()
+            },
+        );
+        let gmail_err =
+            validate_otp_provider_compatibility(&gmail_with_otp).expect_err("rejects gmail otp");
+        assert!(gmail_err.contains("Google App Password"));
     }
 
     #[tokio::test]

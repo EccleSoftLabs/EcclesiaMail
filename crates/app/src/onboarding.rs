@@ -39,7 +39,8 @@ use crate::mail_sync::{
     AccountConnectionProfile, ManualServerOverrides, OtpDeliveryMode, test_account_connection,
 };
 use crate::oauth_flow::{
-    DEFAULT_OAUTH_CALLBACK_TIMEOUT, OAuthProviderPreset, OAuthTokenSet, prepare_browser_oauth,
+    DEFAULT_OAUTH_CALLBACK_TIMEOUT, OAuthProviderPreset, OAuthTokenSet, builtin_oauth_client,
+    prepare_browser_oauth_with_secret,
 };
 use crate::state::AppStore;
 use crate::theme::success;
@@ -464,10 +465,13 @@ fn onboarding_body(
         init_smtp_host,
         init_smtp_port,
         init_oauth_cid,
+        init_oauth_secret,
         init_aster_base,
         init_bridge_sha,
         init_preview,
     ) = if let Some((ref acct, ref prof)) = existing_data {
+        let mut clean_prof = prof.clone();
+        clean_prof.sanitize_profile_hosts();
         let brand = ProviderBrand::detect(&acct.email, acct.provider);
         let is_proton =
             acct.provider == ProviderKind::ProtonDirect || brand == ProviderBrand::Proton;
@@ -488,19 +492,22 @@ fn onboarding_body(
             acct.email.clone(),
             Some(brand),
             acct.provider.as_str().to_owned(),
-            prof.bridge_mode,
-            prof.inbound_host
+            clean_prof.bridge_mode,
+            clean_prof
+                .inbound_host
                 .clone()
-                .or_else(|| prof.jmap_session_url.clone())
+                .or_else(|| clean_prof.jmap_session_url.clone())
                 .unwrap_or_default(),
-            prof.inbound_port.unwrap_or(993).to_string(),
-            prof.smtp_host.clone().unwrap_or_default(),
-            prof.smtp_port.unwrap_or(465).to_string(),
-            prof.oauth_client_id.clone().unwrap_or_default(),
-            prof.api_base_url
+            clean_prof.inbound_port.unwrap_or(993).to_string(),
+            clean_prof.smtp_host.clone().unwrap_or_default(),
+            clean_prof.smtp_port.unwrap_or(465).to_string(),
+            clean_prof.oauth_client_id.clone().unwrap_or_default(),
+            clean_prof.oauth_client_secret.clone().unwrap_or_default(),
+            clean_prof
+                .api_base_url
                 .clone()
                 .unwrap_or_else(|| DEFAULT_ASTER_API_BASE.to_owned()),
-            prof.bridge_tls_sha256.clone().unwrap_or_default(),
+            clean_prof.bridge_tls_sha256.clone().unwrap_or_default(),
             Some(prev),
         )
     } else {
@@ -514,6 +521,7 @@ fn onboarding_body(
             "993".to_owned(),
             String::new(),
             "465".to_owned(),
+            String::new(),
             String::new(),
             DEFAULT_ASTER_API_BASE.to_owned(),
             String::new(),
@@ -530,6 +538,7 @@ fn onboarding_body(
     let otp_open = signal(false);
     let advanced_open = signal(false);
     let byo_client_id = signal(init_oauth_cid);
+    let byo_client_secret = signal(init_oauth_secret);
     let oauth_tokens_signal = signal(None::<OAuthTokenSet>);
     let oauth_in_flight = signal(false);
     let oauth_status_msg = signal(None::<SharedString>);
@@ -656,13 +665,35 @@ fn onboarding_body(
                 smtp_host_input.set(String::new());
                 smtp_port_input.set(String::new());
             } else if let Some(entry) = lookup_ispdb(domain) {
-                inbound_host_input.set(entry.inbound_host.to_owned());
-                if entry.inbound_port > 0 {
-                    inbound_port_input.set(entry.inbound_port.to_string());
-                }
-                if !entry.smtp_host.is_empty() {
-                    smtp_host_input.set(entry.smtp_host.to_owned());
-                    smtp_port_input.set(entry.smtp_port.to_string());
+                match entry.kind {
+                    IspdbKind::GmailRest => {
+                        inbound_host_input.set("imap.gmail.com".to_owned());
+                        inbound_port_input.set("993".to_owned());
+                        smtp_host_input.set("smtp.gmail.com".to_owned());
+                        smtp_port_input.set("465".to_owned());
+                    }
+                    IspdbKind::MicrosoftGraph => {
+                        inbound_host_input.set("outlook.office365.com".to_owned());
+                        inbound_port_input.set("993".to_owned());
+                        smtp_host_input.set("smtp.office365.com".to_owned());
+                        smtp_port_input.set("587".to_owned());
+                    }
+                    IspdbKind::ProtonDirect => {
+                        inbound_host_input.set(String::new());
+                        inbound_port_input.set("1143".to_owned());
+                        smtp_host_input.set(String::new());
+                        smtp_port_input.set("1025".to_owned());
+                    }
+                    _ => {
+                        inbound_host_input.set(entry.inbound_host.to_owned());
+                        if entry.inbound_port > 0 {
+                            inbound_port_input.set(entry.inbound_port.to_string());
+                        }
+                        if !entry.smtp_host.is_empty() {
+                            smtp_host_input.set(entry.smtp_host.to_owned());
+                            smtp_port_input.set(entry.smtp_port.to_string());
+                        }
+                    }
                 }
             } else if provider_kind == ProviderKind::Imap {
                 inbound_host_input.set(format!("imap.{domain}"));
@@ -982,6 +1013,7 @@ fn onboarding_body(
             smtp_host: Some(smtp_host_input.get_untracked()),
             smtp_port: smtp_port_input.get_untracked().trim().parse::<u16>().ok(),
             oauth_client_id: Some(byo_client_id.get_untracked()),
+            oauth_client_secret: Some(byo_client_secret.get_untracked()),
             oauth_tokens: oauth_tokens_signal.get_untracked(),
             use_xoauth2: oauth_tokens_signal.with_untracked(Option::is_some),
             bridge_mode: bridge_mode.get_untracked(),
@@ -1028,6 +1060,149 @@ fn onboarding_body(
         }
         close();
     });
+
+    let active_oauth_preset = move || -> Option<OAuthProviderPreset> {
+        let email = email_input.get();
+        let domain = extract_domain(email.trim()).unwrap_or("");
+        let brand = selected_brand.get();
+        let proto = provider_kind_from_str(&selected_protocol.get());
+        if proto == ProviderKind::Gmail
+            || brand == Some(ProviderBrand::Gmail)
+            || matches!(domain, "gmail.com" | "googlemail.com")
+        {
+            Some(OAuthProviderPreset::Gmail)
+        } else if matches!(
+            proto,
+            ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas
+        ) || matches!(
+            brand,
+            Some(ProviderBrand::Outlook | ProviderBrand::Hotmail | ProviderBrand::Microsoft365)
+        ) || matches!(
+            domain,
+            "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
+        ) {
+            Some(OAuthProviderPreset::Microsoft)
+        } else if brand == Some(ProviderBrand::Fastmail)
+            || domain == "fastmail.com"
+            || proto == ProviderKind::Jmap
+        {
+            Some(OAuthProviderPreset::Fastmail)
+        } else if brand == Some(ProviderBrand::Yahoo)
+            || matches!(
+                domain,
+                "yahoo.com"
+                    | "ymail.com"
+                    | "rocketmail.com"
+                    | "yahoo.co.uk"
+                    | "yahoo.fr"
+                    | "yahoo.de"
+            )
+        {
+            Some(OAuthProviderPreset::Yahoo)
+        } else {
+            None
+        }
+    };
+
+    let active_app_password_url = move || -> Option<(&'static str, &'static str)> {
+        let email = email_input.get();
+        let domain = extract_domain(email.trim()).unwrap_or("");
+        let brand = selected_brand.get();
+        let proto = provider_kind_from_str(&selected_protocol.get());
+        if proto == ProviderKind::Gmail
+            || brand == Some(ProviderBrand::Gmail)
+            || matches!(domain, "gmail.com" | "googlemail.com")
+        {
+            Some(("Gmail", "https://myaccount.google.com/apppasswords"))
+        } else if matches!(brand, Some(ProviderBrand::Yahoo | ProviderBrand::Aol))
+            || matches!(
+                domain,
+                "yahoo.com"
+                    | "ymail.com"
+                    | "rocketmail.com"
+                    | "yahoo.co.uk"
+                    | "yahoo.fr"
+                    | "yahoo.de"
+                    | "aol.com"
+            )
+        {
+            Some((
+                "Yahoo Mail",
+                "https://login.yahoo.com/myaccount/security/app-password/",
+            ))
+        } else if brand == Some(ProviderBrand::ICloud)
+            || matches!(domain, "icloud.com" | "me.com" | "mac.com")
+        {
+            Some(("iCloud Mail", "https://account.apple.com/account/manage"))
+        } else {
+            None
+        }
+    };
+
+    let start_browser_oauth = move || {
+        let cid = byo_client_id.get_untracked();
+        let csec = byo_client_secret.get_untracked();
+        let email_hint = email_input.get_untracked();
+        let preset = active_oauth_preset().unwrap_or(OAuthProviderPreset::Gmail);
+        if cid.trim().is_empty() && builtin_oauth_client(preset).is_none() {
+            advanced_open.set(true);
+            oauth_status_msg.set(Some(SharedString::from(t!(
+                "onboarding.oauth_setup_prompt",
+                provider = preset.display_name()
+            ))));
+            return;
+        }
+        oauth_in_flight.set(true);
+        oauth_status_msg.set(None);
+        verify_error.set(None);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<OAuthTokenSet, String>>();
+        let spawned = store.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let hint = email_hint.trim().to_owned();
+                let hint_opt = (!hint.is_empty()).then_some(hint.as_str());
+                let sec_opt = (!csec.trim().is_empty()).then_some(csec.as_str());
+                let res = match prepare_browser_oauth_with_secret(preset, &cid, sec_opt, hint_opt)
+                    .await
+                {
+                    Ok(pending) => {
+                        let url = pending.authorize_url.clone();
+                        let _ = ecclesiamail_platform::open_external_url(&url);
+                        pending
+                            .wait_and_exchange(DEFAULT_OAUTH_CALLBACK_TIMEOUT)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+        if spawned.is_some() {
+            spawn(async move {
+                let res = rx
+                    .await
+                    .unwrap_or_else(|_| Err("OAuth2 browser task cancelled.".to_owned()));
+                oauth_in_flight.set(false);
+                match res {
+                    Ok(tokens) => {
+                        credential_input.set(tokens.access_token.clone());
+                        oauth_tokens_signal.set(Some(tokens));
+                        oauth_status_msg
+                            .set(Some(SharedString::from(t!("onboarding.oauth_connected"))));
+                    }
+                    Err(err) => {
+                        oauth_status_msg.set(Some(SharedString::from(err)));
+                    }
+                }
+            });
+        } else {
+            oauth_in_flight.set(false);
+            oauth_status_msg.set(Some(SharedString::from(t!(
+                "onboarding.oauth_client_id_required"
+            ))));
+        }
+    };
 
     let edit_id_verify = editing_account_id.clone();
     let submit_connect = move || {
@@ -1598,6 +1773,109 @@ fn onboarding_body(
                                             .child(nsh_ui::input_group_password_toggle()),
                                     ),
                             )
+                            .child(when(
+                                move || {
+                                    active_oauth_preset().is_some()
+                                        || active_app_password_url().is_some()
+                                },
+                                move || {
+                                    view()
+                                        .w_full()
+                                        .pt_1p5()
+                                        .gap_1p5()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(when(
+                                                    move || {
+                                                        matches!(
+                                                            active_oauth_preset(),
+                                                            Some(
+                                                                OAuthProviderPreset::Gmail
+                                                                    | OAuthProviderPreset::Microsoft
+                                                                    | OAuthProviderPreset::Fastmail
+                                                            )
+                                                        )
+                                                    },
+                                                    move || {
+                                                        ui_button(
+                                                            move || {
+                                                                SharedString::from(
+                                                                    if oauth_in_flight.get() {
+                                                                        t!(
+                                                                            "onboarding.oauth_waiting"
+                                                                        )
+                                                                    } else {
+                                                                        t!(
+                                                                            "onboarding.oauth_browser_btn"
+                                                                        )
+                                                                    },
+                                                                )
+                                                            },
+                                                            ButtonVariant::Secondary,
+                                                            ControlSize::Md,
+                                                            Some(UiIcon::ExternalLink),
+                                                            start_browser_oauth,
+                                                        )
+                                                        .disabled(move || oauth_in_flight.get())
+                                                        .test_id(
+                                                            "onboarding-step2-oauth-browser-btn",
+                                                        )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || active_app_password_url().is_some(),
+                                                    move || {
+                                                        ui_button(
+                                                            move || {
+                                                                SharedString::from(t!(
+                                                                    "onboarding.get_app_password_btn"
+                                                                ))
+                                                            },
+                                                            ButtonVariant::Outline,
+                                                            ControlSize::Md,
+                                                            Some(UiIcon::Key),
+                                                            move || {
+                                                                if let Some((_, url)) =
+                                                                    active_app_password_url()
+                                                                {
+                                                                    let _ = ecclesiamail_platform::open_external_url(url);
+                                                                }
+                                                            },
+                                                        )
+                                                        .test_id("onboarding-get-app-password-btn")
+                                                    },
+                                                )),
+                                        )
+                                        .child(when(
+                                            move || active_app_password_url().is_some(),
+                                            move || {
+                                                text(move || t!("onboarding.app_password_quick_hint"))
+                                                    .text_xs()
+                                                    .text_color(move || theme().muted_foreground)
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || oauth_status_msg.with(Option::is_some),
+                                            move || {
+                                                text(move || {
+                                                    oauth_status_msg.get().unwrap_or_default()
+                                                })
+                                                .text_xs()
+                                                .text_color(move || {
+                                                    if oauth_tokens_signal.with(Option::is_some) {
+                                                        success()
+                                                    } else {
+                                                        theme().destructive
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                },
+                            ))
                             .child(
                                 collapsible()
                                     .open(move || otp_open.get())
@@ -2431,6 +2709,29 @@ fn onboarding_body(
                                                                 .min_w(px(180.0)),
                                                             )
                                                             .child(
+                                                                ui_input(
+                                                                    byo_client_secret,
+                                                                    move || {
+                                                                        SharedString::from(t!(
+                                                                            "onboarding.byo_oauth_secret_placeholder"
+                                                                        ))
+                                                                    },
+                                                                    ControlSize::Md,
+                                                                )
+                                                                .masked(true)
+                                                                .auto_correct(Some(false))
+                                                                .accessibility_label(move || {
+                                                                    Some(SharedString::from(t!(
+                                                                        "onboarding.byo_oauth_secret_placeholder"
+                                                                    )))
+                                                                })
+                                                                .test_id(
+                                                                    "onboarding-byo-oauth-secret-input",
+                                                                )
+                                                                .flex_1()
+                                                                .min_w(px(160.0)),
+                                                            )
+                                                            .child(
                                                                 ui_button(
                                                                     move || {
                                                                         SharedString::from(
@@ -2449,135 +2750,7 @@ fn onboarding_body(
                                                                     ButtonVariant::Secondary,
                                                                     ControlSize::Md,
                                                                     Some(UiIcon::ExternalLink),
-                                                                    move || {
-                                                                        let cid = byo_client_id
-                                                                            .get_untracked();
-                                                                        let email_hint =
-                                                                            email_input
-                                                                                .get_untracked();
-                                                                        let proto =
-                                                                            provider_kind_from_str(
-                                                                                &selected_protocol
-                                                                                    .get_untracked(
-                                                                                    ),
-                                                                            );
-                                                                        let preset = match proto {
-                                                                            ProviderKind::MicrosoftGraph
-                                                                            | ProviderKind::ExchangeEws
-                                                                            | ProviderKind::ExchangeEas => {
-                                                                                OAuthProviderPreset::Microsoft
-                                                                            }
-                                                                            ProviderKind::Jmap => {
-                                                                                OAuthProviderPreset::Fastmail
-                                                                            }
-                                                                            _ => {
-                                                                                OAuthProviderPreset::Gmail
-                                                                            }
-                                                                        };
-                                                                        oauth_in_flight.set(true);
-                                                                        oauth_status_msg.set(None);
-                                                                        let (tx, rx) = tokio::sync::oneshot::channel::<
-                                                                            Result<OAuthTokenSet, String>,
-                                                                        >();
-                                                                        let spawned = store
-                                                                            .backend
-                                                                            .with(|opt| {
-                                                                                let rt = opt
-                                                                                    .as_ref()?
-                                                                                    .sync_supervisor
-                                                                                    .runtime()?;
-                                                                                rt.spawn(async move {
-                                                                                    let hint = email_hint
-                                                                                        .trim()
-                                                                                        .to_owned();
-                                                                                    let hint_opt = (!hint
-                                                                                        .is_empty())
-                                                                                        .then_some(
-                                                                                            hint.as_str(),
-                                                                                        );
-                                                                                    let res = match prepare_browser_oauth(
-                                                                                        preset,
-                                                                                        &cid,
-                                                                                        hint_opt,
-                                                                                    )
-                                                                                    .await
-                                                                                    {
-                                                                                        Ok(pending) => {
-                                                                                            let url = pending
-                                                                                                .authorize_url
-                                                                                                .clone();
-                                                                                            let _ = ecclesiamail_platform::open_external_url(&url);
-                                                                                            pending
-                                                                                                .wait_and_exchange(
-                                                                                                    DEFAULT_OAUTH_CALLBACK_TIMEOUT,
-                                                                                                )
-                                                                                                .await
-                                                                                        }
-                                                                                        Err(err) => {
-                                                                                            Err(err)
-                                                                                        }
-                                                                                    };
-                                                                                    let _ =
-                                                                                        tx.send(res);
-                                                                                });
-                                                                                Some(())
-                                                                            });
-                                                                        if spawned.is_some() {
-                                                                            spawn(async move {
-                                                                                let res = rx
-                                                                                    .await
-                                                                                    .unwrap_or_else(
-                                                                                        |_| {
-                                                                                            Err("OAuth2 browser task cancelled.".to_owned())
-                                                                                        },
-                                                                                    );
-                                                                                oauth_in_flight
-                                                                                    .set(false);
-                                                                                match res {
-                                                                                    Ok(tokens) => {
-                                                                                        credential_input
-                                                                                            .set(
-                                                                                                tokens
-                                                                                                    .access_token
-                                                                                                    .clone(),
-                                                                                            );
-                                                                                        oauth_tokens_signal
-                                                                                            .set(Some(
-                                                                                                tokens,
-                                                                                            ));
-                                                                                        oauth_status_msg
-                                                                                            .set(Some(
-                                                                                                SharedString::from(
-                                                                                                    t!(
-                                                                                                        "onboarding.oauth_connected"
-                                                                                                    ),
-                                                                                                ),
-                                                                                            ));
-                                                                                    }
-                                                                                    Err(err) => {
-                                                                                        oauth_status_msg
-                                                                                            .set(Some(
-                                                                                                SharedString::from(
-                                                                                                    err,
-                                                                                                ),
-                                                                                            ));
-                                                                                    }
-                                                                                }
-                                                                            });
-                                                                        } else {
-                                                                            oauth_in_flight
-                                                                                .set(false);
-                                                                            oauth_status_msg.set(
-                                                                                Some(
-                                                                                    SharedString::from(
-                                                                                        t!(
-                                                                                            "onboarding.oauth_client_id_required"
-                                                                                        ),
-                                                                                    ),
-                                                                                ),
-                                                                            );
-                                                                        }
-                                                                    },
+                                                                    start_browser_oauth,
                                                                 )
                                                                 .disabled(move || {
                                                                     oauth_in_flight.get()
@@ -2585,7 +2758,26 @@ fn onboarding_body(
                                                                 .test_id(
                                                                     "onboarding-oauth-browser-btn",
                                                                 ),
-                                                            ),
+                                                            )
+                                                            .child(ui_button(
+                                                                move || {
+                                                                    SharedString::from(t!(
+                                                                        "onboarding.oauth_console_btn"
+                                                                    ))
+                                                                },
+                                                                ButtonVariant::Ghost,
+                                                                ControlSize::Md,
+                                                                Some(UiIcon::ExternalLink),
+                                                                move || {
+                                                                    let preset = active_oauth_preset()
+                                                                        .unwrap_or(
+                                                                            OAuthProviderPreset::Gmail,
+                                                                        );
+                                                                    let _ = ecclesiamail_platform::open_external_url(
+                                                                        preset.developer_console_url(),
+                                                                    );
+                                                                },
+                                                            )),
                                                     )
                                                     .child(when(
                                                         move || {

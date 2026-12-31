@@ -33,6 +33,8 @@ pub enum OAuthProviderPreset {
     Microsoft,
     /// Fastmail JMAP OAuth2 (`api.fastmail.com/oauth`).
     Fastmail,
+    /// Yahoo Mail OAuth2 (`api.login.yahoo.com/oauth2`).
+    Yahoo,
 }
 
 impl OAuthProviderPreset {
@@ -43,6 +45,7 @@ impl OAuthProviderPreset {
             Self::Gmail => "https://accounts.google.com/o/oauth2/v2/auth",
             Self::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
             Self::Fastmail => "https://api.fastmail.com/oauth/authorize",
+            Self::Yahoo => "https://api.login.yahoo.com/oauth2/request_auth",
         }
     }
 
@@ -53,6 +56,7 @@ impl OAuthProviderPreset {
             Self::Gmail => "https://oauth2.googleapis.com/token",
             Self::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
             Self::Fastmail => "https://api.fastmail.com/oauth/token",
+            Self::Yahoo => "https://api.login.yahoo.com/oauth2/get_token",
         }
     }
 
@@ -77,6 +81,7 @@ impl OAuthProviderPreset {
                 "urn:ietf:params:jmap:submission".to_owned(),
                 "offline_access".to_owned(),
             ],
+            Self::Yahoo => vec!["mail-w".to_owned(), "openid".to_owned(), "email".to_owned()],
         }
     }
 
@@ -87,7 +92,50 @@ impl OAuthProviderPreset {
             Self::Gmail => "Gmail",
             Self::Microsoft => "Microsoft 365 / Outlook",
             Self::Fastmail => "Fastmail",
+            Self::Yahoo => "Yahoo Mail",
         }
+    }
+
+    /// Official developer console URL where a Desktop OAuth2 Client ID can be created.
+    #[must_use]
+    pub const fn developer_console_url(self) -> &'static str {
+        match self {
+            Self::Gmail => "https://console.cloud.google.com/apis/credentials",
+            Self::Microsoft => "https://entra.microsoft.com/",
+            Self::Fastmail => "https://www.fastmail.com/developer/",
+            Self::Yahoo => "https://developer.yahoo.com/apps/",
+        }
+    }
+}
+
+fn non_empty_static(raw: Option<&'static str>) -> Option<&'static str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Returns optional build-time OAuth2 `(client_id, optional_client_secret)` injected via CI
+/// release environment variables (`ECCLESIAMAIL_GMAIL_OAUTH_CLIENT_ID`, etc.) so packaged
+/// releases can offer zero-setup one-click browser login without committing credentials to git.
+#[must_use]
+pub fn builtin_oauth_client(
+    preset: OAuthProviderPreset,
+) -> Option<(&'static str, Option<&'static str>)> {
+    match preset {
+        OAuthProviderPreset::Gmail => Some((
+            non_empty_static(option_env!("ECCLESIAMAIL_GMAIL_OAUTH_CLIENT_ID"))?,
+            non_empty_static(option_env!("ECCLESIAMAIL_GMAIL_OAUTH_CLIENT_SECRET")),
+        )),
+        OAuthProviderPreset::Microsoft => Some((
+            non_empty_static(option_env!("ECCLESIAMAIL_MICROSOFT_OAUTH_CLIENT_ID"))?,
+            non_empty_static(option_env!("ECCLESIAMAIL_MICROSOFT_OAUTH_CLIENT_SECRET")),
+        )),
+        OAuthProviderPreset::Yahoo => Some((
+            non_empty_static(option_env!("ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_ID"))?,
+            non_empty_static(option_env!("ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_SECRET")),
+        )),
+        OAuthProviderPreset::Fastmail => Some((
+            non_empty_static(option_env!("ECCLESIAMAIL_FASTMAIL_OAUTH_CLIENT_ID"))?,
+            non_empty_static(option_env!("ECCLESIAMAIL_FASTMAIL_OAUTH_CLIENT_SECRET")),
+        )),
     }
 }
 
@@ -156,8 +204,17 @@ pub struct PendingBrowserOAuth {
     expected_state: String,
     pkce: PkceChallenge,
     client_id: String,
+    client_secret: Option<String>,
     token_url: String,
     provider_name: &'static str,
+}
+
+impl Drop for PendingBrowserOAuth {
+    fn drop(&mut self) {
+        if let Some(ref mut sec) = self.client_secret {
+            sec.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for PendingBrowserOAuth {
@@ -181,13 +238,35 @@ pub async fn prepare_browser_oauth(
     client_id: &str,
     login_hint: Option<&str>,
 ) -> Result<PendingBrowserOAuth, String> {
-    let clean_client = client_id.trim();
-    if clean_client.is_empty() {
+    prepare_browser_oauth_with_secret(preset, client_id, None, login_hint).await
+}
+
+/// Binds an ephemeral loopback callback listener on `127.0.0.1:0` and constructs a PKCE S256
+/// browser authorization session for `preset`, supporting an optional Desktop OAuth2
+/// `client_secret` (required by Google Cloud Desktop OAuth clients on token exchange) and
+/// automatic fallback to build-time OAuth credentials when `client_id` is blank.
+///
+/// # Errors
+/// Returns a plain-language error if no `client_id` is available, the loopback socket cannot bind,
+/// or URL construction fails.
+pub async fn prepare_browser_oauth_with_secret(
+    preset: OAuthProviderPreset,
+    client_id: &str,
+    client_secret: Option<&str>,
+    login_hint: Option<&str>,
+) -> Result<PendingBrowserOAuth, String> {
+    let trimmed_id = client_id.trim();
+    let trimmed_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
+    let (resolved_id, resolved_secret): (String, Option<String>) = if !trimmed_id.is_empty() {
+        (trimmed_id.to_owned(), trimmed_secret.map(str::to_owned))
+    } else if let Some((bi_id, bi_sec)) = builtin_oauth_client(preset) {
+        (bi_id.to_owned(), bi_sec.map(str::to_owned))
+    } else {
         return Err(format!(
-            "Enter your {} OAuth2 Client ID before signing in with the browser.",
+            "Enter a {} OAuth2 Client ID (and Client Secret for Google Desktop) in Browser OAuth2 settings below before signing in with your browser.",
             preset.display_name()
         ));
-    }
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -204,7 +283,7 @@ pub async fn prepare_browser_oauth(
     let expected_state = hex::encode(state_bytes);
 
     let cfg = OAuthClientOverride {
-        client_id: clean_client.to_owned(),
+        client_id: resolved_id.clone(),
         auth_url: preset.auth_url().to_owned(),
         token_url: preset.token_url().to_owned(),
         scopes: preset.scopes(),
@@ -225,7 +304,8 @@ pub async fn prepare_browser_oauth(
         listener,
         expected_state,
         pkce,
-        client_id: clean_client.to_owned(),
+        client_id: resolved_id,
+        client_secret: resolved_secret,
         token_url: preset.token_url().to_owned(),
         provider_name: preset.display_name(),
     })
@@ -286,9 +366,10 @@ impl PendingBrowserOAuth {
             match parse_oauth_callback_request(&req_text, &self.expected_state) {
                 Ok(code) => {
                     let exchange = exchange_authorization_code(
-                        self.token_url,
-                        self.client_id,
-                        self.redirect_uri,
+                        self.token_url.clone(),
+                        self.client_id.clone(),
+                        self.client_secret.clone(),
+                        self.redirect_uri.clone(),
                         code,
                         self.pkce.verifier.clone(),
                     )
@@ -502,19 +583,27 @@ fn parse_token_response_json(body: &str, token_url: &str) -> Result<OAuthTokenSe
 async fn exchange_authorization_code(
     token_url: String,
     client_id: String,
+    client_secret: Option<String>,
     redirect_uri: String,
     code: String,
     code_verifier: String,
 ) -> Result<OAuthTokenSet, String> {
     tokio::task::spawn_blocking(move || {
         let agent = build_oauth_https_agent();
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "authorization_code")
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("grant_type", "authorization_code")
             .append_pair("client_id", &client_id)
             .append_pair("code", &code)
             .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("code_verifier", &code_verifier)
-            .finish();
+            .append_pair("code_verifier", &code_verifier);
+        if let Some(secret) = client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ser.append_pair("client_secret", secret);
+        }
+        let form = ser.finish();
         let mut resp = agent
             .post(&token_url)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -540,19 +629,40 @@ pub async fn refresh_oauth2_access_token(
     client_id: &str,
     refresh_token: &str,
 ) -> Result<OAuthTokenSet, String> {
+    refresh_oauth2_access_token_with_secret(token_url, client_id, None, refresh_token).await
+}
+
+/// Silently exchanges an OAuth2 `refresh_token` for a fresh access token before expiry, including
+/// an optional Desktop OAuth2 `client_secret` when required by Google Cloud Desktop OAuth clients.
+///
+/// # Errors
+/// Returns a plain-language error if the refresh token was revoked or the network call fails.
+pub async fn refresh_oauth2_access_token_with_secret(
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<OAuthTokenSet, String> {
     let token_url = token_url.trim().to_owned();
     let client_id = client_id.trim().to_owned();
+    let client_secret = client_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let refresh_token = refresh_token.trim().to_owned();
     if token_url.is_empty() || client_id.is_empty() || refresh_token.is_empty() {
         return Err("Missing OAuth2 refresh credentials.".to_owned());
     }
     tokio::task::spawn_blocking(move || {
         let agent = build_oauth_https_agent();
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "refresh_token")
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("grant_type", "refresh_token")
             .append_pair("client_id", &client_id)
-            .append_pair("refresh_token", &refresh_token)
-            .finish();
+            .append_pair("refresh_token", &refresh_token);
+        if let Some(secret) = client_secret.as_deref() {
+            ser.append_pair("client_secret", secret);
+        }
+        let form = ser.finish();
         let mut resp = agent
             .post(&token_url)
             .header("Content-Type", "application/x-www-form-urlencoded")
