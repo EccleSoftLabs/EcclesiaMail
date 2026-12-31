@@ -18,7 +18,7 @@ use ecclesiamail_protocols::discovery::{
     probe_local_bridge_ports,
 };
 use nsh_base::{SelectItem, button, collapsible, theme};
-use nsh_core::element::{Style, StyleRefinement};
+use nsh_core::element::StyleRefinement;
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 use nsh_ui::theme::{
@@ -811,9 +811,8 @@ fn onboarding_body(store: AppStore, close: impl Fn() + Copy + 'static) -> View {
         close();
     };
 
-    let clear_chevron_style = move || {
-        Style::from(StyleRefinement::default().text_color(theme().foreground.opacity(0.82)))
-    };
+    let clear_chevron_style =
+        |s: StyleRefinement| s.text_color(move || theme().foreground.opacity(0.82));
 
     // Concrete height guarantees the inner `scroll().w_full().flex_1().min_h(px(0.0))` never
     // collapses to 0px while placing the scrollbar flush against the dialog's right edge.
