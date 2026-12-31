@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use ecclesiamail_app::cli_ipc::{
     LaunchIntent, SingleInstanceStatus, acquire_or_forward, parse_cli_args,
+    wait_for_restarted_parent_exit,
 };
 use ecclesiamail_app::persistence::{
     AppSettings, append_redacted_diagnostic, desktop_support_dir, scrub_orphaned_ephemeral_files,
@@ -48,6 +49,12 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
+
+    // When launched by `nsh_core::restart::spawn_after_exit()` after an in-app update, wait for
+    // the replaced parent process to exit completely BEFORE checking single-instance ownership.
+    // Otherwise on Windows this restarted process sees the dying parent's mutex and named pipe,
+    // forwards `FocusWindow` into the exiting process, and exits immediately without relaunching.
+    wait_for_restarted_parent_exit();
 
     // Single-instance check: forward `mailto:` / `.eml` / `.mbox` / `.ics` / `--view` to the
     // already running window and exit immediately rather than competing on the encrypted vault.

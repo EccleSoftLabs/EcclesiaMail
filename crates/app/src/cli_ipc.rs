@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ecclesiamail_platform::associations::{MailtoUri, parse_mailto};
@@ -150,46 +151,59 @@ pub fn drain_launch_intents() -> Vec<LaunchIntent> {
 
 /// Guard holding the OS single-instance lock for the lifetime of the primary desktop process.
 pub struct SingleInstanceGuard {
-    #[cfg(windows)]
-    _mutex: windows::Win32::Foundation::HANDLE,
-    #[cfg(unix)]
-    socket_path: PathBuf,
-    #[cfg(not(any(windows, unix)))]
-    _phantom: (),
+    _private: (),
 }
 
 impl std::fmt::Debug for SingleInstanceGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut ds = f.debug_struct("SingleInstanceGuard");
-        #[cfg(windows)]
-        {
-            ds.field("has_mutex", &!self._mutex.is_invalid());
-        }
-        #[cfg(unix)]
-        {
-            ds.field("socket_path", &self.socket_path);
-        }
-        ds.finish_non_exhaustive()
+        f.debug_struct("SingleInstanceGuard")
+            .field("active", &!IPC_SHUTTING_DOWN.load(Ordering::SeqCst))
+            .finish()
     }
 }
 
-#[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self._mutex.is_invalid() {
-            // SAFETY: Handle was returned by `CreateMutexW` and is owned exclusively by this guard.
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self._mutex);
-            }
-        }
+        release_single_instance();
     }
 }
 
-#[cfg(unix)]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+static IPC_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Waits for a replaced parent process (identified by `NSH_RESTART_AFTER`) to exit before this
+/// restarted instance acquires the single-instance mutex or opens the encrypted vault.
+///
+/// Must be called early in `main()` before spawning background threads or calling
+/// [`acquire_or_forward`]. Without waiting first on Windows, a restarted child spawned by
+/// `nsh_core::restart::spawn_after_exit()` races with the still-exiting parent, forwards a
+/// `FocusWindow` intent into the dying parent's named pipe, and exits silently without opening.
+pub fn wait_for_restarted_parent_exit() {
+    let Some(pid) = nsh_core::restart::wait_for_pid() else {
+        return;
+    };
+    // SAFETY: Called once at the very start of `main()` before any worker threads are spawned, so
+    // clearing the restart handoff env var cannot race with concurrent environment reads and
+    // prevents child processes or `platform::run_app()` from inheriting or re-waiting on `pid`.
+    unsafe {
+        std::env::remove_var(nsh_core::restart::WAIT_FOR_ENV);
     }
+    #[cfg(windows)]
+    win_ipc::wait_for_pid_exit(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Immediately releases this process's single-instance mutex and stops the local IPC listener so a
+/// newly restarted instance can take primary ownership cleanly.
+///
+/// Safe to call multiple times (idempotent); invoked before `desktop::restart()`, in `on_app_quit`,
+/// and on [`SingleInstanceGuard`] drop.
+pub fn release_single_instance() {
+    IPC_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    win_ipc::release();
+    #[cfg(unix)]
+    unix_ipc::release();
 }
 
 /// Outcome of attempting to claim primary-instance ownership.
@@ -214,19 +228,23 @@ pub fn acquire_or_forward(intents: &[LaunchIntent]) -> SingleInstanceStatus {
     }
     #[cfg(not(any(windows, unix)))]
     {
+        IPC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
         for intent in intents {
             enqueue_launch_intent(intent.clone());
         }
-        SingleInstanceStatus::Primary(SingleInstanceGuard { _phantom: () })
+        SingleInstanceStatus::Primary(SingleInstanceGuard { _private: () })
     }
 }
 
 #[cfg(windows)]
 mod win_ipc {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -236,16 +254,99 @@ mod win_ipc {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
     use windows::core::PCWSTR;
 
-    use super::{LaunchIntent, SingleInstanceGuard, SingleInstanceStatus, enqueue_launch_intent};
+    use super::{
+        IPC_SHUTTING_DOWN, LaunchIntent, SingleInstanceGuard, SingleInstanceStatus,
+        enqueue_launch_intent,
+    };
 
     const MUTEX_NAME: &str = "Local\\EcclesiaMailSingleInstanceMutex";
     const PIPE_NAME: &str = "\\\\.\\pipe\\ecclesiamail-single-instance";
 
+    struct SendHandle(HANDLE);
+
+    // SAFETY: Win32 kernel mutex handles are process-wide and safe to transfer and close from
+    // another thread once stored under `PRIMARY_MUTEX`.
+    unsafe impl Send for SendHandle {}
+
+    static PRIMARY_MUTEX: Mutex<Option<SendHandle>> = Mutex::new(None);
+    static PIPE_LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn wait_for_pid_exit(pid: u32) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let limit_ms = u32::try_from(nsh_core::restart::WAIT_LIMIT.as_millis()).unwrap_or(10_000);
+        // SAFETY: Opens the replaced parent PID strictly with `PROCESS_SYNCHRONIZE`, waits up to
+        // `WAIT_LIMIT` for it to terminate, and closes the handle before returning.
+        unsafe {
+            if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(process, limit_ms);
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+
+    fn store_primary_mutex(handle: HANDLE) {
+        if handle.is_invalid() {
+            return;
+        }
+        let prev = PRIMARY_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(SendHandle(handle));
+        if let Some(old) = prev {
+            // SAFETY: Replaced handle was previously created by `CreateMutexW` and owned by
+            // `PRIMARY_MUTEX`.
+            unsafe {
+                let _ = CloseHandle(old.0);
+            }
+        }
+    }
+
+    pub(super) fn release() {
+        let taken = PRIMARY_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = taken {
+            // SAFETY: Handle was created by `CreateMutexW` and owned exclusively by `PRIMARY_MUTEX`.
+            unsafe {
+                let _ = CloseHandle(handle.0);
+            }
+        }
+        if !PIPE_LISTENER_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        // Unblock our own `ecclesiamail-ipc` thread waiting in `ConnectNamedPipe` so the listener
+        // exits immediately and never accepts a `FocusWindow` forward from the restarting child.
+        let pipe_wide = to_wide(PIPE_NAME);
+        // SAFETY: Best-effort non-creating open of our local single-instance named pipe to wake
+        // the server loop; closed immediately on success.
+        if let Ok(pipe) = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            // SAFETY: Valid client pipe handle opened above.
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+        }
     }
 
     pub(super) fn acquire_or_forward(intents: &[LaunchIntent]) -> SingleInstanceStatus {
@@ -253,9 +354,8 @@ mod win_ipc {
         // SAFETY: Valid null-terminated UTF-16 name with default security attributes.
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) };
         let Ok(handle) = handle else {
-            return SingleInstanceStatus::Primary(SingleInstanceGuard {
-                _mutex: INVALID_HANDLE_VALUE,
-            });
+            IPC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            return SingleInstanceStatus::Primary(SingleInstanceGuard { _private: () });
         };
         // SAFETY: `GetLastError` immediately inspects the result of `CreateMutexW`.
         let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -294,20 +394,22 @@ mod win_ipc {
                 }
                 Err(_) => INVALID_HANDLE_VALUE,
             };
+            IPC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            store_primary_mutex(guard_handle);
             for intent in intents {
                 enqueue_launch_intent(intent.clone());
             }
             spawn_pipe_listener();
-            return SingleInstanceStatus::Primary(SingleInstanceGuard {
-                _mutex: guard_handle,
-            });
+            return SingleInstanceStatus::Primary(SingleInstanceGuard { _private: () });
         }
 
+        IPC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        store_primary_mutex(handle);
         for intent in intents {
             enqueue_launch_intent(intent.clone());
         }
         spawn_pipe_listener();
-        SingleInstanceStatus::Primary(SingleInstanceGuard { _mutex: handle })
+        SingleInstanceStatus::Primary(SingleInstanceGuard { _private: () })
     }
 
     fn send_to_pipe(intents: &[LaunchIntent]) -> bool {
@@ -340,11 +442,15 @@ mod win_ipc {
     }
 
     fn spawn_pipe_listener() {
+        PIPE_LISTENER_ACTIVE.store(true, Ordering::SeqCst);
         let _ = thread::Builder::new()
             .name("ecclesiamail-ipc".to_owned())
             .spawn(|| {
                 let pipe_wide = to_wide(PIPE_NAME);
                 loop {
+                    if IPC_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                        break;
+                    }
                     // SAFETY: Creates a bounded inbound named pipe restricted to local clients.
                     let pipe = unsafe {
                         CreateNamedPipeW(
@@ -366,6 +472,14 @@ mod win_ipc {
                     }
                     // SAFETY: Waits for a secondary instance to connect to this pipe instance.
                     let _ = unsafe { ConnectNamedPipe(pipe, None) };
+                    if IPC_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                        // SAFETY: Disconnects wakeup client and closes server pipe before exit.
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                            let _ = CloseHandle(pipe);
+                        }
+                        break;
+                    }
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
                     loop {
@@ -383,7 +497,9 @@ mod win_ipc {
                         }
                         buf.extend_from_slice(&chunk[..read_n as usize]);
                     }
-                    if let Ok(received) = serde_json::from_slice::<Vec<LaunchIntent>>(&buf) {
+                    if !IPC_SHUTTING_DOWN.load(Ordering::SeqCst)
+                        && let Ok(received) = serde_json::from_slice::<Vec<LaunchIntent>>(&buf)
+                    {
                         for intent in received {
                             enqueue_launch_intent(intent);
                         }
@@ -403,15 +519,32 @@ mod unix_ipc {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::thread;
 
-    use super::{LaunchIntent, SingleInstanceGuard, SingleInstanceStatus, enqueue_launch_intent};
+    use super::{
+        IPC_SHUTTING_DOWN, LaunchIntent, SingleInstanceGuard, SingleInstanceStatus,
+        enqueue_launch_intent,
+    };
+
+    static PRIMARY_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     fn socket_path() -> PathBuf {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         base.join("ecclesiamail-single-instance.sock")
+    }
+
+    pub(super) fn release() {
+        let taken = PRIMARY_SOCKET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(path) = taken {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub(super) fn acquire_or_forward(intents: &[LaunchIntent]) -> SingleInstanceStatus {
@@ -429,6 +562,8 @@ mod unix_ipc {
             }
         }
         let _ = std::fs::remove_file(&path);
+        IPC_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        *PRIMARY_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
         for intent in intents {
             enqueue_launch_intent(intent.clone());
         }
@@ -437,6 +572,9 @@ mod unix_ipc {
                 .name("ecclesiamail-ipc".to_owned())
                 .spawn(move || {
                     for conn in listener.incoming().flatten() {
+                        if IPC_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let mut buf = Vec::new();
                         if conn.take(65_536).read_to_end(&mut buf).is_ok() {
                             if let Ok(received) = serde_json::from_slice::<Vec<LaunchIntent>>(&buf)
@@ -449,7 +587,7 @@ mod unix_ipc {
                     }
                 });
         }
-        SingleInstanceStatus::Primary(SingleInstanceGuard { socket_path: path })
+        SingleInstanceStatus::Primary(SingleInstanceGuard { _private: () })
     }
 }
 
@@ -484,5 +622,30 @@ mod tests {
             intents,
             vec![LaunchIntent::OpenEml(PathBuf::from("日本語.eml"))]
         );
+    }
+
+    #[test]
+    fn restart_handoff_and_release_allow_clean_reacquisition() {
+        wait_for_restarted_parent_exit();
+        release_single_instance();
+        release_single_instance();
+        assert!(IPC_SHUTTING_DOWN.load(Ordering::SeqCst));
+
+        #[cfg(windows)]
+        {
+            let first = acquire_or_forward(&[]);
+            assert!(
+                matches!(first, SingleInstanceStatus::Primary(_)),
+                "first acquisition should claim primary ownership"
+            );
+            release_single_instance();
+            let second = acquire_or_forward(&[]);
+            assert!(
+                matches!(second, SingleInstanceStatus::Primary(_)),
+                "restarted acquisition after release must claim primary instead of forwarding"
+            );
+            drop(second);
+            drop(first);
+        }
     }
 }

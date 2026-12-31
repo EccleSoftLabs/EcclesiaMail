@@ -56,6 +56,7 @@ jobs:
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
       - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib cli_ipc::tests
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi
       - name: Package portable ZIP, checksums, and NSH latest.json

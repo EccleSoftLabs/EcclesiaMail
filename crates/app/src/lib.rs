@@ -37,7 +37,7 @@ use std::cell::Cell;
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::Root;
 use nsh_core::element::desktop::{
-    OpenChange, current_window, on_last_window_closed, quit, set_quit_mode,
+    OpenChange, current_window, on_app_quit, on_last_window_closed, quit, set_quit_mode,
     window as desktop_window,
 };
 use nsh_core::prelude::*;
@@ -67,6 +67,13 @@ pub fn App() -> impl IntoElement {
     if os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal {
         set_quit_mode(QuitMode::LastWindowClosed);
         on_last_window_closed(quit);
+        // On Windows `nsh_platform_windows::run_app` terminates via `std::process::exit`, so
+        // post-`run_app` code in `main()` never runs; hook `on_app_quit` to release the
+        // single-instance lock and apply any "Install on quit" staged update cleanly.
+        on_app_quit(|| async {
+            crate::cli_ipc::release_single_instance();
+            crate::updater::finish_staged_on_quit();
+        });
         let main_closed = std::rc::Rc::new(Cell::new(false));
         let main_closed_press = std::rc::Rc::clone(&main_closed);
         let saved_placement = store.saved_window_placement();

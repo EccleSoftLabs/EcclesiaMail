@@ -10683,6 +10683,7 @@ impl AppStore {
             });
             match apply_staged_install_and_relaunch() {
                 Ok(()) => {
+                    crate::cli_ipc::release_single_instance();
                     nsh_core::element::desktop::restart();
                 }
                 Err(err) => {
@@ -10708,9 +10709,11 @@ impl AppStore {
             snap.release_url.as_ref(),
         ) {
             Ok(InstallOutcome::RestartApp) => {
+                crate::cli_ipc::release_single_instance();
                 nsh_core::element::desktop::restart();
             }
             Ok(InstallOutcome::QuitForInstaller) => {
+                crate::cli_ipc::release_single_instance();
                 nsh_core::element::desktop::quit();
             }
             Ok(InstallOutcome::OpenReleaseUrl(url)) => {

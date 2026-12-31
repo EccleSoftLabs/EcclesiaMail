@@ -43,6 +43,7 @@ jobs:
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
       - run: cargo test --release --locked -p ecclesiamail-app --lib updater::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib cli_ipc::tests
       - name: Build and verify Windows MSI
         shell: pwsh
         run: |

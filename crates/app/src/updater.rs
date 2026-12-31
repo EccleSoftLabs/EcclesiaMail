@@ -175,6 +175,7 @@ pub fn finish_staged_on_quit() {
     {
         let staged = rt().staged.lock().ok().and_then(|mut g| g.take());
         if let Some(staged) = staged {
+            nsh_core::restart::remember_program();
             let _ = staged.finish();
         }
     }
@@ -249,6 +250,9 @@ pub fn apply_staged_install_and_relaunch() -> Result<(), String> {
             .and_then(|mut g| g.take())
             .ok_or_else(|| "No downloaded update is ready to install.".to_owned())?;
         rt().install_on_quit.store(false, Ordering::SeqCst);
+        // Record the installed executable path before swapping entries so `desktop::restart()`
+        // always launches the new executable at the canonical path across Windows, macOS, and Linux.
+        nsh_core::restart::remember_program();
         staged
             .finish()
             .map_err(|e| format!("Could not install update: {e}"))?;
@@ -1268,6 +1272,7 @@ pub fn install_downloaded_update(
         && let Some(inst) = current_installation()
         && inst.can_install()
     {
+        nsh_core::restart::remember_program();
         let staged = inst.stage(downloaded_path).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(downloaded_path);
         staged.finish().map_err(|e| e.to_string())?;
