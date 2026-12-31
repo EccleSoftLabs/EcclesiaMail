@@ -45,6 +45,12 @@ pub enum CryptoMessageError {
     /// CMS structure uses an unsupported digest, public key, or signature OID.
     #[error("unsupported CMS algorithm OID: {0}")]
     UnsupportedCmsAlgorithm(String),
+    /// Generic OpenPGP armor, key, or message structure error.
+    #[error("invalid cryptographic format: {0}")]
+    InvalidFormat(String),
+    /// Cryptographic decryption, key unlock, or signature verification failed.
+    #[error("cryptographic verification or decryption failed: {0}")]
+    VerificationFailed(String),
 }
 
 /// Autocrypt 1.1 `prefer-encrypt` header preference.

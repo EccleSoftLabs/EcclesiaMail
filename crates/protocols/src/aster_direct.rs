@@ -368,7 +368,8 @@ impl AsterDeviceIdentity {
             .expand(&info, aead_key.as_mut_slice())
             .map_err(|_| ProtocolError::Parse("aster envelope hkdf expand failed".to_owned()))?;
 
-        let cipher = XChaCha20Poly1305::new(aead_key.as_slice().into());
+        let cipher = XChaCha20Poly1305::new_from_slice(aead_key.as_slice())
+            .map_err(|err| ProtocolError::Parse(format!("aster envelope cipher: {err}")))?;
         let xnonce = XNonce::from_slice(nonce);
         let plaintext = match transcript {
             Some(ref hash) => {
@@ -2155,20 +2156,20 @@ mod tests {
         versioned: bool,
     ) -> String {
         let (ed_b64, mlkem_b64, x_b64) = identity.pubkeys_b64url().expect("pubkeys");
-        let ed_pk = URL_SAFE_NO_PAD.decode(ed_b64).unwrap();
-        let mlkem_pk = URL_SAFE_NO_PAD.decode(mlkem_b64).unwrap();
-        let x_pk = URL_SAFE_NO_PAD.decode(x_b64).unwrap();
+        let ed_pk = URL_SAFE_NO_PAD.decode(ed_b64).expect("decode ed_pk");
+        let mlkem_pk = URL_SAFE_NO_PAD.decode(mlkem_b64).expect("decode mlkem_pk");
+        let x_pk = URL_SAFE_NO_PAD.decode(x_b64).expect("decode x_pk");
 
-        let ek_arr: [u8; MLKEM768_EK_LEN] = mlkem_pk.as_slice().try_into().unwrap();
-        let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr).unwrap();
-        let (ss_pq, ct) = ek.try_encaps().unwrap();
+        let ek_arr: [u8; MLKEM768_EK_LEN] = mlkem_pk.as_slice().try_into().expect("ek len");
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr).expect("ek parse");
+        let (ss_pq, ct) = ek.try_encaps().expect("encaps");
         let ct_bytes = ct.into_bytes();
 
         let mut eph_seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut eph_seed);
         let eph_sk = X25519StaticSecret::from(eph_seed);
         let eph_pk = *X25519PublicKey::from(&eph_sk).as_bytes();
-        let rcpt_x: [u8; 32] = x_pk.as_slice().try_into().unwrap();
+        let rcpt_x: [u8; 32] = x_pk.as_slice().try_into().expect("x_pk len");
         let ss_cl = eph_sk.diffie_hellman(&X25519PublicKey::from(rcpt_x));
 
         let mut nonce = [0u8; 24];
@@ -2203,8 +2204,8 @@ mod tests {
         let mut key = [0u8; 32];
         Hkdf::<Sha256>::new(Some(&nonce), &ikm)
             .expand(&info, &mut key)
-            .unwrap();
-        let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+            .expect("hkdf expand");
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).expect("xchacha cipher");
         let ciphertext = match transcript {
             Some(ref hash) => {
                 let mut aad = Vec::new();
@@ -2218,11 +2219,11 @@ mod tests {
                             aad: &aad,
                         },
                     )
-                    .unwrap()
+                    .expect("encrypt v2")
             }
             None => cipher
                 .encrypt(XNonce::from_slice(&nonce), plaintext)
-                .unwrap(),
+                .expect("encrypt v1"),
         };
 
         let mut out = Vec::new();
@@ -2282,12 +2283,15 @@ mod tests {
         // 2. Ed25519 device challenge signing works cleanly.
         let nonce_b64 = URL_SAFE_NO_PAD.encode([0x44u8; 32]);
         let sig_b64 = id.sign_challenge(&nonce_b64).expect("sign challenge");
-        assert_eq!(URL_SAFE_NO_PAD.decode(&sig_b64).unwrap().len(), 64);
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(&sig_b64).expect("decode sig").len(),
+            64
+        );
 
         // 3. Vault PBKDF2-HMAC-SHA256 + AES-256-GCM decryption round-trip + OpenPGP & storage-key unlock.
         let (pgp_sec, pgp_pub) = ecclesiamail_crypto::generate_curve25519_keypair_armored(
             "Ada <ada@astermail.org>",
-            std::str::from_utf8(passphrase).unwrap(),
+            std::str::from_utf8(passphrase).expect("utf8 passphrase"),
         )
         .expect("aster pgp keygen");
         let data_kek = [0x77u8; 32];
@@ -2300,7 +2304,7 @@ mod tests {
         let vault_salt = [0x11u8; 16];
         let vault_nonce = [0x22u8; 12];
         let vault_key = pbkdf2_hmac_sha256_32(passphrase, &vault_salt, 10_000);
-        let cipher = Aes256Gcm::new_from_slice(vault_key.as_slice()).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(vault_key.as_slice()).expect("vault cipher");
         let vault_ct = cipher
             .encrypt(
                 Nonce::from_slice(&vault_nonce),
@@ -2309,7 +2313,7 @@ mod tests {
                     aad: VAULT_AAD,
                 },
             )
-            .unwrap();
+            .expect("encrypt vault");
         let mut combined_vault = vault_salt.to_vec();
         combined_vault.extend_from_slice(&vault_ct);
         let parsed_vault = decrypt_aster_vault_json(
@@ -2329,12 +2333,12 @@ mod tests {
         let mut okm = [0u8; 32];
         Hkdf::<Sha256>::new(Some(&env_salt), &data_kek)
             .expand(STORAGE_KEY_ENVELOPE_INFO, &mut okm)
-            .unwrap();
+            .expect("hkdf expand");
         let env_json_str = r#"{"subject":"Aster Direct Test","from":"bob@example.com","body":"Decrypted via data_kek!"}"#;
         let env_ct = Aes256Gcm::new_from_slice(&okm)
-            .unwrap()
+            .expect("aes cipher")
             .encrypt(Nonce::from_slice(&env_iv), env_json_str.as_bytes())
-            .unwrap();
+            .expect("encrypt env");
         let mut env_wire = env_salt.to_vec();
         env_wire.extend_from_slice(&env_iv);
         env_wire.extend_from_slice(&env_ct);
@@ -2347,13 +2351,13 @@ mod tests {
         assert_eq!(dec_storage, env_json_str);
 
         // 5. OpenPGP armored envelope (empty nonce) decryption round-trip.
-        let pub_handle = ecclesiamail_crypto::parse_public_key_armored(&pgp_pub).unwrap();
+        let pub_handle = ecclesiamail_crypto::parse_public_key_armored(&pgp_pub).expect("pub key");
         let pgp_armored = ecclesiamail_crypto::encrypt_armored_message(
             env_json_str.as_bytes(),
             &[pub_handle],
             None,
         )
-        .unwrap();
+        .expect("encrypt pgp");
         let dec_pgp = decrypt_aster_envelope(&pgp_armored, None, &unlocked)
             .expect("decrypt OpenPGP envelope");
         assert_eq!(dec_pgp, env_json_str);

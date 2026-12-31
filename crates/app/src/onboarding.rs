@@ -2546,11 +2546,16 @@ fn onboarding_body(
                                                                             ));
                                                                             return;
                                                                         };
+                                                                        let api_base_trimmed =
+                                                                            api_base.trim();
+                                                                        let api_base_opt =
+                                                                            (!api_base_trimmed.is_empty())
+                                                                                .then_some(api_base_trimmed);
                                                                         let Ok(cfg) =
                                                                             AsterDirectConfig::new_with_device(
                                                                                 email_hint.trim(),
                                                                                 dev_id.clone(),
-                                                                                Some(api_base.trim()),
+                                                                                api_base_opt,
                                                                             )
                                                                         else {
                                                                             aster_pairing_status.set(Some(

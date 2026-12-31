@@ -22,11 +22,6 @@ pub use ecclesiamail_crypto::openpgp_engine::{
     parse_public_key_armored, unlock_secret_key_armored, verify_clearsigned_message,
     verify_detached_signature_armored,
 };
-use ecclesiamail_crypto::openpgp_engine::{
-    OpenPgpPublicKeyHandle, OpenPgpSecretKeyHandle, decrypt_armored_message,
-    parse_public_key_armored, unlock_secret_key_armored, verify_clearsigned_message,
-    verify_detached_signature_armored,
-};
 use ecclesiamail_crypto::pgp_smime::{
     AutocryptHeader, AutocryptPreferEncrypt, CertificateTrustState, OpenPgpPacketSummary,
     SmimeAlgorithm, SmimeSignerInfo, WkdUris,

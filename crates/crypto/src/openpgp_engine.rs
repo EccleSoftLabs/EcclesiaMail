@@ -38,7 +38,7 @@ const MAX_COMPRESSION_DEPTH: usize = 8;
 #[derive(Clone)]
 pub struct OpenPgpSecretKeyHandle {
     key: SignedSecretKey,
-    password: Password,
+    passphrase: Zeroizing<Vec<u8>>,
     fingerprint_hex: String,
     user_ids: Vec<String>,
 }
@@ -49,12 +49,19 @@ impl fmt::Debug for OpenPgpSecretKeyHandle {
             .field("fingerprint_hex", &self.fingerprint_hex)
             .field("user_ids", &self.user_ids)
             .field("subkey_count", &self.key.secret_subkeys.len())
-            .field("password", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
 
 impl OpenPgpSecretKeyHandle {
+    fn pgp_password(&self) -> Password {
+        if self.passphrase.is_empty() {
+            Password::empty()
+        } else {
+            Password::from(self.passphrase.as_slice())
+        }
+    }
     /// Returns the lowercase hex OpenPGP primary key fingerprint.
     #[must_use]
     pub fn fingerprint_hex(&self) -> &str {
@@ -244,7 +251,7 @@ pub fn unlock_secret_key_armored(
     let user_ids = extract_user_ids_from_details(&key.details);
     Ok(OpenPgpSecretKeyHandle {
         key,
-        password: pw,
+        passphrase: Zeroizing::new(passphrase.to_vec()),
         fingerprint_hex,
         user_ids,
     })
@@ -303,7 +310,11 @@ fn decrypt_parsed_message(
     verify_pubkeys: &[OpenPgpPublicKeyHandle],
 ) -> Result<DecryptedOpenPgpMessage, CryptoMessageError> {
     let mut current = if msg.is_encrypted() {
-        let passwords: Vec<&Password> = secret_keys.iter().map(|h| &h.password).collect();
+        let owned_passwords: Vec<Password> = secret_keys
+            .iter()
+            .map(OpenPgpSecretKeyHandle::pgp_password)
+            .collect();
+        let passwords: Vec<&Password> = owned_passwords.iter().collect();
         let keys: Vec<&SignedSecretKey> = secret_keys.iter().map(|h| &h.key).collect();
         msg.decrypt_with_keys(passwords, keys).map_err(|err| {
             CryptoMessageError::VerificationFailed(format!("OpenPGP decryption failed: {err}"))
@@ -473,7 +484,7 @@ pub fn encrypt_armored_message(
     if let Some(sig_key) = signer {
         builder.sign(
             &sig_key.key.primary_key,
-            sig_key.password.clone(),
+            sig_key.pgp_password(),
             HashAlgorithm::Sha256,
         );
     }
@@ -530,7 +541,7 @@ pub fn encrypt_split_aes256_data_packet(
     if let Some(sig_key) = signer {
         builder.sign(
             &sig_key.key.primary_key,
-            sig_key.password.clone(),
+            sig_key.pgp_password(),
             HashAlgorithm::Sha256,
         );
     }
@@ -605,10 +616,11 @@ pub fn sign_detached_armored(
     signer: &OpenPgpSecretKeyHandle,
 ) -> Result<String, CryptoMessageError> {
     let mut rng = rand::rngs::OsRng;
+    let pw = signer.pgp_password();
     let sig = DetachedSignature::sign_binary_data(
         &mut rng,
         &signer.key.primary_key,
-        &signer.password,
+        &pw,
         HashAlgorithm::Sha256,
         data,
     )

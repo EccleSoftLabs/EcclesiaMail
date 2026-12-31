@@ -906,10 +906,12 @@ mod tests {
             .decode(
                 pkgs[0]["Addresses"]["bob@proton.me"]["BodyKeyPacket"]
                     .as_str()
-                    .unwrap(),
+                    .expect("BodyKeyPacket str"),
             )
-            .unwrap();
-        let internal_data = STANDARD.decode(pkgs[0]["Body"].as_str().unwrap()).unwrap();
+            .expect("decode BodyKeyPacket");
+        let internal_data = STANDARD
+            .decode(pkgs[0]["Body"].as_str().expect("Body str"))
+            .expect("decode Body");
         let mut combined = bob_pkesk;
         combined.extend_from_slice(&internal_data);
         let bob_dec = decrypt_binary_message(&combined, &[bob_sec], &kr.all_public_keys())
@@ -921,6 +923,11 @@ mod tests {
         // External ClearScheme package carries AES-256 BodyKey.
         assert_eq!(pkgs[1]["Type"], 4);
         assert_eq!(pkgs[1]["BodyKey"]["Algorithm"], "aes256");
-        assert!(!pkgs[1]["BodyKey"]["Key"].as_str().unwrap().is_empty());
+        assert!(
+            !pkgs[1]["BodyKey"]["Key"]
+                .as_str()
+                .expect("BodyKey Key str")
+                .is_empty()
+        );
     }
 }
