@@ -1282,7 +1282,7 @@ fn onboarding_body(
         };
 
     let edit_id_verify = editing_account_id.clone();
-    let submit_connect: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+    let submit_connect_rc: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         if verifying.get_untracked() {
             return;
         }
@@ -1384,7 +1384,12 @@ fn onboarding_body(
         }
     });
 
-    let submit_after_oauth = std::rc::Rc::clone(&submit_connect);
+    let submit_connect_stored: Stored<std::rc::Rc<dyn Fn()>> = stored(submit_connect_rc);
+    let submit_connect = move || {
+        let f = submit_connect_stored.with(std::rc::Rc::clone);
+        f();
+    };
+
     let start_browser_oauth = move || {
         let cid = byo_client_id.get_untracked();
         let csec = byo_client_secret.get_untracked();
@@ -1425,7 +1430,6 @@ fn onboarding_body(
             Some(())
         });
         if spawned.is_some() {
-            let auto_connect = std::rc::Rc::clone(&submit_after_oauth);
             spawn(async move {
                 let res = rx
                     .await
@@ -1437,7 +1441,7 @@ fn onboarding_body(
                         oauth_tokens_signal.set(Some(tokens));
                         oauth_status_msg
                             .set(Some(SharedString::from(t!("onboarding.oauth_connected"))));
-                        auto_connect();
+                        submit_connect();
                     }
                     Err(err) => {
                         oauth_status_msg.set(Some(SharedString::from(err)));
@@ -2481,38 +2485,29 @@ fn onboarding_body(
                                                             move || {
                                                                 proton_hv_url.with(Option::is_some)
                                                             },
-                                                            {
-                                                                let retry_hv = std::rc::Rc::clone(
-                                                                    &submit_connect,
-                                                                );
-                                                                move || {
-                                                                    let retry_now =
-                                                                        std::rc::Rc::clone(
-                                                                            &retry_hv,
-                                                                        );
-                                                                    view()
-                                                                        .gap_1p5()
-                                                                        .child(ui_input(
-                                                                            proton_hv_token_input,
-                                                                            move || {
-                                                                                SharedString::from(
-                                                                                    t!("onboarding.proton_hv_token_placeholder"),
-                                                                                )
-                                                                            },
-                                                                            ControlSize::Md,
-                                                                        ))
-                                                                        .child(ui_button(
-                                                                            move || {
-                                                                                SharedString::from(
-                                                                                    t!("onboarding.proton_hv_continue_btn"),
-                                                                                )
-                                                                            },
-                                                                            ButtonVariant::Primary,
-                                                                            ControlSize::Md,
-                                                                            Some(UiIcon::Check),
-                                                                            move || retry_now(),
-                                                                        ))
-                                                                }
+                                                            move || {
+                                                                view()
+                                                                    .gap_1p5()
+                                                                    .child(ui_input(
+                                                                        proton_hv_token_input,
+                                                                        move || {
+                                                                            SharedString::from(
+                                                                                t!("onboarding.proton_hv_token_placeholder"),
+                                                                            )
+                                                                        },
+                                                                        ControlSize::Md,
+                                                                    ))
+                                                                    .child(ui_button(
+                                                                        move || {
+                                                                            SharedString::from(
+                                                                                t!("onboarding.proton_hv_continue_btn"),
+                                                                            )
+                                                                        },
+                                                                        ButtonVariant::Primary,
+                                                                        ControlSize::Md,
+                                                                        Some(UiIcon::Check),
+                                                                        submit_connect,
+                                                                    ))
                                                             },
                                                         ))
                                                         .child(when(
@@ -3480,10 +3475,7 @@ fn onboarding_body(
                                 ButtonVariant::Primary,
                                 ControlSize::Md,
                                 Some(UiIcon::Check),
-                                {
-                                    let submit_footer = std::rc::Rc::clone(&submit_connect);
-                                    move || submit_footer()
-                                },
+                                submit_connect,
                             )
                             .disabled(move || verifying.get())
                             .test_id("onboarding-connect-btn"),
