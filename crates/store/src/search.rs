@@ -838,11 +838,14 @@ fn parse_date_start_ms(raw: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use ecclesiamail_core::AccountId;
+    use ecclesiamail_crypto::SecretKeyBytes;
 
     #[test]
     fn batch_live_index_and_prefix_search_match_immediately() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let enc_dir = EncryptedVaultDirectory::open(tmp.path(), &[7u8; 32], &[9u8; 32], 64)
+        let enc_key = SecretKeyBytes::from_bytes([7u8; 32]);
+        let mac_key = SecretKeyBytes::from_bytes([9u8; 32]);
+        let enc_dir = EncryptedVaultDirectory::open(tmp.path(), &enc_key, &mac_key, 64)
             .expect("open encrypted dir");
         let search = DualTierSearch::open(enc_dir).expect("open dual tier search");
 
