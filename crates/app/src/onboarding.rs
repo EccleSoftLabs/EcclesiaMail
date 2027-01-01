@@ -1386,7 +1386,7 @@ fn onboarding_body(
 
     let submit_connect_stored: Stored<std::rc::Rc<dyn Fn()>> = stored(submit_connect_rc);
     let submit_connect = move || {
-        let f = submit_connect_stored.with(std::rc::Rc::clone);
+        let f = submit_connect_stored.with(|cb| std::rc::Rc::clone(cb));
         f();
     };
 
