@@ -1268,5 +1268,18 @@
   "about.whats_new_v0102_item_2": "ترقية بطاقات قائمة الرسائل بصور مرسلين مربعة مستديرة بحجم 40 بكسل محاذية لترويسة السطرين (بفاصل 4 بكسل للمقتطف ونقطة غير مقروء أعلى اليسار وشارة حساب الاستلام بحجم 18 بكسل وإطار 1.3 بكسل في الوارد الموحّد مع طوابع زمنية بصيغة AM/PM)",
   "about.whats_new_v0102_item_3": "استبدال القوائم الرقمية الثابتة عبر الإعدادات والقارئ التحريري بحقول إدخال رقمية تدعم القيم العشرية الحرة مثل 26.1 و14.5 لحجم الأيقونات والخطوط وشريط التمرير والتكبير وتباعد الأعمدة وإعدادات السمة المتقدمة، مع توحيد حجم خط عناوين الشريط الجانبي وتكبير عنوان الحسابات إلى 17 نقطة بخط عريض",
   "about.whats_new_v0102_item_4": "إضافة مزامنة Proton Mail المباشرة بدون جسر مع فك تشفير وتشفير rPGP محليًا، بجانب دعم Aster Mail المباشر بدون جسر مع اقتران الأجهزة ما بعد الكمي",
-  "about.whats_new_v0102_item_5": "إضافة دعم EtherMail (@ethermail.io) الكامل مع الشعار المتجه الرسمي وإعدادات IMAP/SMTP، بالإضافة إلى التحقق من توقيعات وفك تشفير رسائل OpenPGP/MIME"
+  "about.whats_new_v0102_item_5": "إضافة دعم EtherMail (@ethermail.io) الكامل مع الشعار المتجه الرسمي وإعدادات IMAP/SMTP، بالإضافة إلى التحقق من توقيعات وفك تشفير رسائل OpenPGP/MIME",
+  "onboarding.fastmail_tokens_btn": "رموز API وكلمات مرور التطبيقات",
+  "onboarding.ethermail_setup_btn": "دليل IMAP لـ EtherMail",
+  "onboarding.zoho_security_btn": "إعدادات أمان Zoho",
+  "onboarding.outlook_oauth_quick_hint": "أوقفت Microsoft تسجيل الدخول بكلمة المرور العادية عبر IMAP لحسابات Outlook وHotmail وMicrosoft 365. استخدم تسجيل الدخول عبر المتصفح (OAuth2) أعلاه.",
+  "onboarding.icloud_app_password_hint": "أدخل كلمة مرور تطبيق Apple (xxxx-xxxx-xxxx-xxxx) المنشأة من account.apple.com واترك خانة OTP فارغة.",
+  "onboarding.fastmail_auth_hint": "استخدم تسجيل الدخول عبر المتصفح (OAuth2)، أو الصق رمز Fastmail JMAP API (fmu1-...)، أو الصق كلمة مرور تطبيق من 16 حرفًا (تُوجّه تلقائيًا إلى IMAP).",
+  "onboarding.ethermail_auth_hint": "في https://ethermail.io افتح الإعدادات -> تفضيلات البريد -> تشفير البريد، أوقف التشفير الافتراضي، أنشئ كلمة مرور IMAP الشخصية، وسجّل الدخول بعنوانك بأحرف صغيرة 0x...@ethermail.io.",
+  "onboarding.zoho_auth_hint": "فعّل الوصول عبر IMAP في Zoho Mail (الإعدادات -> حسابات البريد -> IMAP). وإذا كان التحقق الثنائي مفعّلًا فاستخدم كلمة مرور خاصة بالتطبيقات.",
+  "onboarding.gmx_webde_auth_hint": "فعّل خيار POP3 وIMAP أولًا من إعدادات بريد الويب (Settings -> Email -> POP3/IMAP) ثم سجّل الدخول بكلمة مرور حسابك.",
+  "onboarding.yandex_auth_hint": "فعّل IMAP في Yandex Mail (كل الإعدادات -> برامج البريد) ثم الصق كلمة مرور تطبيق Yandex من id.yandex.com.",
+  "onboarding.mailru_auth_hint": "أنشئ والصق كلمة مرور تطبيق خارجي من account.mail.ru/user/2-step-auth/passwords/.",
+  "onboarding.qq_netease_auth_hint": "فعّل IMAP/SMTP في إعدادات بريد الويب والصق رمز التفويض المكوّن من 16 حرفًا بدل كلمة مرور الويب العادية.",
+  "onboarding.att_sky_auth_hint": "أنشئ والصق مفتاح البريد الآمن (Secure Mail Key) أو كلمة مرور التطبيق المكوّنة من 16 حرفًا من إعدادات أمان حساب AT&T أو Sky."
 }

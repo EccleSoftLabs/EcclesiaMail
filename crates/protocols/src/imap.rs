@@ -112,6 +112,14 @@ pub struct ImapCapabilities {
     pub gmail_ext: bool,
     /// Server advertises `SPECIAL-USE` (RFC 6154).
     pub special_use: bool,
+    /// Server advertises `AUTH=PLAIN` (RFC 4616).
+    pub auth_plain: bool,
+    /// Server advertises `SASL-IR` initial client response (RFC 4959).
+    pub sasl_ir: bool,
+    /// Server advertises `LOGINDISABLED` (forbids `LOGIN`, requires SASL `AUTHENTICATE`).
+    pub login_disabled: bool,
+    /// Server advertises RFC 2971 `ID` client identification extension (required by NetEase 163/126).
+    pub id: bool,
 }
 
 impl ImapCapabilities {
@@ -139,6 +147,10 @@ impl ImapCapabilities {
                 "ACL" => caps.acl = true,
                 "X-GM-EXT-1" => caps.gmail_ext = true,
                 "SPECIAL-USE" => caps.special_use = true,
+                "AUTH=PLAIN" => caps.auth_plain = true,
+                "SASL-IR" => caps.sasl_ir = true,
+                "LOGINDISABLED" => caps.login_disabled = true,
+                "ID" => caps.id = true,
                 _ => {}
             }
         }
@@ -712,6 +724,47 @@ pub fn encode_idle(tag: &str) -> ProtocolResult<String> {
 pub fn encode_getacl(tag: &str, mailbox: &str) -> ProtocolResult<String> {
     validate_imap_tag(tag)?;
     Ok(format!("{tag} GETACL {}\r\n", quote_imap_string(mailbox)?))
+}
+
+/// Encodes a Base64 RFC 4616 `PLAIN` SASL payload (`\0username\0password`), rejecting CR, LF,
+/// and NUL injection while supporting arbitrary UTF-8 usernames and passwords cleanly.
+///
+/// # Errors
+/// Returns [`ProtocolError::InvalidInput`] if `username` or `password` contains control chars or is empty.
+pub fn encode_plain_sasl_payload(
+    username: &str,
+    password: &str,
+) -> ProtocolResult<Zeroizing<String>> {
+    validate_no_control_chars(username, "imap plain username")?;
+    validate_no_control_chars(password, "imap plain password")?;
+    if username.is_empty() || password.is_empty() {
+        return Err(ProtocolError::InvalidInput(
+            "imap username and password must not be empty".to_owned(),
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(2 + username.len() + password.len()));
+    raw.push(0);
+    raw.extend_from_slice(username.as_bytes());
+    raw.push(0);
+    raw.extend_from_slice(password.as_bytes());
+    Ok(Zeroizing::new(STANDARD.encode(&raw)))
+}
+
+/// Encodes a single-shot IMAP `AUTHENTICATE PLAIN <initial-response>` command (RFC 4616 + RFC 4959 `SASL-IR`).
+///
+/// # Errors
+/// Returns [`ProtocolError::InvalidInput`] if `tag`, `username`, or `password` contains unsafe chars.
+pub fn encode_plain_authenticate(
+    tag: &str,
+    username: &str,
+    password: &str,
+) -> ProtocolResult<Zeroizing<String>> {
+    validate_imap_tag(tag)?;
+    let b64 = encode_plain_sasl_payload(username, password)?;
+    Ok(Zeroizing::new(format!(
+        "{tag} AUTHENTICATE PLAIN {}\r\n",
+        b64.as_str()
+    )))
 }
 
 /// Encodes an IMAP `AUTHENTICATE XOAUTH2` command, rejecting CR, LF, NUL, and SOH (`0x01`) injection.
@@ -1367,6 +1420,63 @@ where
         }
     }
 
+    async fn authenticate_plain(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> ProtocolResult<(String, ImapCommandResponse)> {
+        let auth_tag = self.next_tag();
+        if self.caps.sasl_ir {
+            let auth_cmd = encode_plain_authenticate(&auth_tag, username, password)?;
+            self.write_all_timeout(auth_cmd.as_bytes(), "imap AUTHENTICATE PLAIN write")
+                .await?;
+            let resp = self.read_response(&auth_tag).await?;
+            return Ok((auth_tag, resp));
+        }
+
+        let b64 = encode_plain_sasl_payload(username, password)?;
+        let start_cmd = format!("{auth_tag} AUTHENTICATE PLAIN\r\n");
+        self.write_all_timeout(start_cmd.as_bytes(), "imap AUTHENTICATE PLAIN start")
+            .await?;
+
+        let tag_prefix = format!("{auth_tag} ");
+        let mut untagged = Vec::new();
+        loop {
+            let Some(line) = self
+                .read_line_opt("imap AUTHENTICATE PLAIN continuation")
+                .await?
+            else {
+                return Err(ProtocolError::Transport(
+                    "imap connection closed during AUTHENTICATE PLAIN".to_owned(),
+                ));
+            };
+            if line.starts_with('+') {
+                let payload_line = Zeroizing::new(format!("{}\r\n", b64.as_str()));
+                self.write_all_timeout(payload_line.as_bytes(), "imap AUTHENTICATE PLAIN payload")
+                    .await?;
+                let mut resp = self.read_response(&auth_tag).await?;
+                if !untagged.is_empty() {
+                    untagged.extend(resp.untagged);
+                    resp.untagged = untagged;
+                }
+                return Ok((auth_tag, resp));
+            }
+            if line.starts_with(&tag_prefix) {
+                return Ok((
+                    auth_tag,
+                    ImapCommandResponse {
+                        untagged,
+                        tagged_line: line,
+                    },
+                ));
+            }
+            untagged.push(ImapResponseItem {
+                line,
+                literals: Vec::new(),
+            });
+        }
+    }
+
     async fn logout(mut self) {
         let tag = self.next_tag();
         let _ = self
@@ -1446,6 +1556,7 @@ impl ImapAdapter {
                 acl: true,
                 gmail_ext: false,
                 special_use: true,
+                ..ImapCapabilities::default()
             },
             tls_config: None,
             connect_timeout: DEFAULT_IMAP_CONNECT_TIMEOUT,
@@ -1612,7 +1723,7 @@ impl ImapAdapter {
             caps: greeting_caps.unwrap_or_default(),
         };
 
-        let mut saw_post_tls_caps = false;
+        let mut saw_pre_auth_caps = false;
         if self.config.tls_mode == TlsMode::ImplicitTls {
             let Some(greeting) = session.read_line_opt("imap greeting read").await? else {
                 return Err(ProtocolError::Transport(
@@ -1621,30 +1732,89 @@ impl ImapAdapter {
             };
             if greeting.to_ascii_uppercase().contains("CAPABILITY") {
                 session.caps = ImapCapabilities::parse(&greeting);
-                saw_post_tls_caps = true;
+                saw_pre_auth_caps = true;
+            }
+        }
+        if !saw_pre_auth_caps && let Ok(cap_resp) = session.run_command("CAPABILITY").await {
+            for item in &cap_resp.untagged {
+                if item.line.to_ascii_uppercase().contains("CAPABILITY") {
+                    session.caps = ImapCapabilities::parse(&item.line);
+                }
             }
         }
 
-        let auth_tag = session.next_tag();
-        let auth_cmd = match &self.config.auth {
-            ImapAuth::Login { username, password } => format!(
-                "{auth_tag} LOGIN {} {}\r\n",
-                quote_imap_string(username)?,
-                quote_imap_string(password.as_str())?
-            ),
+        let mut saw_post_auth_caps = false;
+        let (auth_tag, auth_resp) = match &self.config.auth {
+            ImapAuth::Login { username, password } => {
+                let prefer_plain = session.caps.login_disabled
+                    || (session.caps.auth_plain && session.caps.sasl_ir)
+                    || (session.caps.auth_plain && !password.is_ascii());
+                if prefer_plain {
+                    let (tag, resp) = session
+                        .authenticate_plain(username, password.as_str())
+                        .await?;
+                    let is_bad = resp
+                        .tagged_line
+                        .strip_prefix(&tag)
+                        .map(str::trim_start)
+                        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"));
+                    if is_bad && !session.caps.login_disabled {
+                        let fallback_tag = session.next_tag();
+                        let login_cmd = Zeroizing::new(format!(
+                            "{fallback_tag} LOGIN {} {}\r\n",
+                            quote_imap_string(username)?,
+                            quote_imap_string(password.as_str())?
+                        ));
+                        session
+                            .write_all_timeout(login_cmd.as_bytes(), "imap login fallback write")
+                            .await?;
+                        let login_resp = session.read_response(&fallback_tag).await?;
+                        (fallback_tag, login_resp)
+                    } else {
+                        (tag, resp)
+                    }
+                } else {
+                    let tag = session.next_tag();
+                    let login_cmd = Zeroizing::new(format!(
+                        "{tag} LOGIN {} {}\r\n",
+                        quote_imap_string(username)?,
+                        quote_imap_string(password.as_str())?
+                    ));
+                    session
+                        .write_all_timeout(login_cmd.as_bytes(), "imap login write")
+                        .await?;
+                    let resp = session.read_response(&tag).await?;
+                    let is_bad = resp
+                        .tagged_line
+                        .strip_prefix(&tag)
+                        .map(str::trim_start)
+                        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"));
+                    if is_bad && session.caps.auth_plain {
+                        session
+                            .authenticate_plain(username, password.as_str())
+                            .await?
+                    } else {
+                        (tag, resp)
+                    }
+                }
+            }
             ImapAuth::XOAuth2 {
                 email,
                 access_token,
-            } => encode_xoauth2_authenticate(&auth_tag, email, access_token.as_str())?,
+            } => {
+                let tag = session.next_tag();
+                let auth_cmd = encode_xoauth2_authenticate(&tag, email, access_token.as_str())?;
+                session
+                    .write_all_timeout(auth_cmd.as_bytes(), "imap xoauth2 write")
+                    .await?;
+                let resp = session.read_response(&tag).await?;
+                (tag, resp)
+            }
         };
-        session
-            .write_all_timeout(auth_cmd.as_bytes(), "imap auth write")
-            .await?;
-        let auth_resp = session.read_response(&auth_tag).await?;
         for item in &auth_resp.untagged {
             if item.line.to_ascii_uppercase().contains("CAPABILITY") {
                 session.caps = ImapCapabilities::parse(&item.line);
-                saw_post_tls_caps = true;
+                saw_post_auth_caps = true;
             }
         }
         if auth_resp
@@ -1653,17 +1823,26 @@ impl ImapAdapter {
             .contains("CAPABILITY")
         {
             session.caps = ImapCapabilities::parse(&auth_resp.tagged_line);
-            saw_post_tls_caps = true;
+            saw_post_auth_caps = true;
         }
         check_imap_tagged_ok(&auth_tag, &auth_resp.tagged_line)
             .map_err(|err| ProtocolError::AuthenticationFailed(err.to_string()))?;
 
-        if !saw_post_tls_caps && let Ok(cap_resp) = session.run_command("CAPABILITY").await {
+        if !saw_post_auth_caps && let Ok(cap_resp) = session.run_command("CAPABILITY").await {
             for item in &cap_resp.untagged {
                 if item.line.to_ascii_uppercase().contains("CAPABILITY") {
                     session.caps = ImapCapabilities::parse(&item.line);
                 }
             }
+        }
+
+        // Send RFC 2971 client ID when advertised (required by NetEase 163/126 before SELECT).
+        if session.caps.id {
+            let _ = session
+                .run_command(
+                    r#"ID ("name" "EcclesiaMail" "version" "0.10" "vendor" "EccleSoftLabs")"#,
+                )
+                .await;
         }
 
         Ok(session)
@@ -2286,5 +2465,39 @@ impl EmailProvider for ImapAdapter {
             session.logout().await;
             Ok(event)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_auth_plain_sasl_ir_login_disabled_and_id_capabilities() {
+        let caps = ImapCapabilities::parse(
+            "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR LOGINDISABLED ID IDLE NAMESPACE",
+        );
+        assert!(caps.auth_plain);
+        assert!(caps.sasl_ir);
+        assert!(caps.login_disabled);
+        assert!(caps.id);
+        assert!(caps.idle);
+    }
+
+    #[test]
+    fn encodes_rfc4616_authenticate_plain_with_utf8_and_rejects_control_chars() {
+        let cmd = encode_plain_authenticate("A001", "0xabc@ethermail.io", "p@ss-π-123")
+            .expect("valid plain auth");
+        assert!(cmd.starts_with("A001 AUTHENTICATE PLAIN "));
+        assert!(cmd.ends_with("\r\n"));
+        let b64 = cmd
+            .trim()
+            .strip_prefix("A001 AUTHENTICATE PLAIN ")
+            .expect("prefix");
+        let decoded = STANDARD.decode(b64).expect("base64");
+        assert_eq!(decoded, b"\00xabc@ethermail.io\0p@ss-\xcf\x80-123");
+
+        assert!(encode_plain_authenticate("A001", "user\r\n", "pass").is_err());
+        assert!(encode_plain_authenticate("A001", "user", "pass\0bad").is_err());
     }
 }

@@ -973,7 +973,7 @@ fn onboarding_body(
 
     let build_submission = move || -> Option<(String, String, AccountConnectionProfile)> {
         let raw_email = email_input.get_untracked();
-        let email = raw_email.trim().to_owned();
+        let email = raw_email.trim().to_ascii_lowercase();
         if !is_valid_email_addr(&email) {
             email_error.set(Some(t!("onboarding.email_invalid")));
             return None;
@@ -1127,42 +1127,148 @@ fn onboarding_body(
         }
     };
 
-    let active_app_password_url = move || -> Option<(&'static str, &'static str)> {
-        let email = email_input.get();
-        let domain = extract_domain(email.trim()).unwrap_or("");
-        let brand = selected_brand.get();
-        let proto = provider_kind_from_str(&selected_protocol.get());
-        if proto == ProviderKind::Gmail
-            || brand == Some(ProviderBrand::Gmail)
-            || matches!(domain, "gmail.com" | "googlemail.com")
-        {
-            Some(("Gmail", "https://myaccount.google.com/apppasswords"))
-        } else if matches!(brand, Some(ProviderBrand::Yahoo | ProviderBrand::Aol))
-            || matches!(
+    let active_provider_auth_guide =
+        move || -> Option<(&'static str, Option<&'static str>, &'static str)> {
+            let email = email_input.get();
+            let domain = extract_domain(email.trim()).unwrap_or("");
+            let brand = selected_brand.get();
+            let proto = provider_kind_from_str(&selected_protocol.get());
+            if proto == ProviderKind::Gmail
+                || brand == Some(ProviderBrand::Gmail)
+                || matches!(domain, "gmail.com" | "googlemail.com")
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    Some("https://myaccount.google.com/apppasswords"),
+                    "onboarding.app_password_quick_hint",
+                ))
+            } else if matches!(
+                proto,
+                ProviderKind::MicrosoftGraph
+                    | ProviderKind::ExchangeEws
+                    | ProviderKind::ExchangeEas
+            ) || matches!(brand, Some(ProviderBrand::Outlook | ProviderBrand::Hotmail))
+                || matches!(
+                    domain,
+                    "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com"
+                )
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    None,
+                    "onboarding.outlook_oauth_quick_hint",
+                ))
+            } else if matches!(brand, Some(ProviderBrand::Yahoo | ProviderBrand::Aol))
+                || matches!(
+                    domain,
+                    "yahoo.com"
+                        | "ymail.com"
+                        | "rocketmail.com"
+                        | "yahoo.co.uk"
+                        | "yahoo.fr"
+                        | "yahoo.de"
+                        | "aol.com"
+                        | "aim.com"
+                        | "verizon.net"
+                )
+            {
+                let url = if brand == Some(ProviderBrand::Aol)
+                    || matches!(domain, "aol.com" | "aim.com" | "verizon.net")
+                {
+                    "https://login.aol.com/myaccount/security/app-password/"
+                } else {
+                    "https://login.yahoo.com/myaccount/security/app-password/"
+                };
+                Some((
+                    "onboarding.get_app_password_btn",
+                    Some(url),
+                    "onboarding.app_password_quick_hint",
+                ))
+            } else if brand == Some(ProviderBrand::ICloud)
+                || matches!(domain, "icloud.com" | "me.com" | "mac.com")
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    Some("https://account.apple.com/account/manage"),
+                    "onboarding.icloud_app_password_hint",
+                ))
+            } else if brand == Some(ProviderBrand::Fastmail)
+                || matches!(
+                    domain,
+                    "fastmail.com" | "fastmail.fm" | "fastmail.org" | "messagingengine.com"
+                )
+            {
+                Some((
+                    "onboarding.fastmail_tokens_btn",
+                    Some("https://app.fastmail.com/settings/security/tokens"),
+                    "onboarding.fastmail_auth_hint",
+                ))
+            } else if brand == Some(ProviderBrand::EtherMail) || domain == "ethermail.io" {
+                Some((
+                    "onboarding.ethermail_setup_btn",
+                    Some("https://ethermail.io/guides/ios"),
+                    "onboarding.ethermail_auth_hint",
+                ))
+            } else if brand == Some(ProviderBrand::Zoho)
+                || matches!(
+                    domain,
+                    "zoho.com" | "zohomail.com" | "zoho.eu" | "zoho.in" | "zoho.com.au"
+                )
+            {
+                Some((
+                    "onboarding.zoho_security_btn",
+                    Some("https://accounts.zoho.com/home#security/security_pwd"),
+                    "onboarding.zoho_auth_hint",
+                ))
+            } else if matches!(
+                brand,
+                Some(ProviderBrand::Gmx | ProviderBrand::WebDe | ProviderBrand::MailCom)
+            ) || matches!(
                 domain,
-                "yahoo.com"
-                    | "ymail.com"
-                    | "rocketmail.com"
-                    | "yahoo.co.uk"
-                    | "yahoo.fr"
-                    | "yahoo.de"
-                    | "aol.com"
-            )
-        {
-            Some((
-                "Yahoo Mail",
-                "https://login.yahoo.com/myaccount/security/app-password/",
-            ))
-        } else if brand == Some(ProviderBrand::ICloud)
-            || matches!(domain, "icloud.com" | "me.com" | "mac.com")
-        {
-            Some(("iCloud Mail", "https://account.apple.com/account/manage"))
-        } else if brand == Some(ProviderBrand::EtherMail) || domain == "ethermail.io" {
-            Some(("EtherMail", "https://ethermail.io"))
-        } else {
-            None
-        }
-    };
+                "gmx.com" | "gmx.net" | "gmx.de" | "web.de" | "mail.com" | "email.com" | "usa.com"
+            ) {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    None,
+                    "onboarding.gmx_webde_auth_hint",
+                ))
+            } else if brand == Some(ProviderBrand::Yandex)
+                || matches!(domain, "yandex.com" | "yandex.ru" | "ya.ru")
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    Some("https://id.yandex.com/security/app-passwords"),
+                    "onboarding.yandex_auth_hint",
+                ))
+            } else if brand == Some(ProviderBrand::MailRu)
+                || matches!(domain, "mail.ru" | "bk.ru" | "inbox.ru" | "list.ru")
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    Some("https://account.mail.ru/user/2-step-auth/passwords/"),
+                    "onboarding.mailru_auth_hint",
+                ))
+            } else if matches!(brand, Some(ProviderBrand::QqMail | ProviderBrand::NetEase))
+                || matches!(domain, "qq.com" | "foxmail.com" | "163.com" | "126.com")
+            {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    None,
+                    "onboarding.qq_netease_auth_hint",
+                ))
+            } else if matches!(
+                domain,
+                "att.net" | "sbcglobal.net" | "bellsouth.net" | "sky.com"
+            ) {
+                Some((
+                    "onboarding.get_app_password_btn",
+                    None,
+                    "onboarding.att_sky_auth_hint",
+                ))
+            } else {
+                None
+            }
+        };
 
     let start_browser_oauth = move || {
         let cid = byo_client_id.get_untracked();
@@ -1801,7 +1907,7 @@ fn onboarding_body(
                             .child(when(
                                 move || {
                                     active_oauth_preset().is_some()
-                                        || active_app_password_url().is_some()
+                                        || active_provider_auth_guide().is_some()
                                 },
                                 move || {
                                     view()
@@ -1815,16 +1921,7 @@ fn onboarding_body(
                                                 .items_center()
                                                 .gap_2()
                                                 .child(when(
-                                                    move || {
-                                                        matches!(
-                                                            active_oauth_preset(),
-                                                            Some(
-                                                                OAuthProviderPreset::Gmail
-                                                                    | OAuthProviderPreset::Microsoft
-                                                                    | OAuthProviderPreset::Fastmail
-                                                            )
-                                                        )
-                                                    },
+                                                    move || active_oauth_preset().is_some(),
                                                     move || {
                                                         ui_button(
                                                             move || {
@@ -1852,20 +1949,28 @@ fn onboarding_body(
                                                     },
                                                 ))
                                                 .child(when(
-                                                    move || active_app_password_url().is_some(),
+                                                    move || {
+                                                        active_provider_auth_guide()
+                                                            .and_then(|(_, url, _)| url)
+                                                            .is_some()
+                                                    },
                                                     move || {
                                                         ui_button(
                                                             move || {
-                                                                SharedString::from(t!(
-                                                                    "onboarding.get_app_password_btn"
-                                                                ))
+                                                                let key =
+                                                                    active_provider_auth_guide()
+                                                                        .map_or(
+                                                                            "onboarding.get_app_password_btn",
+                                                                            |(k, _, _)| k,
+                                                                        );
+                                                                SharedString::from(t!(key))
                                                             },
                                                             ButtonVariant::Outline,
                                                             ControlSize::Md,
                                                             Some(UiIcon::Key),
                                                             move || {
-                                                                if let Some((_, url)) =
-                                                                    active_app_password_url()
+                                                                if let Some((_, Some(url), _)) =
+                                                                    active_provider_auth_guide()
                                                                 {
                                                                     let _ = ecclesiamail_platform::open_external_url(url);
                                                                 }
@@ -1876,11 +1981,18 @@ fn onboarding_body(
                                                 )),
                                         )
                                         .child(when(
-                                            move || active_app_password_url().is_some(),
+                                            move || active_provider_auth_guide().is_some(),
                                             move || {
-                                                text(move || t!("onboarding.app_password_quick_hint"))
-                                                    .text_xs()
-                                                    .text_color(move || theme().muted_foreground)
+                                                text(move || {
+                                                    let hint_key = active_provider_auth_guide()
+                                                        .map_or(
+                                                            "onboarding.app_password_quick_hint",
+                                                            |(_, _, h)| h,
+                                                        );
+                                                    t!(hint_key)
+                                                })
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground)
                                             },
                                         ))
                                         .child(when(

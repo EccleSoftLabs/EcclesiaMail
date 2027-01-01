@@ -626,6 +626,45 @@ impl AccountConnectionProfile {
                 {
                     self.smtp_host = Some(h.to_owned());
                 }
+                let domain = extract_domain(&self.email).unwrap_or("");
+                // Heal previously saved EtherMail profiles from closed SMTP 465 to live 587 STARTTLS.
+                if (domain == "ethermail.io"
+                    || self
+                        .smtp_host
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("mail.ethermail.io")))
+                    && self.smtp_port == Some(465)
+                {
+                    self.smtp_port = Some(587);
+                    self.smtp_tls = Some(TlsMode::StartTls);
+                }
+                // Heal previously saved Runbox profiles from slow SMTP 587 to live 465 ImplicitTls.
+                if self
+                    .smtp_host
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("mail.runbox.com"))
+                    && self.smtp_port == Some(587)
+                {
+                    self.smtp_port = Some(465);
+                    self.smtp_tls = Some(TlsMode::ImplicitTls);
+                }
+                // Heal previously saved personal @zoho.com / @zohomail.com profiles off org-only pro hosts.
+                if matches!(domain, "zoho.com" | "zohomail.com") {
+                    if self
+                        .inbound_host
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("imappro.zoho.com"))
+                    {
+                        self.inbound_host = Some("imap.zoho.com".to_owned());
+                    }
+                    if self
+                        .smtp_host
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("smtppro.zoho.com"))
+                    {
+                        self.smtp_host = Some("smtp.zoho.com".to_owned());
+                    }
+                }
             }
             _ => {}
         }
@@ -737,12 +776,18 @@ impl AccountConnectionProfile {
     }
 
     fn effective_username(&self) -> String {
-        self.username
+        let raw = self
+            .username
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.email)
-            .to_owned()
+            .unwrap_or(self.email.trim());
+        let domain = extract_domain(raw).unwrap_or("");
+        if domain == "ethermail.io" || raw.starts_with("0x") || raw.starts_with("0X") {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_owned()
+        }
     }
 
     /// Returns the zeroizing login secret for password-based protocols, combining any ephemeral
@@ -778,16 +823,18 @@ impl AccountConnectionProfile {
         }
     }
 
-    /// Returns the wire password for IMAP/SMTP `LOGIN` / `AUTH PLAIN`, automatically stripping
-    /// decorative copy-paste spaces from 16-character Google and Yahoo/AOL App Passwords
-    /// (`"abcd efgh ijkl mnop"` -> `"abcdefghijklmnop"`) while preserving intentional spaces in
-    /// arbitrary custom passwords and hyphens in Apple iCloud app passwords.
+    /// Returns the wire password for IMAP/SMTP `LOGIN` / `AUTH PLAIN`, removing accidental
+    /// pasted CR/LF line breaks, automatically stripping decorative copy-paste spaces from
+    /// 16-character provider App Passwords (`"abcd efgh ijkl mnop"` -> `"abcdefghijklmnop"`), and
+    /// trimming outer whitespace on Apple iCloud (`xxxx-xxxx-xxxx-xxxx`) and Fastmail (`fmu1-...`)
+    /// tokens while preserving intentional spaces inside custom passphrases.
     #[must_use]
     pub fn normalized_imap_smtp_password(&self) -> Zeroizing<String> {
         let raw = self.effective_login_secret();
         if self.use_xoauth2 {
             return raw;
         }
+        let cleaned = raw.trim_matches(['\r', '\n']);
         let domain = extract_domain(&self.email).unwrap_or("");
         let strips_app_password_spaces = self.provider == ProviderKind::Gmail
             || matches!(
@@ -801,8 +848,30 @@ impl AccountConnectionProfile {
                     | "yahoo.fr"
                     | "yahoo.de"
                     | "aol.com"
+                    | "aim.com"
+                    | "verizon.net"
+                    | "att.net"
+                    | "sbcglobal.net"
+                    | "bellsouth.net"
+                    | "sky.com"
+                    | "fastmail.com"
+                    | "fastmail.fm"
+                    | "fastmail.org"
+                    | "messagingengine.com"
+                    | "zoho.com"
+                    | "zohomail.com"
+                    | "zoho.eu"
+                    | "zoho.in"
+                    | "zoho.com.au"
+                    | "yandex.com"
+                    | "yandex.ru"
+                    | "ya.ru"
+                    | "qq.com"
+                    | "foxmail.com"
+                    | "163.com"
+                    | "126.com"
             );
-        let trimmed = raw.trim();
+        let trimmed = cleaned.trim();
         if strips_app_password_spaces
             && trimmed.contains(' ')
             && trimmed
@@ -814,7 +883,19 @@ impl AccountConnectionProfile {
                 return Zeroizing::new(compact);
             }
         }
-        raw
+        if matches!(
+            domain,
+            "icloud.com"
+                | "me.com"
+                | "mac.com"
+                | "fastmail.com"
+                | "fastmail.fm"
+                | "fastmail.org"
+                | "messagingengine.com"
+        ) {
+            return Zeroizing::new(trimmed.to_owned());
+        }
+        Zeroizing::new(cleaned.to_owned())
     }
 }
 
@@ -912,15 +993,105 @@ fn provider_auth_hint(profile: &AccountConnectionProfile) -> Option<&'static str
     }
     if matches!(domain, "icloud.com" | "me.com" | "mac.com") {
         return Some(
-            "Tip: iCloud Mail requires an Apple app-specific password generated at account.apple.com.",
+            "Tip: iCloud Mail requires an Apple app-specific password (xxxx-xxxx-xxxx-xxxx) generated at account.apple.com.",
         );
     }
     if domain == "ethermail.io" {
         return Some(
-            "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, and enter your custom IMAP password with your full 0x...@ethermail.io address.",
+            "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993 / 587 STARTTLS), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, set your personal IMAP password, and sign in with your lowercase 0x...@ethermail.io address.",
+        );
+    }
+    if matches!(
+        domain,
+        "fastmail.com" | "fastmail.fm" | "fastmail.org" | "messagingengine.com"
+    ) || profile
+        .jmap_session_url
+        .as_deref()
+        .is_some_and(|u| u.contains("fastmail.com"))
+    {
+        return Some(
+            "Tip: Fastmail accepts either a JMAP API Token (fmu1-...) or a 16-character Fastmail App Password created in Settings -> Privacy & Security -> Integrations.",
+        );
+    }
+    if matches!(
+        domain,
+        "zoho.com" | "zohomail.com" | "zoho.eu" | "zoho.in" | "zoho.com.au"
+    ) {
+        return Some(
+            "Tip: Enable IMAP Access in Zoho Mail (Settings -> Mail Accounts -> IMAP Access). If 2FA is enabled, generate an App-Specific Password at accounts.zoho.com; custom domain accounts use imappro.zoho.com.",
+        );
+    }
+    if matches!(
+        domain,
+        "gmx.com" | "gmx.net" | "gmx.de" | "web.de" | "mail.com" | "email.com" | "usa.com"
+    ) {
+        return Some(
+            "Tip: GMX, WEB.DE, and Mail.com disable IMAP by default. Enable POP3 & IMAP access inside your webmail Settings -> Email -> POP3/IMAP first.",
+        );
+    }
+    if matches!(domain, "yandex.com" | "yandex.ru" | "ya.ru") {
+        return Some(
+            "Tip: Enable IMAP in Yandex Mail (All settings -> Email clients) and use a Yandex App Password created at id.yandex.com/security/app-passwords.",
+        );
+    }
+    if matches!(domain, "mail.ru" | "bk.ru" | "inbox.ru" | "list.ru") {
+        return Some(
+            "Tip: Mail.ru requires an External App Password created at account.mail.ru/user/2-step-auth/passwords/.",
+        );
+    }
+    if matches!(domain, "qq.com" | "foxmail.com" | "163.com" | "126.com") {
+        return Some(
+            "Tip: Enable IMAP/SMTP in webmail Settings and paste the 16-character Authorization Code instead of your regular login password.",
+        );
+    }
+    if matches!(
+        domain,
+        "att.net" | "sbcglobal.net" | "bellsouth.net" | "sky.com"
+    ) {
+        return Some(
+            "Tip: AT&T and Sky Mail require a 16-character Secure Mail Key / App Password generated in your account security settings.",
+        );
+    }
+    if matches!(domain, "rediffmail.com" | "rediffmailpro.com") {
+        return Some(
+            "Tip: Free Rediffmail accounts restrict IMAP; switch protocol to POP3 (pop.rediffmail.com:995) or use a Rediffmail Pro IMAP account.",
         );
     }
     None
+}
+
+/// Returns `true` when a Fastmail JMAP profile was given a non-OAuth2 App Password (rather than a
+/// `fmu1-...` JMAP API token), so EcclesiaMail can seamlessly route to `imap.fastmail.com:993`
+/// without failing with JMAP HTTP 401.
+#[must_use]
+pub fn is_fastmail_app_password_profile(profile: &AccountConnectionProfile) -> bool {
+    if profile.provider != ProviderKind::Jmap || profile.use_xoauth2 {
+        return false;
+    }
+    let is_fastmail = profile
+        .jmap_session_url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().contains("fastmail.com"))
+        || matches!(
+            extract_domain(&profile.email).unwrap_or(""),
+            "fastmail.com" | "fastmail.fm" | "fastmail.org" | "messagingengine.com"
+        );
+    let trimmed = profile.secret.trim();
+    is_fastmail && !trimmed.is_empty() && !trimmed.starts_with("fmu1-")
+}
+
+fn fastmail_imap_fallback_profile(profile: &AccountConnectionProfile) -> AccountConnectionProfile {
+    let mut imap_profile = profile.clone();
+    imap_profile.provider = ProviderKind::Imap;
+    imap_profile.inbound_host = Some("imap.fastmail.com".to_owned());
+    imap_profile.inbound_port = Some(993);
+    imap_profile.inbound_tls = Some(TlsMode::ImplicitTls);
+    if imap_profile.smtp_host.is_none() {
+        imap_profile.smtp_host = Some("smtp.fastmail.com".to_owned());
+        imap_profile.smtp_port = Some(465);
+        imap_profile.smtp_tls = Some(TlsMode::ImplicitTls);
+    }
+    imap_profile
 }
 
 fn format_provider_protocol_error(
@@ -1562,12 +1733,18 @@ pub async fn sync_account_live(
             sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
         }
         ProviderKind::Jmap => {
-            let session_url = effective_profile
-                .jmap_session_url
-                .clone()
-                .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
-            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            if is_fastmail_app_password_profile(&effective_profile) {
+                let imap_profile = fastmail_imap_fallback_profile(&effective_profile);
+                let adapter = build_imap_adapter(&imap_profile)?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            } else {
+                let session_url = effective_profile
+                    .jmap_session_url
+                    .clone()
+                    .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
+                let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            }
         }
         ProviderKind::Gmail => {
             if !effective_profile.use_xoauth2 {
@@ -1735,6 +1912,7 @@ pub async fn push_remote_mutation_live(
     mutation: &RemoteSyncMutation,
 ) -> Result<Option<OAuthTokenSet>, String> {
     let mut effective_profile = profile.clone();
+    effective_profile.sanitize_profile_hosts();
     let updated_oauth = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
     match account.provider {
         ProviderKind::LocalOnly | ProviderKind::Pop3 | ProviderKind::TutaPack => {}
@@ -1743,12 +1921,18 @@ pub async fn push_remote_mutation_live(
             push_mutation_to_provider(&adapter, mutation).await?;
         }
         ProviderKind::Jmap => {
-            let session_url = effective_profile
-                .jmap_session_url
-                .clone()
-                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
-            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-            push_mutation_to_provider(&adapter, mutation).await?;
+            if is_fastmail_app_password_profile(&effective_profile) {
+                let imap_profile = fastmail_imap_fallback_profile(&effective_profile);
+                let adapter = build_imap_adapter(&imap_profile)?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            } else {
+                let session_url = effective_profile
+                    .jmap_session_url
+                    .clone()
+                    .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+                let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                push_mutation_to_provider(&adapter, mutation).await?;
+            }
         }
         ProviderKind::Gmail => {
             if !effective_profile.use_xoauth2 {
@@ -1853,6 +2037,7 @@ pub async fn watch_account_push_live(
     watch_timeout: Duration,
 ) -> Result<bool, String> {
     let mut effective_profile = profile.clone();
+    effective_profile.sanitize_profile_hosts();
     let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
     match account.provider {
         ProviderKind::Imap => {
@@ -1860,12 +2045,18 @@ pub async fn watch_account_push_live(
             Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
         }
         ProviderKind::Jmap => {
-            let session_url = effective_profile
-                .jmap_session_url
-                .clone()
-                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
-            let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+            if is_fastmail_app_password_profile(&effective_profile) {
+                let imap_profile = fastmail_imap_fallback_profile(&effective_profile);
+                let adapter = build_imap_adapter(&imap_profile)?;
+                Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+            } else {
+                let session_url = effective_profile
+                    .jmap_session_url
+                    .clone()
+                    .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+                let adapter = build_jmap_adapter(&effective_profile, session_url)?;
+                Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+            }
         }
         ProviderKind::ProtonDirect
             if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge =>
@@ -1928,6 +2119,7 @@ pub async fn send_message_live(
     outbound: &OutboundMessage,
 ) -> Result<SendReceipt, String> {
     let mut effective_profile = profile.clone();
+    effective_profile.sanitize_profile_hosts();
     let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
     let profile = &effective_profile;
     match account.provider {
@@ -1940,15 +2132,20 @@ pub async fn send_message_live(
         }
         ProviderKind::Pop3 => send_esmtp_for_profile(profile, outbound).await,
         ProviderKind::Jmap => {
-            let session_url = profile
-                .jmap_session_url
-                .clone()
-                .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
-            let adapter = build_jmap_adapter(profile, session_url)?;
-            adapter
-                .send_message(outbound)
-                .await
-                .map_err(|e| plain_protocol_error(&e))
+            if is_fastmail_app_password_profile(profile) {
+                let smtp_profile = fastmail_imap_fallback_profile(profile);
+                send_esmtp_for_profile(&smtp_profile, outbound).await
+            } else {
+                let session_url = profile
+                    .jmap_session_url
+                    .clone()
+                    .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
+                let adapter = build_jmap_adapter(profile, session_url)?;
+                adapter
+                    .send_message(outbound)
+                    .await
+                    .map_err(|e| plain_protocol_error(&e))
+            }
         }
         ProviderKind::Gmail => {
             if !profile.use_xoauth2 {
@@ -2131,16 +2328,33 @@ pub async fn test_account_connection(
             Ok(format!("Connected to {host} ({rev})."))
         }
         ProviderKind::Jmap => {
-            let session_url = profile
-                .jmap_session_url
-                .clone()
-                .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
-            let adapter = build_jmap_adapter(profile, session_url)?;
-            let session = adapter
-                .fetch_session()
-                .await
-                .map_err(|e| plain_protocol_error(&e))?;
-            Ok(format!("Connected as {} via JMAP.", session.username))
+            if is_fastmail_app_password_profile(profile) {
+                let imap_profile = fastmail_imap_fallback_profile(profile);
+                let adapter = build_imap_adapter(&imap_profile)?;
+                let caps = adapter
+                    .connect_and_probe_capabilities()
+                    .await
+                    .map_err(|e| format_provider_protocol_error(profile, &e))?;
+                let rev = if caps.imap4rev2 {
+                    "IMAP4rev2"
+                } else {
+                    "IMAP4rev1"
+                };
+                Ok(format!(
+                    "Connected to imap.fastmail.com ({rev} with Fastmail App Password)."
+                ))
+            } else {
+                let session_url = profile
+                    .jmap_session_url
+                    .clone()
+                    .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
+                let adapter = build_jmap_adapter(profile, session_url)?;
+                let session = adapter
+                    .fetch_session()
+                    .await
+                    .map_err(|e| format_provider_protocol_error(profile, &e))?;
+                Ok(format!("Connected as {} via JMAP.", session.username))
+            }
         }
         ProviderKind::ProtonDirect if profile.bridge_mode == BridgeTransportMode::ProtonBridge => {
             let adapter = build_imap_adapter(profile)?;
@@ -2608,5 +2822,86 @@ mod tests {
             .await
             .expect("pass 3");
         assert!(pass3.fetched.is_empty());
+    }
+
+    #[test]
+    fn heals_ethermail_runbox_zoho_and_routes_fastmail_app_passwords_cleanly() {
+        let mut eth = AccountConnectionProfile::build(
+            "0x54E6f93E65e270856F936271E6b9E0a8f9174180@ethermail.io",
+            ProviderKind::Imap,
+            None,
+            "MyCustomPass!\n",
+            &ManualServerOverrides {
+                smtp_host: Some("mail.ethermail.io".to_owned()),
+                smtp_port: Some(465),
+                ..ManualServerOverrides::default()
+            },
+        );
+        eth.sanitize_profile_hosts();
+        assert_eq!(eth.smtp_port, Some(587));
+        assert_eq!(eth.smtp_tls, Some(TlsMode::StartTls));
+        assert_eq!(
+            eth.effective_username(),
+            "0x54e6f93e65e270856f936271e6b9e0a8f9174180@ethermail.io"
+        );
+        assert_eq!(
+            eth.normalized_imap_smtp_password().as_str(),
+            "MyCustomPass!"
+        );
+
+        let mut runbox = AccountConnectionProfile::build(
+            "alice@runbox.com",
+            ProviderKind::Imap,
+            None,
+            "secret",
+            &ManualServerOverrides {
+                smtp_host: Some("mail.runbox.com".to_owned()),
+                smtp_port: Some(587),
+                ..ManualServerOverrides::default()
+            },
+        );
+        runbox.sanitize_profile_hosts();
+        assert_eq!(runbox.smtp_port, Some(465));
+        assert_eq!(runbox.smtp_tls, Some(TlsMode::ImplicitTls));
+
+        let mut zoho_personal = AccountConnectionProfile::build(
+            "alice@zoho.com",
+            ProviderKind::Imap,
+            None,
+            "abcd efgh ijkl mnop",
+            &ManualServerOverrides {
+                inbound_host: Some("imappro.zoho.com".to_owned()),
+                smtp_host: Some("smtppro.zoho.com".to_owned()),
+                ..ManualServerOverrides::default()
+            },
+        );
+        zoho_personal.sanitize_profile_hosts();
+        assert_eq!(zoho_personal.inbound_host.as_deref(), Some("imap.zoho.com"));
+        assert_eq!(zoho_personal.smtp_host.as_deref(), Some("smtp.zoho.com"));
+        assert_eq!(
+            zoho_personal.normalized_imap_smtp_password().as_str(),
+            "abcdefghijklmnop"
+        );
+
+        let fm_app_pw = AccountConnectionProfile::build(
+            "alice@fastmail.com",
+            ProviderKind::Jmap,
+            None,
+            "abcd efgh ijkl mnop",
+            &ManualServerOverrides::default(),
+        );
+        assert!(is_fastmail_app_password_profile(&fm_app_pw));
+        let fm_imap = fastmail_imap_fallback_profile(&fm_app_pw);
+        assert_eq!(fm_imap.inbound_host.as_deref(), Some("imap.fastmail.com"));
+        assert_eq!(fm_imap.inbound_port, Some(993));
+
+        let fm_api_token = AccountConnectionProfile::build(
+            "alice@fastmail.com",
+            ProviderKind::Jmap,
+            None,
+            "fmu1-12345678-abcdef",
+            &ManualServerOverrides::default(),
+        );
+        assert!(!is_fastmail_app_password_profile(&fm_api_token));
     }
 }

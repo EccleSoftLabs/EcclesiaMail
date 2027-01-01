@@ -1268,5 +1268,18 @@
   "about.whats_new_v0102_item_2": "Upgraded message list cards with 40 px rounded-square sender avatars locked tightly to the two-line header (4 px snippet gap, top-left unread dot, 18 px receiving-account corner badges with 1.3 px rings in Unified Inbox, and guaranteed AM/PM clock timestamps)",
   "about.whats_new_v0102_item_3": "Replaced fixed numeric dropdowns across Settings and Editorial Reader with decimal-capable numeric inputs (accepting arbitrary values like 26.1 or 14.5 for icon size, font sizes, scrollbar width, zoom, column gap, and Advanced theme tokens), and unified sidebar section header typography with a bold 17 pt Accounts title",
   "about.whats_new_v0102_item_4": "Added bridgeless Proton Mail Direct sync with client-side rPGP decryption and encryption alongside bridgeless Aster Mail Direct post-quantum device pairing",
-  "about.whats_new_v0102_item_5": "Added full EtherMail (@ethermail.io) provider support with official vector branding and IMAP/SMTP discovery, plus OpenPGP/MIME signature verification and decryption"
+  "about.whats_new_v0102_item_5": "Added full EtherMail (@ethermail.io) provider support with official vector branding and IMAP/SMTP discovery, plus OpenPGP/MIME signature verification and decryption",
+  "onboarding.fastmail_tokens_btn": "API Tokens & App Passwords",
+  "onboarding.ethermail_setup_btn": "EtherMail IMAP Guide",
+  "onboarding.zoho_security_btn": "Zoho Security Settings",
+  "onboarding.outlook_oauth_quick_hint": "Microsoft retired basic password IMAP login for Outlook, Hotmail, and Microsoft 365. Use Sign in with Browser (OAuth2) above.",
+  "onboarding.icloud_app_password_hint": "Enter an Apple app-specific password (xxxx-xxxx-xxxx-xxxx) generated at account.apple.com; leave OTP empty.",
+  "onboarding.fastmail_auth_hint": "Use Sign in with Browser (OAuth2), paste a Fastmail JMAP API Token (fmu1-...), or paste a 16-character Fastmail App Password (auto-routed to IMAP).",
+  "onboarding.ethermail_auth_hint": "In https://ethermail.io open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, set your personal IMAP password, and sign in with your lowercase 0x...@ethermail.io address.",
+  "onboarding.zoho_auth_hint": "Enable IMAP Access in Zoho Mail (Settings -> Mail Accounts -> IMAP Access). If 2FA is enabled, paste a Zoho App-Specific Password.",
+  "onboarding.gmx_webde_auth_hint": "Enable POP3 & IMAP access in your webmail Settings -> Email -> POP3/IMAP first, then sign in with your account password.",
+  "onboarding.yandex_auth_hint": "Enable IMAP in Yandex Mail (All settings -> Email clients) and paste a Yandex App Password created at id.yandex.com.",
+  "onboarding.mailru_auth_hint": "Create and paste a Mail.ru External App Password at account.mail.ru/user/2-step-auth/passwords/.",
+  "onboarding.qq_netease_auth_hint": "Enable IMAP/SMTP in webmail Settings and paste the 16-character Authorization Code instead of your regular web password.",
+  "onboarding.att_sky_auth_hint": "Generate and paste a 16-character Secure Mail Key / App Password from your AT&T or Sky account security settings."
 }
