@@ -626,7 +626,7 @@ fn node_view_in_browser_href(node: &NshEmailNode) -> Option<String> {
             }
             let links: Vec<&str> = runs
                 .iter()
-                .filter_map(|r| r.href.as_deref())
+                .filter_map(|r| r.link_href.as_deref())
                 .filter(|h| is_safe_web_href(h))
                 .collect();
             if links.len() == 1 {
