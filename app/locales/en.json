@@ -1281,5 +1281,11 @@
   "onboarding.yandex_auth_hint": "Enable IMAP in Yandex Mail (All settings -> Email clients) and paste a Yandex App Password created at id.yandex.com.",
   "onboarding.mailru_auth_hint": "Create and paste a Mail.ru External App Password at account.mail.ru/user/2-step-auth/passwords/.",
   "onboarding.qq_netease_auth_hint": "Enable IMAP/SMTP in webmail Settings and paste the 16-character Authorization Code instead of your regular web password.",
-  "onboarding.att_sky_auth_hint": "Generate and paste a 16-character Secure Mail Key / App Password from your AT&T or Sky account security settings."
+  "onboarding.att_sky_auth_hint": "Generate and paste a 16-character Secure Mail Key / App Password from your AT&T or Sky account security settings.",
+  "about.whats_new_v0103_title": "Release v0.10.3",
+  "about.whats_new_v0103_date": "Jan 1, 2027",
+  "about.whats_new_v0103_item_1": "Audited all 61+ email providers against live servers and fixed EtherMail SMTP (port 587 STARTTLS with automatic lowercase 0x wallet addresses), Runbox SMTP (port 465 SSL/TLS), and personal plus regional Zoho Mail clusters (.com, .eu, .in, .com.au) with automatic healing for already-saved accounts",
+  "about.whats_new_v0103_item_2": "Upgraded the IMAP client with pre-auth CAPABILITY negotiation, RFC 4616 AUTHENTICATE PLAIN (SASL-IR and continuation with LOGIN fallback), and RFC 2971 ID client identification for NetEase 163/126 compatibility",
+  "about.whats_new_v0103_item_3": "Added automatic Fastmail App Password detection that routes 16-character app passwords cleanly over IMAP/SMTP while preserving JMAP for API tokens and OAuth2",
+  "about.whats_new_v0103_item_4": "Enabled Step 2 Browser OAuth2 sign-in for all configured OAuth2 providers (including Yahoo, Gmail, Microsoft 365/Outlook, and Fastmail) and replaced generic hints with tailored per-provider sign-in guides"
 }

@@ -53,7 +53,7 @@ pub const KUBAI_ICONS_URL: &str = "https://icons.kubai.design";
 /// Current compiled application version from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Release date (`YYYY-MM-DD`) for the current compiled version.
-pub const CURRENT_RELEASE_DATE: &str = "2026-12-31";
+pub const CURRENT_RELEASE_DATE: &str = "2027-01-01";
 
 /// Opens a verified external HTTPS URL using the platform launcher (`rundll32` on Windows for
 /// reliability across elevated/standard shells), falling back to NSH's `open_url`.
@@ -2062,7 +2062,7 @@ mod tests {
         assert_eq!(format_release_date("not-a-date"), None);
         assert_eq!(
             format_release_date(CURRENT_RELEASE_DATE).as_deref(),
-            Some("Dec 31, 2026")
+            Some("Jan 1, 2027")
         );
     }
 

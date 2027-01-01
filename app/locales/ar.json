@@ -1281,5 +1281,11 @@
   "onboarding.yandex_auth_hint": "فعّل IMAP في Yandex Mail (كل الإعدادات -> برامج البريد) ثم الصق كلمة مرور تطبيق Yandex من id.yandex.com.",
   "onboarding.mailru_auth_hint": "أنشئ والصق كلمة مرور تطبيق خارجي من account.mail.ru/user/2-step-auth/passwords/.",
   "onboarding.qq_netease_auth_hint": "فعّل IMAP/SMTP في إعدادات بريد الويب والصق رمز التفويض المكوّن من 16 حرفًا بدل كلمة مرور الويب العادية.",
-  "onboarding.att_sky_auth_hint": "أنشئ والصق مفتاح البريد الآمن (Secure Mail Key) أو كلمة مرور التطبيق المكوّنة من 16 حرفًا من إعدادات أمان حساب AT&T أو Sky."
+  "onboarding.att_sky_auth_hint": "أنشئ والصق مفتاح البريد الآمن (Secure Mail Key) أو كلمة مرور التطبيق المكوّنة من 16 حرفًا من إعدادات أمان حساب AT&T أو Sky.",
+  "about.whats_new_v0103_title": "الإصدار v0.10.3",
+  "about.whats_new_v0103_date": "1 يناير 2027",
+  "about.whats_new_v0103_item_1": "مراجعة جميع مزودي البريد (أكثر من 61 مزودًا) أمام الخوادم الحية وإصلاح منفذ EtherMail SMTP (587 STARTTLS مع تحويل عناوين المحفظة 0x للأحرف الصغيرة تلقائيًا) وRunbox SMTP (465 SSL/TLS) ونطاقات Zoho Mail الشخصية والإقليمية (.com و.eu و.in و.com.au) مع إصلاح تلقائي للحسابات المحفوظة مسبقًا",
+  "about.whats_new_v0103_item_2": "ترقية عميل IMAP بدعم تفاوض CAPABILITY قبل المصادقة ومصادقة RFC 4616 AUTHENTICATE PLAIN (مع SASL-IR والرجوع التلقائي إلى LOGIN) وتعريف العميل RFC 2971 ID لتوافق NetEase 163/126",
+  "about.whats_new_v0103_item_3": "إضافة اكتشاف تلقائي لكلمات مرور تطبيقات Fastmail لتوجيه كلمات المرور من 16 حرفًا عبر IMAP/SMTP بسلاسة مع الإبقاء على JMAP لرموز API وOAuth2",
+  "about.whats_new_v0103_item_4": "تفعيل تسجيل الدخول عبر المتصفح OAuth2 في الخطوة الثانية لجميع المزودين المدعومين (بما في ذلك Yahoo وGmail وMicrosoft 365/Outlook وFastmail) واستبدال التلميحات العامة بإرشادات مخصصة لكل مزود"
 }
