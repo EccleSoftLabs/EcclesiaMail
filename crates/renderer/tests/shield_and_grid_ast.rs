@@ -990,6 +990,16 @@ fn editorial_reader_collapses_newsletter_tables_and_strips_boilerplate() {
     let serialized = serde_json::to_string(&doc).expect("serialize editorial doc");
     assert!(!serialized.to_ascii_lowercase().contains("view in browser"));
     assert!(!serialized.to_ascii_lowercase().contains("unsubscribe"));
+
+    // Mode A NativeEmailDoc must extract the "View in browser" link into `view_in_browser_url`
+    // and remove that boilerplate banner from the body nodes.
+    let native = compile_html_to_nsh_tree(newsletter, &CompileOptions::default());
+    assert_eq!(
+        native.view_in_browser_url.as_deref(),
+        Some("https://news.example/view")
+    );
+    let native_json = serde_json::to_string(&native.nodes).expect("serialize native nodes");
+    assert!(!native_json.to_ascii_lowercase().contains("view in browser"));
 }
 
 // ============================================================================

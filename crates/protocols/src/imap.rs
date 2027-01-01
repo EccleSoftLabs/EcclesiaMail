@@ -39,6 +39,14 @@ const MAX_IMAP_LINE_BYTES: usize = 256 * 1024;
 /// Maximum IMAP literal payload size accepted on a single fetch (64 MiB).
 const MAX_IMAP_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum number of newest headers fetched in a single initial full-mailbox sync window so
+/// massive 10,000+ message inboxes show recent mail immediately instead of stalling on `1:*`.
+const INITIAL_IMAP_HEADER_WINDOW: u64 = 250;
+
+/// Number of IMAP UIDs fetched per pipelined `UID FETCH u1,u2,... BODY.PEEK[]` command over one
+/// authenticated session.
+const IMAP_FETCH_BATCH_SIZE: usize = 20;
+
 /// IMAP authentication credential.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -2052,6 +2060,12 @@ impl EmailProvider for ImapAdapter {
                 } else if let Some(last_uid) = cursor.highest_uid {
                     let start = last_uid.saturating_add(1);
                     format!("UID FETCH {start}:* {fetch_items}")
+                } else if selected.exists > INITIAL_IMAP_HEADER_WINDOW {
+                    let start_seq = selected
+                        .exists
+                        .saturating_sub(INITIAL_IMAP_HEADER_WINDOW - 1)
+                        .max(1);
+                    format!("FETCH {start_seq}:* {fetch_items}")
                 } else {
                     format!("UID FETCH 1:* {fetch_items}")
                 };
@@ -2156,6 +2170,189 @@ impl EmailProvider for ImapAdapter {
             Err(ProtocolError::NotFound(format!(
                 "IMAP UID {uid} not found in mailbox `{mailbox_id}`"
             )))
+        })
+    }
+
+    fn fetch_messages_batch<'a>(
+        &'a self,
+        mailbox_id: &'a str,
+        remote_ids: &'a [String],
+    ) -> BoxFuture<'a, ProtocolResult<Vec<(String, ProtocolResult<RawMessage>)>>> {
+        Box::pin(async move {
+            validate_no_control_chars(mailbox_id, "fetch_messages_batch mailbox_id")?;
+            if remote_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut parsed_ids: Vec<(String, Option<u64>)> = Vec::with_capacity(remote_ids.len());
+            let mut valid_uids: Vec<u64> = Vec::with_capacity(remote_ids.len());
+            for raw_id in remote_ids {
+                match raw_id.trim().parse::<u64>() {
+                    Ok(uid) if uid > 0 => {
+                        parsed_ids.push((raw_id.clone(), Some(uid)));
+                        valid_uids.push(uid);
+                    }
+                    _ => parsed_ids.push((raw_id.clone(), None)),
+                }
+            }
+
+            if valid_uids.is_empty() {
+                return Ok(parsed_ids
+                    .into_iter()
+                    .map(|(id, _)| {
+                        let err = ProtocolError::InvalidInput(format!(
+                            "IMAP remote_id must be a positive UID: `{id}`"
+                        ));
+                        (id, Err(err))
+                    })
+                    .collect());
+            }
+
+            let mut session = self.connect_authenticated().await?;
+            let _ = session
+                .select_mailbox(mailbox_id, ImapSelectMode::Plain)
+                .await?;
+            let modseq_tok = if session.caps.condstore {
+                " MODSEQ"
+            } else {
+                ""
+            };
+
+            let mut fetched_by_uid: std::collections::BTreeMap<u64, RawMessage> =
+                std::collections::BTreeMap::new();
+            let mut errors_by_uid: std::collections::BTreeMap<u64, ProtocolError> =
+                std::collections::BTreeMap::new();
+
+            for chunk in valid_uids.chunks(IMAP_FETCH_BATCH_SIZE) {
+                let uid_set = chunk
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let cmd =
+                    format!("UID FETCH {uid_set} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])");
+                let batch_ok = match session.run_command(&cmd).await {
+                    Ok(resp) => {
+                        for item in resp.untagged {
+                            if let Some(raw_bytes) = item.literals.into_iter().next() {
+                                let item_uid = extract_numeric_field(&item.line, "UID")
+                                    .or_else(|| (chunk.len() == 1).then_some(chunk[0]));
+                                if let Some(uid) = item_uid {
+                                    let flags = extract_parenthesized_field(&item.line, "FLAGS")
+                                        .map(parse_imap_flags)
+                                        .unwrap_or_default();
+                                    let mod_seq = extract_parenthesized_field(&item.line, "MODSEQ")
+                                        .and_then(|s| s.trim().parse::<u64>().ok());
+                                    let size_bytes =
+                                        extract_numeric_field(&item.line, "RFC822.SIZE")
+                                            .unwrap_or(raw_bytes.len() as u64);
+                                    let envelope = parse_rfc5322_headers_to_envelope(
+                                        &raw_bytes,
+                                        uid.to_string(),
+                                        Some(uid),
+                                        mailbox_id,
+                                        flags,
+                                        mod_seq,
+                                        size_bytes,
+                                    );
+                                    fetched_by_uid.insert(
+                                        uid,
+                                        RawMessage {
+                                            envelope,
+                                            raw_rfc5322: raw_bytes,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "IMAP batch UID FETCH failed for {} messages, retrying per-UID on same session: {err}",
+                            chunk.len()
+                        );
+                        false
+                    }
+                };
+
+                // Fallback on the SAME authenticated session for any UID missing from the batch.
+                for &uid in chunk {
+                    if fetched_by_uid.contains_key(&uid) {
+                        continue;
+                    }
+                    if !batch_ok || chunk.len() > 1 {
+                        let single_cmd = format!(
+                            "UID FETCH {uid} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])"
+                        );
+                        match session.run_command(&single_cmd).await {
+                            Ok(resp) => {
+                                if let Some((line, raw_bytes)) =
+                                    resp.untagged.into_iter().find_map(|i| {
+                                        i.literals.into_iter().next().map(|b| (i.line, b))
+                                    })
+                                {
+                                    let flags = extract_parenthesized_field(&line, "FLAGS")
+                                        .map(parse_imap_flags)
+                                        .unwrap_or_default();
+                                    let mod_seq = extract_parenthesized_field(&line, "MODSEQ")
+                                        .and_then(|s| s.trim().parse::<u64>().ok());
+                                    let size_bytes = extract_numeric_field(&line, "RFC822.SIZE")
+                                        .unwrap_or(raw_bytes.len() as u64);
+                                    let envelope = parse_rfc5322_headers_to_envelope(
+                                        &raw_bytes,
+                                        uid.to_string(),
+                                        Some(uid),
+                                        mailbox_id,
+                                        flags,
+                                        mod_seq,
+                                        size_bytes,
+                                    );
+                                    fetched_by_uid.insert(
+                                        uid,
+                                        RawMessage {
+                                            envelope,
+                                            raw_rfc5322: raw_bytes,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                errors_by_uid.insert(uid, err);
+                            }
+                        }
+                    }
+                }
+            }
+
+            session.logout().await;
+
+            let mut out = Vec::with_capacity(parsed_ids.len());
+            for (raw_id, uid_opt) in parsed_ids {
+                match uid_opt {
+                    Some(uid) => {
+                        if let Some(msg) = fetched_by_uid.remove(&uid) {
+                            out.push((raw_id, Ok(msg)));
+                        } else if let Some(err) = errors_by_uid.remove(&uid) {
+                            out.push((raw_id, Err(err)));
+                        } else {
+                            out.push((
+                                raw_id,
+                                Err(ProtocolError::NotFound(format!(
+                                    "IMAP UID {uid} not found in mailbox `{mailbox_id}`"
+                                ))),
+                            ));
+                        }
+                    }
+                    None => out.push((
+                        raw_id.clone(),
+                        Err(ProtocolError::InvalidInput(format!(
+                            "IMAP remote_id must be a positive UID: `{raw_id}`"
+                        ))),
+                    )),
+                }
+            }
+            Ok(out)
         })
     }
 

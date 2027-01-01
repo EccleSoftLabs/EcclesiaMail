@@ -34,7 +34,7 @@ use crate::ui::{
 use self::attachment_preview::{attachment_preview_sheet, attachment_strip};
 use self::editorial_view::editorial_reader_view;
 use self::grid_view::render_native_email_doc;
-use self::shield_banner::shield_banner_view;
+use self::shield_banner::{shield_details_drawer_view, trust_header_dock_view};
 use self::url_hover::url_hover_pill;
 
 /// Renders the right-hand email reading pane on a strictly opaque reading canvas.
@@ -131,7 +131,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             .map(|r| r.subject.to_string())
                             .unwrap_or_else(|| rendered.mime.subject.clone());
 
-                        let mut subject_block = view().w_full().min_w(px(0.0)).gap_1().child(
+                        let mut subject_left = view().flex_1().min_w(px(0.0)).gap_1().child(
                             text(subject_line)
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD),
@@ -276,8 +276,29 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                     .text_color(move || theme().muted_foreground),
                                 );
                             }
-                            subject_block = subject_block.child(meta_bar);
+                            subject_left = subject_left.child(meta_bar);
                         }
+
+                        // Option A Inline Header Dock sits right-aligned on the subject/account row.
+                        let trust_dock = trust_header_dock_view(
+                            store,
+                            tid.clone(),
+                            &rendered.native_doc.shield,
+                            &rendered.mime.auth_badges,
+                            surface,
+                            blind_loaded,
+                            rendered.native_doc.view_in_browser_url.clone(),
+                            unsubscribe_target,
+                        );
+                        let subject_block = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(subject_left)
+                            .child(trust_dock);
 
                         // Full metadata for the latest message in the conversation.
                         let latest_meta = conv.last();
@@ -344,15 +365,12 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 .min_w(px(0.0))
                                 .gap_3p5()
                                 .child(subject_block)
-                                .child(shield_banner_view(
+                                .child(shield_details_drawer_view(
                                     store,
-                                    tid.clone(),
                                     &rendered.native_doc.shield,
                                     &rendered.mime.auth_badges,
                                     &rendered.native_doc.surface_hint,
-                                    surface,
                                     blind_loaded,
-                                    unsubscribe_target,
                                 ));
 
                             let participant_count = count_thread_participants(
@@ -464,15 +482,12 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                 to_recipients,
                                 cc_recipients,
                             ))
-                            .child(shield_banner_view(
+                            .child(shield_details_drawer_view(
                                 store,
-                                tid.clone(),
                                 &rendered.native_doc.shield,
                                 &rendered.mime.auth_badges,
                                 &rendered.native_doc.surface_hint,
-                                surface,
                                 blind_loaded,
-                                unsubscribe_target,
                             ))
                             .child(latest_body_view);
 

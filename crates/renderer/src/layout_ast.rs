@@ -346,6 +346,11 @@ pub struct NativeEmailDoc {
     pub surface_mode: SurfaceMode,
     /// Serialized safe CSS retained after scrubbing.
     pub applied_css: String,
+    /// Optional boilerplate "View this email in your browser" URL extracted from the top of a
+    /// newsletter so the reading pane can surface it as a single compact header icon instead of a
+    /// noisy top banner inside the message body.
+    #[serde(default)]
+    pub view_in_browser_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -437,7 +442,8 @@ pub fn compile_html_to_nsh_tree(html: &str, options: &CompileOptions) -> NativeE
     };
 
     let body_id = find_body_node(&sanitized.dom).unwrap_or_else(|| sanitized.dom.root());
-    let nodes = compile_children(&ctx, body_id, 0);
+    let mut nodes = compile_children(&ctx, body_id, 0);
+    let view_in_browser_url = extract_and_strip_view_in_browser(&mut nodes);
 
     NativeEmailDoc {
         nodes,
@@ -445,6 +451,7 @@ pub fn compile_html_to_nsh_tree(html: &str, options: &CompileOptions) -> NativeE
         surface_hint,
         surface_mode: options.surface_mode,
         applied_css: sanitized.scrubbed_css,
+        view_in_browser_url,
     }
 }
 
@@ -564,13 +571,116 @@ pub fn compile_plain_text_to_nsh_tree(
         &mut shield,
     );
 
+    let view_in_browser_url = extract_and_strip_view_in_browser(&mut nodes);
+
     NativeEmailDoc {
         nodes,
         shield,
         surface_hint,
         surface_mode: options.surface_mode,
         applied_css: String::new(),
+        view_in_browser_url,
     }
+}
+
+fn is_view_in_browser_phrase(raw: &str) -> bool {
+    let lower = collapse_whitespace(raw).to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 140 {
+        return false;
+    }
+    lower.contains("view this email in your browser")
+        || lower.contains("view in your browser")
+        || lower.contains("view in browser")
+        || lower.contains("view it in your browser")
+        || lower.contains("open in browser")
+        || lower.contains("open in your browser")
+        || lower.contains("read in browser")
+        || lower.contains("read this online")
+        || lower.contains("view as a web page")
+        || lower.contains("view web version")
+        || lower == "view online"
+        || lower == "read online"
+}
+
+fn is_safe_web_href(href: &str) -> bool {
+    let lower = href.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn node_view_in_browser_href(node: &NshEmailNode) -> Option<String> {
+    match node {
+        NshEmailNode::Link {
+            href, display_text, ..
+        } if is_safe_web_href(href) && is_view_in_browser_phrase(display_text) => {
+            Some(href.clone())
+        }
+        NshEmailNode::ButtonLink { href, label, .. }
+            if is_safe_web_href(href) && is_view_in_browser_phrase(label) =>
+        {
+            Some(href.clone())
+        }
+        NshEmailNode::RichText { runs, .. } => {
+            let full_text: String = runs.iter().map(|r| r.text.as_str()).collect();
+            if !is_view_in_browser_phrase(&full_text) {
+                return None;
+            }
+            let links: Vec<&str> = runs
+                .iter()
+                .filter_map(|r| r.href.as_deref())
+                .filter(|h| is_safe_web_href(h))
+                .collect();
+            if links.len() == 1 {
+                Some(links[0].to_owned())
+            } else {
+                None
+            }
+        }
+        NshEmailNode::Flex { children, .. } if children.len() == 1 => {
+            node_view_in_browser_href(&children[0])
+        }
+        NshEmailNode::Grid { cells, .. } if cells.len() == 1 && cells[0].children.len() == 1 => {
+            node_view_in_browser_href(&cells[0].children[0])
+        }
+        _ => None,
+    }
+}
+
+fn extract_and_strip_view_in_browser(nodes: &mut Vec<NshEmailNode>) -> Option<String> {
+    // Scan the top 4 top-level nodes (and first-row cells of outer newsletter wrapper tables).
+    let scan_limit = nodes.len().min(4);
+    for idx in 0..scan_limit {
+        if let Some(url) = node_view_in_browser_href(&nodes[idx]) {
+            nodes.remove(idx);
+            return Some(url);
+        }
+        match &mut nodes[idx] {
+            NshEmailNode::Flex { children, .. } => {
+                if let Some(url) = extract_and_strip_view_in_browser(children) {
+                    if children.is_empty() {
+                        nodes.remove(idx);
+                    }
+                    return Some(url);
+                }
+            }
+            NshEmailNode::Grid { cells, .. } => {
+                let top_cells = cells.len().min(2);
+                for c_idx in 0..top_cells {
+                    if let Some(url) = extract_and_strip_view_in_browser(&mut cells[c_idx].children)
+                    {
+                        if cells[c_idx].children.is_empty() {
+                            cells.remove(c_idx);
+                        }
+                        if cells.is_empty() {
+                            nodes.remove(idx);
+                        }
+                        return Some(url);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn strip_quote_markers(line: &str) -> (u8, &str) {

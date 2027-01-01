@@ -68,7 +68,7 @@ jobs:
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
       - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
-      - run: cargo test --release --locked -p ecclesiamail-app --lib -- updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --lib -- updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests
       - run: cargo test --release --locked -p ecclesiamail-app --test persistence_and_audit
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi

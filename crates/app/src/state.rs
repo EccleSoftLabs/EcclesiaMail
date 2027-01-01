@@ -41,7 +41,7 @@ use ecclesiamail_protocols::{FlagChange, MessageFlag, OutboundMessage};
 use ecclesiamail_renderer::{
     DarkSurfaceTheme, FetchTrigger, ImageFetchPolicy, MEDIA_TYPE_OHTTP_KEYS, OhttpImageClient,
     OhttpKeyConfig, PhishingAlert, RenderOptions, RenderedEmail, SurfaceMode, TranscodedImage,
-    filter_untrusted_auth_results, render_raw_email, sanitize_image_bytes,
+    filter_untrusted_auth_results, parse_rfc5322, render_raw_email, sanitize_image_bytes,
 };
 use ecclesiamail_store::{
     BlobRetention, BlobStore, DualTierSearch, EncryptedVaultDirectory, EphemeralFileGuard,
@@ -1312,6 +1312,7 @@ impl VaultBackend {
         .map_err(|e| e.to_string())?;
         let search = DualTierSearch::open(enc_dir).map_err(|e| e.to_string())?;
         if needs_backfill {
+            let mut batch_docs = Vec::new();
             for acct in self.pool.list_accounts().unwrap_or_default() {
                 let threads = self
                     .pool
@@ -1329,11 +1330,13 @@ impl VaultBackend {
                         .get_thread_messages(&th.thread_id)
                         .unwrap_or_default()
                     {
-                        let _ = search.index_document_live(IndexedEmailDoc::from(&msg));
+                        batch_docs.push(IndexedEmailDoc::from(&msg));
                     }
                 }
             }
-            let _ = search.flush_live_to_vault();
+            if !batch_docs.is_empty() {
+                let _ = search.index_batch_vault(&batch_docs);
+            }
         }
         *self.search.borrow_mut() = Some(search);
         Ok(())
@@ -1347,6 +1350,16 @@ impl VaultBackend {
             if flush {
                 let _ = search.flush_live_to_vault();
             }
+        }
+    }
+
+    /// Indexes an entire batch of newly synced messages in one Tantivy transaction/commit.
+    pub fn index_documents_batch_if_search_loaded(&self, docs: Vec<IndexedEmailDoc>) {
+        if docs.is_empty() {
+            return;
+        }
+        if let Some(search) = self.search.borrow().as_ref() {
+            let _ = search.index_documents_live_batch(docs);
         }
     }
 
@@ -8750,15 +8763,11 @@ impl AppStore {
                     .unwrap_or_else(|| MailboxId::new("mb-inbox"))
             };
 
+            let mut pending_search_docs: Vec<IndexedEmailDoc> = Vec::with_capacity(fetched.len());
+
             for item in fetched {
                 let raw = &item.raw_rfc5322;
-                let Ok(rendered) = render_raw_email(
-                    raw,
-                    &RenderOptions {
-                        surface_mode: SurfaceMode::Dark,
-                        dark_theme: DarkSurfaceTheme::default(),
-                    },
-                ) else {
+                let Ok(mime) = parse_rfc5322(raw) else {
                     continue;
                 };
                 let blob_hash = b.blobs.put(raw, BlobRetention::Pinned).ok();
@@ -8773,8 +8782,7 @@ impl AppStore {
                         .trim()
                         .trim_matches(['<', '>'])
                         .to_owned()
-                } else if let Some(mid_hdr) = rendered
-                    .mime
+                } else if let Some(mid_hdr) = mime
                     .message_id
                     .as_deref()
                     .map(|s| s.trim().trim_matches(['<', '>']))
@@ -8799,39 +8807,34 @@ impl AppStore {
                 let stable_hash = hex::encode(&Sha256::digest(scoped_identity.as_bytes())[..16]);
                 let mid = MessageId::new(format!("msg-{stable_hash}"));
 
-                let parsed_date_ms = rendered
-                    .mime
+                let parsed_date_ms = mime
                     .date_rfc3339
                     .as_deref()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.timestamp_millis())
                     .unwrap_or(now_ms);
 
-                let from_addr = rendered
-                    .mime
+                let from_addr = mime
                     .from
                     .first()
                     .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
                     .unwrap_or_else(|| EmailAddress::bare("unknown@ecclesiamail.local"));
-                let to_addrs: Vec<EmailAddress> = if rendered.mime.to.is_empty() {
+                let to_addrs: Vec<EmailAddress> = if mime.to.is_empty() {
                     vec![EmailAddress::bare("me@ecclesiamail.local")]
                 } else {
-                    rendered
-                        .mime
-                        .to
+                    mime.to
                         .iter()
                         .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
                         .collect()
                 };
-                let cc_addrs: Vec<EmailAddress> = rendered
-                    .mime
+                let cc_addrs: Vec<EmailAddress> = mime
                     .cc
                     .iter()
                     .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
                     .collect();
 
-                let in_reply_to = rendered.mime.in_reply_to.first().cloned();
-                let references = rendered.mime.references.clone();
+                let in_reply_to = mime.in_reply_to.first().cloned();
+                let references = mime.references.clone();
 
                 // Anchor thread ID to root Reference / In-Reply-To so replies stack together!
                 let thread_anchor = references
@@ -8843,8 +8846,7 @@ impl AppStore {
                 let thread_hash = hex::encode(&Sha256::digest(thread_anchor.as_bytes())[..12]);
                 let tid = ThreadId::new(format!("thread-{thread_hash}"));
 
-                let attachments: Vec<AttachmentMeta> = rendered
-                    .mime
+                let attachments: Vec<AttachmentMeta> = mime
                     .attachments
                     .iter()
                     .enumerate()
@@ -8871,10 +8873,8 @@ impl AppStore {
                     flags.insert(MessageFlags::HAS_ATTACHMENTS);
                 }
 
-                let snippet = build_message_snippet(
-                    rendered.mime.text_plain.as_deref(),
-                    rendered.mime.text_html.as_deref(),
-                );
+                let snippet =
+                    build_message_snippet(mime.text_plain.as_deref(), mime.text_html.as_deref());
 
                 let sender_decision = b
                     .pool
@@ -8883,8 +8883,7 @@ impl AppStore {
                     .flatten()
                     .unwrap_or(SenderDecision::Allowed);
 
-                let reply_to_addrs: Vec<EmailAddress> = rendered
-                    .mime
+                let reply_to_addrs: Vec<EmailAddress> = mime
                     .reply_to
                     .iter()
                     .map(|a| EmailAddress::new(a.name.clone(), a.address.clone()))
@@ -8895,10 +8894,10 @@ impl AppStore {
                     account_id: account_id.clone(),
                     thread_id: tid,
                     canonical_msg_id: canonical_id,
-                    subject: if rendered.mime.subject.is_empty() {
+                    subject: if mime.subject.is_empty() {
                         "(No Subject)".to_owned()
                     } else {
-                        rendered.mime.subject.clone()
+                        mime.subject.clone()
                     },
                     from: from_addr,
                     to: to_addrs,
@@ -8910,8 +8909,8 @@ impl AppStore {
                     date_ms: parsed_date_ms,
                     received_ms: now_ms,
                     snippet,
-                    body_plain: rendered.mime.text_plain.clone(),
-                    body_html: rendered.mime.text_html.clone(),
+                    body_plain: mime.text_plain.clone(),
+                    body_html: mime.text_html.clone(),
                     raw_blob_hash: blob_hash,
                     size_bytes: raw.len() as u64,
                     flags,
@@ -8961,7 +8960,7 @@ impl AppStore {
                     }
                 }
                 if b.pool.upsert_message_with_labels(&msg, &links).is_ok() {
-                    b.index_message_if_search_loaded(&msg, false);
+                    pending_search_docs.push(IndexedEmailDoc::from(&msg));
                     b.raw_messages
                         .borrow_mut()
                         .insert(msg.id.clone(), raw.clone());
@@ -9027,6 +9026,9 @@ impl AppStore {
                     }
                     imported += 1;
                 }
+            }
+            if !pending_search_docs.is_empty() {
+                b.index_documents_batch_if_search_loaded(pending_search_docs);
             }
             if imported > 0 {
                 b.flush_search_if_loaded();

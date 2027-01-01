@@ -235,9 +235,37 @@ pub struct AccountConnectionProfile {
     /// Ephemeral 6-digit 2FA TOTP / OTP code used only during initial one-sweep sign-in (never stored).
     #[serde(skip_serializing, default)]
     pub two_factor_code: Option<String>,
+    /// Ephemeral Proton `x-pm-human-verification-token-type` used only when retrying after visible
+    /// user verification on `verify.proton.me` (never persisted to disk).
+    #[serde(skip_serializing, default)]
+    pub proton_hv_token_type: Option<String>,
+    /// Ephemeral Proton `x-pm-human-verification-token` used only when retrying after visible
+    /// user verification on `verify.proton.me` (never persisted to disk).
+    #[serde(skip_serializing, default)]
+    pub proton_hv_token: Option<String>,
     /// How an ephemeral OTP / 2FA code should be combined with the password during login.
     #[serde(default)]
     pub otp_delivery_mode: OtpDeliveryMode,
+}
+
+impl AccountConnectionProfile {
+    /// Returns the ephemeral `(token_type, token)` pair for retrying Proton `/auth/v4` after
+    /// the user completes visible human verification on `https://verify.proton.me`.
+    #[must_use]
+    pub fn proton_hv_pair(&self) -> Option<(&str, &str)> {
+        let token = self
+            .proton_hv_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let token_type = self
+            .proton_hv_token_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("captcha");
+        Some((token_type, token))
+    }
 }
 
 impl fmt::Debug for AccountConnectionProfile {
@@ -381,6 +409,8 @@ impl AccountConnectionProfile {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            proton_hv_token_type: None,
+            proton_hv_token: None,
             otp_delivery_mode: overrides.otp_delivery_mode,
         };
 
@@ -1413,28 +1443,51 @@ async fn sync_via_provider(
 
         let total_unseen = unseen.len();
         let remaining = max_messages.saturating_sub(fetched.len());
+        let batch_envs: Vec<_> = unseen.into_iter().take(remaining).collect();
         let mut fetched_in_mb = 0usize;
         let mut had_fetch_error = false;
 
-        for env in unseen.into_iter().take(remaining) {
-            match provider.fetch_message(&mb_id, &env.remote_id).await {
-                Ok(raw_msg) => {
-                    fetched_remote_ids.push((mb_id.clone(), env.remote_id.clone()));
-                    fetched.push(FetchedRemoteMessage {
-                        remote_id: env.remote_id,
-                        remote_mailbox_id: mb_id.clone(),
-                        remote_uid: env.remote_uid,
-                        mailbox_role: role,
-                        custom_folder_name: custom_folder_name.clone(),
-                        canonical_msg_id: env.canonical_msg_id,
-                        flags: map_proto_flags(&env.flags),
-                        raw_rfc5322: raw_msg.raw_rfc5322,
-                    });
-                    fetched_in_mb += 1;
+        if !batch_envs.is_empty() {
+            let batch_ids: Vec<String> = batch_envs.iter().map(|e| e.remote_id.clone()).collect();
+            let env_by_id: std::collections::HashMap<String, _> = batch_envs
+                .into_iter()
+                .map(|e| (e.remote_id.clone(), e))
+                .collect();
+
+            match provider.fetch_messages_batch(&mb_id, &batch_ids).await {
+                Ok(batch_results) => {
+                    for (remote_id, msg_res) in batch_results {
+                        let Some(env) = env_by_id.get(&remote_id) else {
+                            continue;
+                        };
+                        match msg_res {
+                            Ok(raw_msg) => {
+                                fetched_remote_ids.push((mb_id.clone(), env.remote_id.clone()));
+                                fetched.push(FetchedRemoteMessage {
+                                    remote_id: env.remote_id.clone(),
+                                    remote_mailbox_id: mb_id.clone(),
+                                    remote_uid: env.remote_uid,
+                                    mailbox_role: role,
+                                    custom_folder_name: custom_folder_name.clone(),
+                                    canonical_msg_id: env.canonical_msg_id.clone(),
+                                    flags: map_proto_flags(&env.flags),
+                                    raw_rfc5322: raw_msg.raw_rfc5322,
+                                });
+                                fetched_in_mb += 1;
+                            }
+                            Err(err) => {
+                                had_fetch_error = true;
+                                log::warn!(
+                                    "retrying message {} on next sync: {err}",
+                                    env.remote_id
+                                );
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     had_fetch_error = true;
-                    log::warn!("retrying message {} on next sync: {err}", env.remote_id);
+                    log::warn!("batch fetch failed for folder {mb_id}: {err}");
                 }
             }
         }
@@ -1614,25 +1667,25 @@ async fn send_esmtp_for_profile(
         .map_err(|e| plain_protocol_error(&e))
 }
 
-async fn resolve_proton_session(
+async fn resolve_proton_session_raw(
     profile: &AccountConnectionProfile,
-) -> Result<(ProtonSession, Option<StoredProtonSession>), String> {
+) -> Result<(ProtonSession, Option<StoredProtonSession>), ProtonError> {
     if let Some(cached) = &profile.proton_session {
         return Ok((cached.to_runtime(), None));
     }
     if profile.secret.is_empty() {
-        return Err("Missing Proton Mail password for this account.".to_owned());
+        return Err(ProtonError::AuthenticationFailed(
+            "Missing Proton Mail password for this account.".to_owned(),
+        ));
     }
-    let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
-        .map_err(|e| plain_proton_error(&e))?;
+    let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)?;
     let mut session = auth_client
         .login_srp(
             &profile.effective_username(),
             profile.secret.as_bytes(),
-            None,
+            profile.proton_hv_pair(),
         )
-        .await
-        .map_err(|e| plain_proton_error(&e))?;
+        .await?;
     if session.two_factor_pending {
         let Some(code) = profile
             .two_factor_code
@@ -1640,18 +1693,20 @@ async fn resolve_proton_session(
             .map(str::trim)
             .filter(|c| !c.is_empty())
         else {
-            return Err(
-                "Proton Mail two-factor authentication (2FA) is enabled. Enter your 6-digit authenticator code and try again."
-                    .to_owned(),
-            );
+            return Err(ProtonError::TwoFactorRequired);
         };
-        auth_client
-            .submit_totp(&mut session, code)
-            .await
-            .map_err(|e| plain_proton_error(&e))?;
+        auth_client.submit_totp(&mut session, code).await?;
     }
     let stored = StoredProtonSession::from(&session);
     Ok((session, Some(stored)))
+}
+
+async fn resolve_proton_session(
+    profile: &AccountConnectionProfile,
+) -> Result<(ProtonSession, Option<StoredProtonSession>), String> {
+    resolve_proton_session_raw(profile)
+        .await
+        .map_err(|e| plain_proton_error(&e))
 }
 
 async fn sync_proton_direct_with_refresh(
@@ -2268,6 +2323,33 @@ pub async fn send_message_live(
     }
 }
 
+/// Structured outcome of [`test_account_connection_detailed`] so onboarding can both persist a
+/// newly authenticated Proton Direct session (avoiding a duplicate login) and surface an exact
+/// live `verify.proton.me` challenge URL + token for human-verification retry.
+#[derive(Debug, Clone)]
+pub enum ConnectionTestResult {
+    /// Connection and authentication succeeded.
+    Connected {
+        /// Plain-language confirmation message.
+        summary: String,
+        /// Authenticated Proton Direct session to store immediately with the account profile.
+        updated_proton_session: Option<StoredProtonSession>,
+    },
+    /// Proton returned HTTP `9001` requiring visible user verification at `verification_url`.
+    ProtonHumanVerification {
+        /// Plain-language guidance displayed in the onboarding alert.
+        message: String,
+        /// Exact `https://verify.proton.me/?methods=...&token=...&token_type=...` URL.
+        verification_url: String,
+        /// Challenge token type (e.g., `"captcha"`).
+        token_type: String,
+        /// Server challenge token to echo back in `x-pm-human-verification-token` after solving.
+        verification_token: String,
+    },
+    /// Connection or authentication failed with a plain-language explanation.
+    Failed(String),
+}
+
 /// Verifies live server connectivity and credentials for `account` without modifying local mail.
 ///
 /// # Errors
@@ -2276,10 +2358,87 @@ pub async fn test_account_connection(
     account: &AccountRecord,
     profile: &AccountConnectionProfile,
 ) -> Result<String, String> {
+    match test_account_connection_detailed(account, profile).await {
+        ConnectionTestResult::Connected { summary, .. } => Ok(summary),
+        ConnectionTestResult::ProtonHumanVerification { message, .. }
+        | ConnectionTestResult::Failed(message) => Err(message),
+    }
+}
+
+/// Detailed connection probe returning any newly authenticated Proton Direct session or live
+/// `verify.proton.me` human-verification challenge metadata.
+pub async fn test_account_connection_detailed(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+) -> ConnectionTestResult {
     let mut effective = profile.clone();
     effective.sanitize_profile_hosts();
-    validate_otp_provider_compatibility(&effective)?;
+    if let Err(err) = validate_otp_provider_compatibility(&effective) {
+        return ConnectionTestResult::Failed(err);
+    }
     let profile = &effective;
+    if account.provider == ProviderKind::ProtonDirect
+        && profile.bridge_mode != BridgeTransportMode::ProtonBridge
+    {
+        return match resolve_proton_session_raw(profile).await {
+            Ok((session, new_stored)) => {
+                let cfg = match ProtonDirectConfig::new(
+                    session.clone(),
+                    profile.api_base_url.as_deref(),
+                    None,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return ConnectionTestResult::Failed(plain_proton_error(&e)),
+                };
+                let mut adapter = match ProtonDirectAdapter::new(cfg) {
+                    Ok(a) => a,
+                    Err(e) => return ConnectionTestResult::Failed(plain_proton_error(&e)),
+                };
+                if let Err(err) = adapter
+                    .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                    .await
+                {
+                    return ConnectionTestResult::Failed(plain_proton_error(&err));
+                }
+                let stored = new_stored.or_else(|| Some(StoredProtonSession::from(&session)));
+                ConnectionTestResult::Connected {
+                    summary: format!(
+                        "Connected directly to Proton Mail as {} (no bridge required).",
+                        profile.effective_username()
+                    ),
+                    updated_proton_session: stored,
+                }
+            }
+            Err(ProtonError::HumanVerificationRequired {
+                verification_url,
+                token_type,
+                verification_token,
+                ..
+            }) => ConnectionTestResult::ProtonHumanVerification {
+                message: format!(
+                    "Proton asked for human verification. Complete the check in your browser at {verification_url}, then click Continue after verification below (or switch to Proton Mail Bridge on 127.0.0.1:1143)."
+                ),
+                verification_url,
+                token_type,
+                verification_token,
+            },
+            Err(err) => ConnectionTestResult::Failed(plain_proton_error(&err)),
+        };
+    }
+
+    match test_account_connection_non_proton(account, profile).await {
+        Ok(summary) => ConnectionTestResult::Connected {
+            summary,
+            updated_proton_session: None,
+        },
+        Err(err) => ConnectionTestResult::Failed(err),
+    }
+}
+
+async fn test_account_connection_non_proton(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+) -> Result<String, String> {
     match account.provider {
         ProviderKind::LocalOnly => Ok("Local mailbox ready on this device.".to_owned()),
         ProviderKind::Imap => {
@@ -2903,5 +3062,25 @@ mod tests {
             &ManualServerOverrides::default(),
         );
         assert!(!is_fastmail_app_password_profile(&fm_api_token));
+
+        let mut proton_hv = AccountConnectionProfile::build(
+            "user@proton.me",
+            ProviderKind::ProtonDirect,
+            None,
+            "secret-pass",
+            &ManualServerOverrides::default(),
+        );
+        proton_hv.proton_hv_token_type = Some("captcha".to_owned());
+        proton_hv.proton_hv_token = Some("hv-token-123".to_owned());
+        assert_eq!(
+            proton_hv.proton_hv_pair(),
+            Some(("captcha", "hv-token-123"))
+        );
+        let serialized_hv = proton_hv.encode_to_vault_bytes().expect("serializes");
+        let serialized_hv_str = String::from_utf8(serialized_hv.to_vec()).expect("utf8");
+        assert!(
+            !serialized_hv_str.contains("hv-token-123"),
+            "ephemeral Proton HV token must never persist to disk"
+        );
     }
 }

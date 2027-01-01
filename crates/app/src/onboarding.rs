@@ -37,7 +37,8 @@ use nsh_ui::{AlertVariant, SelectEntry, SelectValue};
 use crate::app_icon::refresh_open_window_icons;
 use crate::i18n::current_direction;
 use crate::mail_sync::{
-    AccountConnectionProfile, ManualServerOverrides, OtpDeliveryMode, test_account_connection,
+    AccountConnectionProfile, ConnectionTestResult, ManualServerOverrides, OtpDeliveryMode,
+    test_account_connection_detailed,
 };
 use crate::oauth_flow::{
     DEFAULT_OAUTH_CALLBACK_TIMEOUT, OAuthProviderPreset, OAuthTokenSet, builtin_oauth_client,
@@ -579,6 +580,9 @@ fn onboarding_body(
     let preview = signal(init_preview);
     let pkce_state: Stored<Option<PkceChallenge>> = stored(None);
     let proton_handoff_shown = signal(false);
+    let proton_hv_url = signal(None::<String>);
+    let proton_hv_token_type = signal(None::<String>);
+    let proton_hv_token_input = signal(String::new());
     let import_completed = signal(false);
 
     let provider_items = provider_dropdown_items();
@@ -1050,13 +1054,20 @@ fn onboarding_body(
                 None
             },
         };
-        let profile = AccountConnectionProfile::build(
+        let mut profile = AccountConnectionProfile::build(
             &email,
             chosen_kind,
             info.as_ref().and_then(|p| p.discovered_config.as_ref()),
             &credential_input.get_untracked(),
             &overrides,
         );
+        let hv_tok = proton_hv_token_input.get_untracked();
+        if !hv_tok.trim().is_empty() {
+            profile.proton_hv_token = Some(hv_tok.trim().to_owned());
+            profile.proton_hv_token_type = proton_hv_token_type
+                .get_untracked()
+                .or_else(|| Some("captcha".to_owned()));
+        }
         Some((email, display_name, profile))
     };
 
@@ -1270,6 +1281,110 @@ fn onboarding_body(
             }
         };
 
+    let edit_id_verify = editing_account_id.clone();
+    let submit_connect: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+        if verifying.get_untracked() {
+            return;
+        }
+        let Some((email, display_name, mut profile)) = build_submission() else {
+            return;
+        };
+        verify_error.set(None);
+
+        // On headless tests or when saving an existing account without entering a new secret
+        // (e.g. only renaming), commit immediately without blocking on network I/O.
+        let needs_live_verify = data_dir().is_some()
+            && profile.provider != ProviderKind::LocalOnly
+            && (!profile.secret.trim().is_empty() || edit_id_verify.is_none());
+        if !needs_live_verify {
+            commit_account(email, display_name, profile);
+            return;
+        }
+
+        verifying.set(true);
+        let probe_acct = AccountRecord {
+            id: edit_id_verify
+                .clone()
+                .unwrap_or_else(|| AccountId::new("acc-verify-probe")),
+            display_name: display_name.clone(),
+            email: email.clone(),
+            provider: profile.provider,
+            is_default: false,
+            created_at_ms: 0,
+        };
+        let profile_for_probe = profile.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<ConnectionTestResult>();
+        let spawned = store.backend.with(|opt| {
+            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            rt.spawn(async move {
+                let res = test_account_connection_detailed(&probe_acct, &profile_for_probe).await;
+                let _ = tx.send(res);
+            });
+            Some(())
+        });
+        if spawned.is_some() {
+            let edit_id_done = edit_id_verify.clone();
+            spawn(async move {
+                let res = rx.await.unwrap_or_else(|_| {
+                    ConnectionTestResult::Failed(
+                        "Connection verification was cancelled.".to_owned(),
+                    )
+                });
+                verifying.set(false);
+                match res {
+                    ConnectionTestResult::Connected {
+                        updated_proton_session,
+                        ..
+                    } => {
+                        proton_hv_url.set(None);
+                        proton_hv_token_type.set(None);
+                        proton_hv_token_input.set(String::new());
+                        proton_handoff_shown.set(false);
+                        if let Some(sess) = updated_proton_session {
+                            profile.proton_session = Some(sess);
+                        }
+                        if let Some(ref existing_id) = edit_id_done {
+                            store.update_account_with_profile(
+                                existing_id,
+                                &email,
+                                &display_name,
+                                &profile,
+                            );
+                        } else {
+                            store.add_account_with_profile(&email, &display_name, &profile);
+                        }
+                        close();
+                    }
+                    ConnectionTestResult::ProtonHumanVerification {
+                        message,
+                        verification_url,
+                        token_type,
+                        verification_token,
+                    } => {
+                        proton_hv_url.set(Some(verification_url.clone()));
+                        proton_hv_token_type.set(Some(token_type));
+                        proton_hv_token_input.set(verification_token);
+                        proton_handoff_shown.set(true);
+                        verify_error.set(Some(SharedString::from(message)));
+                        if ecclesiamail_platform::open_external_url(&verification_url).is_err() {
+                            let url_fallback = verification_url;
+                            spawn(async move {
+                                let _ = open_url(url_fallback).await;
+                            });
+                        }
+                    }
+                    ConnectionTestResult::Failed(reason) => {
+                        verify_error.set(Some(SharedString::from(reason)));
+                    }
+                }
+            });
+        } else {
+            verifying.set(false);
+            commit_account(email, display_name, profile);
+        }
+    });
+
+    let submit_after_oauth = std::rc::Rc::clone(&submit_connect);
     let start_browser_oauth = move || {
         let cid = byo_client_id.get_untracked();
         let csec = byo_client_secret.get_untracked();
@@ -1310,6 +1425,7 @@ fn onboarding_body(
             Some(())
         });
         if spawned.is_some() {
+            let auto_connect = std::rc::Rc::clone(&submit_after_oauth);
             spawn(async move {
                 let res = rx
                     .await
@@ -1321,6 +1437,7 @@ fn onboarding_body(
                         oauth_tokens_signal.set(Some(tokens));
                         oauth_status_msg
                             .set(Some(SharedString::from(t!("onboarding.oauth_connected"))));
+                        auto_connect();
                     }
                     Err(err) => {
                         oauth_status_msg.set(Some(SharedString::from(err)));
@@ -1332,79 +1449,6 @@ fn onboarding_body(
             oauth_status_msg.set(Some(SharedString::from(t!(
                 "onboarding.oauth_client_id_required"
             ))));
-        }
-    };
-
-    let edit_id_verify = editing_account_id.clone();
-    let submit_connect = move || {
-        if verifying.get_untracked() {
-            return;
-        }
-        let Some((email, display_name, profile)) = build_submission() else {
-            return;
-        };
-        verify_error.set(None);
-
-        // On headless tests or when saving an existing account without entering a new secret
-        // (e.g. only renaming), commit immediately without blocking on network I/O.
-        let needs_live_verify = data_dir().is_some()
-            && profile.provider != ProviderKind::LocalOnly
-            && (!profile.secret.trim().is_empty() || edit_id_verify.is_none());
-        if !needs_live_verify {
-            commit_account(email, display_name, profile);
-            return;
-        }
-
-        verifying.set(true);
-        let probe_acct = AccountRecord {
-            id: edit_id_verify
-                .clone()
-                .unwrap_or_else(|| AccountId::new("acc-verify-probe")),
-            display_name: display_name.clone(),
-            email: email.clone(),
-            provider: profile.provider,
-            is_default: false,
-            created_at_ms: 0,
-        };
-        let profile_for_probe = profile.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-        let spawned = store.backend.with(|opt| {
-            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
-            rt.spawn(async move {
-                let res = test_account_connection(&probe_acct, &profile_for_probe).await;
-                let _ = tx.send(res);
-            });
-            Some(())
-        });
-        if spawned.is_some() {
-            let edit_id_done = edit_id_verify.clone();
-            spawn(async move {
-                let res = rx
-                    .await
-                    .unwrap_or_else(|_| Err("Connection verification was cancelled.".to_owned()));
-                verifying.set(false);
-                match res {
-                    Ok(_) => {
-                        if let Some(ref existing_id) = edit_id_done {
-                            store.update_account_with_profile(
-                                existing_id,
-                                &email,
-                                &display_name,
-                                &profile,
-                            );
-                        } else {
-                            store.add_account_with_profile(&email, &display_name, &profile);
-                        }
-                        close();
-                    }
-                    Err(reason) => {
-                        verify_error.set(Some(SharedString::from(reason)));
-                    }
-                }
-            });
-        } else {
-            verifying.set(false);
-            commit_account(email, display_name, profile);
         }
     };
 
@@ -2418,14 +2462,56 @@ fn onboarding_body(
                                                             Some(UiIcon::ExternalLink),
                                                             move || {
                                                                 proton_handoff_shown.set(true);
-                                                                if data_dir().is_some() {
-                                                                    spawn(async move {
-                                                                        let _ = open_url(
-                                                                            "https://verify.proton.me/"
-                                                                                .to_owned(),
-                                                                        )
-                                                                        .await;
+                                                                let target_url = proton_hv_url
+                                                                    .get_untracked()
+                                                                    .unwrap_or_else(|| {
+                                                                        "https://verify.proton.me/"
+                                                                            .to_owned()
                                                                     });
+                                                                if data_dir().is_some()
+                                                                    && ecclesiamail_platform::open_external_url(&target_url).is_err()
+                                                                {
+                                                                    spawn(async move {
+                                                                        let _ = open_url(target_url).await;
+                                                                    });
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(when(
+                                                            move || {
+                                                                proton_hv_url.with(Option::is_some)
+                                                            },
+                                                            {
+                                                                let retry_hv = std::rc::Rc::clone(
+                                                                    &submit_connect,
+                                                                );
+                                                                move || {
+                                                                    let retry_now =
+                                                                        std::rc::Rc::clone(
+                                                                            &retry_hv,
+                                                                        );
+                                                                    view()
+                                                                        .gap_1p5()
+                                                                        .child(ui_input(
+                                                                            proton_hv_token_input,
+                                                                            move || {
+                                                                                SharedString::from(
+                                                                                    t!("onboarding.proton_hv_token_placeholder"),
+                                                                                )
+                                                                            },
+                                                                            ControlSize::Md,
+                                                                        ))
+                                                                        .child(ui_button(
+                                                                            move || {
+                                                                                SharedString::from(
+                                                                                    t!("onboarding.proton_hv_continue_btn"),
+                                                                                )
+                                                                            },
+                                                                            ButtonVariant::Primary,
+                                                                            ControlSize::Md,
+                                                                            Some(UiIcon::Check),
+                                                                            move || retry_now(),
+                                                                        ))
                                                                 }
                                                             },
                                                         ))
@@ -3394,7 +3480,10 @@ fn onboarding_body(
                                 ButtonVariant::Primary,
                                 ControlSize::Md,
                                 Some(UiIcon::Check),
-                                submit_connect,
+                                {
+                                    let submit_footer = std::rc::Rc::clone(&submit_connect);
+                                    move || submit_footer()
+                                },
                             )
                             .disabled(move || verifying.get())
                             .test_id("onboarding-connect-btn"),

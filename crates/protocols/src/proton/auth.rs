@@ -19,6 +19,39 @@ use super::{
 /// Official Proton visible Human Verification base URL.
 pub const PROTON_VERIFY_BASE_URL: &str = "https://verify.proton.me";
 
+/// Canonical Proton API media type expected by `mail-api.proton.me`.
+const PROTON_API_ACCEPT: &str = "application/vnd.protonmail.v1+json";
+/// Honest desktop client User-Agent header.
+const PROTON_CLIENT_USER_AGENT: &str = concat!("EcclesiaMail/", env!("CARGO_PKG_VERSION"));
+
+/// Extracts semicolon-separated `name=value` cookie pairs from HTTP `Set-Cookie` response headers
+/// so `/auth/v4` correlates cleanly with the session cookie minted by `/auth/v4/info`.
+#[must_use]
+pub fn extract_cookie_header_values(set_cookie_headers: &[&str]) -> Option<String> {
+    let mut pairs: Vec<String> = Vec::new();
+    for raw in set_cookie_headers {
+        let first = raw.split(';').next().map(str::trim).unwrap_or("");
+        if let Some((name, value)) = first.split_once('=') {
+            let n = name.trim();
+            let v = value.trim();
+            if !n.is_empty() && !n.chars().any(char::is_control) && !v.chars().any(char::is_control)
+            {
+                let pair = format!("{n}={v}");
+                if let Some(existing) = pairs.iter_mut().find(|p| p.starts_with(&format!("{n}="))) {
+                    *existing = pair;
+                } else {
+                    pairs.push(pair);
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
 /// Response payload from `POST /auth/v4/info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtonAuthInfo {
@@ -334,20 +367,46 @@ impl ProtonAuthClient {
     /// # Errors
     /// Returns [`ProtonError`] on network, parse, or human verification (`9001`) errors.
     pub async fn fetch_auth_info(&self, username: &str) -> ProtonResult<ProtonAuthInfo> {
+        let (info, _) = self.fetch_auth_info_with_hv(username, None).await?;
+        Ok(info)
+    }
+
+    async fn fetch_auth_info_with_hv(
+        &self,
+        username: &str,
+        human_verification: Option<(&str, &str)>,
+    ) -> ProtonResult<(ProtonAuthInfo, Option<String>)> {
         let url = format!("{}/auth/v4/info", self.api_base_url);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
-            .json(&json!({ "Username": username }))
+            .header("accept", PROTON_API_ACCEPT)
+            .header("user-agent", PROTON_CLIENT_USER_AGENT)
+            .json(&json!({ "Username": username }));
+        if let Some((token_type, token)) = human_verification {
+            req = req
+                .header("x-pm-human-verification-token-type", token_type)
+                .header("x-pm-human-verification-token", token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/info: {err}")))?;
+        let raw_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let cookie_refs: Vec<&str> = raw_cookies.iter().map(String::as_str).collect();
+        let cookie_header = extract_cookie_header_values(&cookie_refs);
         let text = resp
             .text()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/info body: {err}")))?;
-        parse_auth_info_response(&text)
+        let info = parse_auth_info_response(&text)?;
+        Ok((info, cookie_header))
     }
 
     /// Performs complete SRP-6a login (`POST /auth/v4/info` -> SRP proof -> `POST /auth/v4`)
@@ -362,7 +421,9 @@ impl ProtonAuthClient {
         password: &[u8],
         human_verification: Option<(&str, &str)>,
     ) -> ProtonResult<ProtonSession> {
-        let info = self.fetch_auth_info(username).await?;
+        let (info, cookie_header) = self
+            .fetch_auth_info_with_hv(username, human_verification)
+            .await?;
         let proofs = if self.trusted_modulus_keys.is_empty() {
             compute_srp_proofs(password, &info.salt, &info.modulus, &info.server_ephemeral)?
         } else {
@@ -380,12 +441,18 @@ impl ProtonAuthClient {
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
+            .header("accept", PROTON_API_ACCEPT)
+            .header("user-agent", PROTON_CLIENT_USER_AGENT)
             .json(&json!({
                 "Username": username,
                 "ClientEphemeral": proofs.client_ephemeral,
                 "ClientProof": proofs.client_proof,
                 "SRPSession": info.srp_session
             }));
+
+        if let Some(cookie) = cookie_header.as_deref() {
+            req = req.header(reqwest::header::COOKIE, cookie);
+        }
 
         if let Some((token_type, token)) = human_verification {
             req = req
@@ -418,6 +485,8 @@ impl ProtonAuthClient {
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
+            .header("accept", PROTON_API_ACCEPT)
+            .header("user-agent", PROTON_CLIENT_USER_AGENT)
             .header("x-pm-uid", &session.uid)
             .bearer_auth(session.access_token.as_str())
             .json(&json!({ "TwoFactorCode": totp_code.trim() }))
@@ -595,4 +664,23 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&inner_hash);
     sha1_digest(&outer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_cookie_pairs_from_proton_set_cookie_headers() {
+        let headers = [
+            "Session-Id=abc123; Path=/; HttpOnly; Secure",
+            "Tag=default; Path=/; Secure",
+            "Session-Id=xyz789; Path=/",
+        ];
+        assert_eq!(
+            extract_cookie_header_values(&headers).as_deref(),
+            Some("Session-Id=xyz789; Tag=default")
+        );
+        assert_eq!(extract_cookie_header_values(&[]), None);
+    }
 }

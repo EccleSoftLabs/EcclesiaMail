@@ -16,10 +16,7 @@ use nsh_core::prelude::*;
 
 use crate::state::{AppStore, InspectedUrl, email_data_color};
 use crate::theme::{paper_dark_fg, paper_light_bg, paper_light_fg};
-use crate::ui::{
-    BadgeTone, ButtonVariant, ControlSize, UiIcon, icon, ui_badge, ui_button, ui_email_cta_button,
-    ui_inline_link,
-};
+use crate::ui::{ui_email_cta_button, ui_inline_link};
 
 /// Renders a compiled [`NativeEmailDoc`] natively in NSH without any embedded WebView.
 pub fn render_native_email_doc(
@@ -45,16 +42,13 @@ fn render_node(
 ) -> AnyElement {
     match node {
         NshEmailNode::Grid {
+            columns,
             cell_spacing_px,
             style,
             cells,
             ..
-        } => scroll()
-            .horizontal()
-            .w_full()
-            .max_w(relative(1.0))
-            .min_w(px(0.0))
-            .child(render_grid(
+        } => {
+            let grid_view = render_grid(
                 store,
                 thread_id,
                 *cell_spacing_px,
@@ -62,8 +56,19 @@ fn render_node(
                 cells,
                 surface,
                 blind_loaded,
-            ))
-            .into_element(),
+            );
+            if *columns <= 1 {
+                grid_view.into_element()
+            } else {
+                scroll()
+                    .horizontal()
+                    .w_full()
+                    .max_w(relative(1.0))
+                    .min_w(px(0.0))
+                    .child(grid_view)
+                    .into_element()
+            }
+        }
         NshEmailNode::Flex {
             direction,
             style,
@@ -418,6 +423,65 @@ fn render_link_button(
     )
 }
 
+/// Maximum logical display width for inline email images inside the reading pane canvas.
+const MAX_INLINE_IMAGE_WIDTH_PX: f32 = 600.0;
+/// Maximum logical display height for ultra-tall infographics (scaled proportionally).
+const MAX_INLINE_IMAGE_HEIGHT_PX: f32 = 1400.0;
+
+/// Computes aspect-ratio-preserving display dimensions `(width, height)` for a loaded email image.
+///
+/// Honors intrinsic decoded pixel dimensions first, respects optional HTML `width`/`height` hints
+/// without squishing when only one side is specified, never upscales small logos/icons beyond
+/// their natural pixels, and scales oversized images proportionally to fit `max_width`.
+#[must_use]
+pub fn compute_image_display_size(
+    natural_w: u32,
+    natural_h: u32,
+    html_w: Option<u32>,
+    html_h: Option<u32>,
+    max_width: f32,
+) -> (f32, f32) {
+    let nat_w = (natural_w.max(1)) as f32;
+    let nat_h = (natural_h.max(1)) as f32;
+    let aspect = nat_h / nat_w;
+
+    let (mut w, mut h) = match (html_w.filter(|&v| v > 0), html_h.filter(|&v| v > 0)) {
+        (Some(hw), Some(hh)) => {
+            let target_w = (hw as f32).min(nat_w);
+            let html_aspect = (hh as f32) / (hw as f32);
+            // If HTML width & height closely agree with the intrinsic aspect ratio, honor both;
+            // otherwise lock to the image's natural aspect ratio so banners/photos never squish.
+            if (html_aspect / aspect - 1.0).abs() <= 0.12 {
+                (target_w, (hh as f32).min(nat_h))
+            } else {
+                (target_w, target_w * aspect)
+            }
+        }
+        (Some(hw), None) => {
+            let target_w = (hw as f32).min(nat_w);
+            (target_w, target_w * aspect)
+        }
+        (None, Some(hh)) => {
+            let target_h = (hh as f32).min(nat_h);
+            (target_h / aspect, target_h)
+        }
+        (None, None) => (nat_w, nat_h),
+    };
+
+    let bound_w = max_width.max(64.0);
+    if w > bound_w {
+        let scale = bound_w / w;
+        w *= scale;
+        h *= scale;
+    }
+    if h > MAX_INLINE_IMAGE_HEIGHT_PX {
+        let scale = MAX_INLINE_IMAGE_HEIGHT_PX / h;
+        w *= scale;
+        h *= scale;
+    }
+    (w.max(16.0), h.max(16.0))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "image renderer unpacks layout dimensions, source, treatment, and blind-load state directly from the AST node"
@@ -432,54 +496,15 @@ fn render_blob_image(
     treatment: ImageTreatment,
     blind_loaded: bool,
 ) -> View {
-    let w = width_px.map_or(320.0, |v| (v as f32).clamp(64.0, 560.0));
-    let h = height_px.map_or(88.0, |v| (v as f32).clamp(36.0, 260.0));
     let needs_light_pad = matches!(
         treatment,
         ImageTreatment::QrSafePad | ImageTreatment::DarkInkLightPad
     );
 
     match source {
-        ImageSource::RemotePending { .. } if !blind_loaded => view()
-            .w_full()
-            .min_w(px(0.0))
-            .max_w(px(w))
-            .min_h(px(h.min(96.0)))
-            .p_3()
-            .gap_2()
-            .rounded(px(8.0))
-            .bg(move || theme().muted)
-            .border_1()
-            .border_color(move || theme().border)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(UiIcon::Shield, 18.0, move || theme().muted_foreground))
-                    .child(
-                        text(if alt.is_empty() {
-                            t!("shield.title")
-                        } else {
-                            alt.to_owned()
-                        })
-                        .text_xs()
-                        .text_color(move || theme().foreground),
-                    ),
-            )
-            .child(
-                text(t!("shield.images_pending_one"))
-                    .number_of_lines(1)
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(ui_button(
-                move || SharedString::from(t!("shield.load_images_blind")),
-                ButtonVariant::Outline,
-                ControlSize::Md,
-                Some(UiIcon::Lock),
-                move || store.load_blind_images_for_thread(thread_id.clone()),
-            )),
+        // Blocked remote images stay completely invisible inside the email body (zero dashed
+        // placeholder banners); the unified Image icon in the Option A header dock loads them.
+        ImageSource::RemotePending { .. } if !blind_loaded => view().w(px(0.0)).h(px(0.0)),
         other => {
             let lookup_key = match other {
                 ImageSource::InlineCid { cid } => Some(format!("cid:{cid}")),
@@ -493,20 +518,15 @@ fn render_blob_image(
                 })
             });
 
-            let mut frame = view()
-                .w_full()
-                .min_w(px(0.0))
-                .max_w(px(w))
-                .p_3()
-                .gap_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(move || theme().border);
-            frame = if needs_light_pad {
-                frame.bg(paper_light_bg).text_color(paper_light_fg)
-            } else {
-                frame.bg(move || theme().card)
-            };
+            // Seamless Inline framing: no outer padded card box and no duplicate green badge.
+            let mut frame = view().min_w(px(0.0)).max_w(relative(1.0)).gap_1();
+            if needs_light_pad {
+                frame = frame
+                    .p_1p5()
+                    .rounded(px(6.0))
+                    .bg(paper_light_bg)
+                    .text_color(paper_light_fg);
+            }
 
             if let ImageSource::InlineData {
                 data_uri,
@@ -514,13 +534,19 @@ fn render_blob_image(
                 height,
             } = other
             {
-                let disp_w = (*width as f32).clamp(24.0, w);
-                let disp_h = (*height as f32).clamp(24.0, h);
+                let (disp_w, disp_h) = compute_image_display_size(
+                    *width,
+                    *height,
+                    width_px,
+                    height_px,
+                    MAX_INLINE_IMAGE_WIDTH_PX,
+                );
                 frame = frame.child(
                     image(ImageSrc::from(data_uri.clone()).size(size(px(disp_w), px(disp_h))))
                         .test_id("rendered-native-email-image")
                         .w(px(disp_w))
                         .h(px(disp_h))
+                        .max_w(relative(1.0))
                         .object_fit(ResizeMode::Contain)
                         .rounded(px(4.0)),
                 );
@@ -528,8 +554,13 @@ fn render_blob_image(
                 && img.width > 0
                 && img.height > 0
             {
-                let disp_w = (img.width as f32).min(w);
-                let disp_h = (img.height as f32).min(h);
+                let (disp_w, disp_h) = compute_image_display_size(
+                    img.width,
+                    img.height,
+                    width_px,
+                    height_px,
+                    MAX_INLINE_IMAGE_WIDTH_PX,
+                );
                 let src = ImageSrc::rgba(img.width, img.height, img.rgba)
                     .size(size(px(disp_w), px(disp_h)));
                 frame = frame.child(
@@ -537,19 +568,11 @@ fn render_blob_image(
                         .test_id("rendered-native-email-image")
                         .w(px(disp_w))
                         .h(px(disp_h))
+                        .max_w(relative(1.0))
                         .object_fit(ResizeMode::Contain)
                         .rounded(px(4.0)),
                 );
-            }
-
-            if matches!(other, ImageSource::RemotePending { .. }) {
-                frame = frame.child(ui_badge(
-                    move || SharedString::from(t!("shield.images_loaded_blind")),
-                    BadgeTone::Encrypted,
-                    Some(UiIcon::ShieldCheck),
-                ));
-            }
-            if !alt.is_empty() {
+            } else if !alt.is_empty() {
                 frame = frame.child(text(alt.to_owned()).text_xs().text_color(move || {
                     if needs_light_pad {
                         paper_light_fg()
@@ -560,5 +583,28 @@ fn render_blob_image(
             }
             frame
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_natural_aspect_ratio_for_banners_portraits_and_small_logos() {
+        // Mailchimp wide banner with width="564" and missing height: must NOT crush to 88px.
+        let (bw, bh) = compute_image_display_size(1200, 380, Some(564), None, 600.0);
+        assert!((bw - 564.0).abs() < 0.5);
+        assert!((bh - 178.6).abs() < 0.5);
+
+        // Tall portrait photo: must NOT cap height artificially at 260px.
+        let (pw, ph) = compute_image_display_size(640, 820, None, None, 600.0);
+        assert!((pw - 600.0).abs() < 0.5);
+        assert!((ph - 768.75).abs() < 0.5);
+
+        // Small brand logo: must NOT upscale beyond intrinsic 180x56.
+        let (lw, lh) = compute_image_display_size(180, 56, Some(320), None, 600.0);
+        assert!((lw - 180.0).abs() < 0.5);
+        assert!((lh - 56.0).abs() < 0.5);
     }
 }

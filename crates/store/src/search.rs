@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use chrono::{NaiveDate, TimeZone, Utc};
 use ecclesiamail_core::{AccountId, MessageId, MessageRecord, ThreadId};
 use tantivy::collector::TopDocs;
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, Occur, PhrasePrefixQuery, Query, QueryParser, RangeQuery, TermQuery,
+};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT, TantivyDocument, Value,
 };
@@ -314,6 +316,42 @@ impl DualTierSearch {
             writer.commit()?;
         }
         live.pending_docs.insert(doc.message_id.clone(), doc);
+        live.last_write_at = Some(Instant::now());
+        drop(live);
+
+        self.live_reader.reload()?;
+        Ok(())
+    }
+
+    /// Indexes a batch of documents into the live `RamDirectory` tier using a single Tantivy
+    /// writer transaction, single commit, and single reader reload for blazing-fast sync ingest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the live Tantivy writer fails to commit.
+    pub fn index_documents_live_batch(&self, docs: Vec<IndexedEmailDoc>) -> Result<(), StoreError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let mut live = self
+            .live_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        {
+            let mut writer: IndexWriter<TantivyDocument> = self
+                .live_index
+                .writer_with_num_threads(1, LIVE_WRITER_HEAP_BYTES)?;
+            for doc in &docs {
+                live.deleted_ids.remove(&doc.message_id);
+                let term = Term::from_field_text(self.fields.message_id, doc.message_id.as_str());
+                writer.delete_term(term);
+                writer.add_document(to_tantivy_doc(self.fields, doc))?;
+            }
+            writer.commit()?;
+        }
+        for doc in docs {
+            live.pending_docs.insert(doc.message_id.clone(), doc);
+        }
         live.last_write_at = Some(Instant::now());
         drop(live);
 
@@ -645,6 +683,43 @@ fn extract_hit(fields: SearchFields, doc: &TantivyDocument, score: f32) -> Optio
     })
 }
 
+fn build_field_term_or_prefix_query(
+    index: &Index,
+    fields: &[Field],
+    raw_term: &str,
+) -> Box<dyn Query> {
+    let trimmed = raw_term.trim();
+    let is_plain_word = trimmed.len() >= 2
+        && !trimmed.starts_with('"')
+        && trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
+    if is_plain_word {
+        let lower = trimmed.to_ascii_lowercase();
+        let sub_tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sub_tokens.len() == 1 {
+            let tok = sub_tokens[0];
+            let mut disjuncts: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields.len() * 2);
+            for &field in fields {
+                let term = Term::from_field_text(field, tok);
+                disjuncts.push((
+                    Occur::Should,
+                    Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)),
+                ));
+                disjuncts.push((Occur::Should, Box::new(PhrasePrefixQuery::new(vec![term]))));
+            }
+            return Box::new(BooleanQuery::new(disjuncts));
+        }
+    }
+    let mut qp = QueryParser::for_index(index, fields.to_vec());
+    qp.set_conjunction_by_default();
+    let (q, _) = qp.parse_query_lenient(trimmed);
+    q
+}
+
 fn build_tantivy_query(
     index: &Index,
     fields: SearchFields,
@@ -653,24 +728,24 @@ fn build_tantivy_query(
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
     for term in &parsed.from_terms {
-        let mut qp = QueryParser::for_index(index, vec![fields.from]);
-        qp.set_conjunction_by_default();
-        let (q, _) = qp.parse_query_lenient(term);
-        clauses.push((Occur::Must, q));
+        clauses.push((
+            Occur::Must,
+            build_field_term_or_prefix_query(index, &[fields.from], term),
+        ));
     }
 
     for term in &parsed.to_terms {
-        let mut qp = QueryParser::for_index(index, vec![fields.to]);
-        qp.set_conjunction_by_default();
-        let (q, _) = qp.parse_query_lenient(term);
-        clauses.push((Occur::Must, q));
+        clauses.push((
+            Occur::Must,
+            build_field_term_or_prefix_query(index, &[fields.to], term),
+        ));
     }
 
     for term in &parsed.subject_terms {
-        let mut qp = QueryParser::for_index(index, vec![fields.subject]);
-        qp.set_conjunction_by_default();
-        let (q, _) = qp.parse_query_lenient(term);
-        clauses.push((Occur::Must, q));
+        clauses.push((
+            Occur::Must,
+            build_field_term_or_prefix_query(index, &[fields.subject], term),
+        ));
     }
 
     if let Some(has_att) = parsed.has_attachment {
@@ -710,14 +785,13 @@ fn build_tantivy_query(
     }
 
     if !parsed.free_terms.is_empty() {
-        let joined = parsed.free_terms.join(" ");
-        let mut qp = QueryParser::for_index(
-            index,
-            vec![fields.subject, fields.from, fields.to, fields.body],
-        );
-        qp.set_conjunction_by_default();
-        let (q, _) = qp.parse_query_lenient(&joined);
-        clauses.push((Occur::Must, q));
+        let search_fields = [fields.subject, fields.from, fields.to, fields.body];
+        for term in &parsed.free_terms {
+            clauses.push((
+                Occur::Must,
+                build_field_term_or_prefix_query(index, &search_fields, term),
+            ));
+        }
     }
 
     if clauses.is_empty() {
@@ -758,4 +832,63 @@ fn parse_date_start_ms(raw: &str) -> Option<i64> {
     let date = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
     let dt = date.and_hms_opt(0, 0, 0)?;
     Some(Utc.from_utc_datetime(&dt).timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ecclesiamail_core::AccountId;
+
+    #[test]
+    fn batch_live_index_and_prefix_search_match_immediately() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let enc_dir = EncryptedVaultDirectory::open(tmp.path(), &[7u8; 32], &[9u8; 32], 64)
+            .expect("open encrypted dir");
+        let search = DualTierSearch::open(enc_dir).expect("open dual tier search");
+
+        let docs = vec![
+            IndexedEmailDoc {
+                message_id: MessageId::new("m-1"),
+                thread_id: ThreadId::new("t-1"),
+                account_id: AccountId::new("acc-1"),
+                from: "Rosemary Siemens <rosemary@mailchimpapp.com>".to_owned(),
+                to: "abel.okojunu@yahoo.com".to_owned(),
+                subject: "Happy New Year from our family of five!".to_owned(),
+                body: "Sunday Hymn Serenade newsletter edition".to_owned(),
+                date_ms: 1_700_000_000_000,
+                is_unread: true,
+                is_flagged: false,
+                has_attachment: false,
+            },
+            IndexedEmailDoc {
+                message_id: MessageId::new("m-2"),
+                thread_id: ThreadId::new("t-2"),
+                account_id: AccountId::new("acc-1"),
+                from: "Billing <billing@acme.example>".to_owned(),
+                to: "abel.okojunu@yahoo.com".to_owned(),
+                subject: "Invoice #4821 ready".to_owned(),
+                body: "Download your quarterly receipt".to_owned(),
+                date_ms: 1_700_000_010_000,
+                is_unread: false,
+                is_flagged: true,
+                has_attachment: true,
+            },
+        ];
+        search
+            .index_documents_live_batch(docs)
+            .expect("batch live index succeeds");
+
+        // Instant prefix search must match partial words without waiting for complete tokens.
+        let hits_prefix = search.search("rosem", 10).expect("prefix search");
+        assert_eq!(hits_prefix.len(), 1);
+        assert_eq!(hits_prefix[0].thread_id, ThreadId::new("t-1"));
+
+        let hits_from = search.search("from:rosem", 10).expect("from prefix");
+        assert_eq!(hits_from.len(), 1);
+        assert_eq!(hits_from[0].thread_id, ThreadId::new("t-1"));
+
+        let hits_subj = search.search("invoi", 10).expect("subject prefix");
+        assert_eq!(hits_subj.len(), 1);
+        assert_eq!(hits_subj[0].thread_id, ThreadId::new("t-2"));
+    }
 }
