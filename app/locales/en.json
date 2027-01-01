@@ -1261,5 +1261,12 @@
   "nav.account_status_idle": "Ready",
   "nav.account_action_rename": "Rename",
   "nav.account_action_edit": "Edit",
-  "nav.account_action_sync": "Sync"
+  "nav.account_action_sync": "Sync",
+  "about.whats_new_v0102_title": "Release v0.10.2",
+  "about.whats_new_v0102_date": "Dec 31, 2026",
+  "about.whats_new_v0102_item_1": "Redesigned the sidebar Accounts area into a responsive 2-to-4 column logo-only grid (44 px tiles, 2 px inset, 8 px default column gap adjustable in Settings) with Compact 1.2k / 99+ unread badges, live status dots, and Top Callout hover cards (plus Floating Glass and Rich Split options in Settings) with inline Rename, Edit, and Sync",
+  "about.whats_new_v0102_item_2": "Upgraded message list cards with 40 px rounded-square sender avatars locked tightly to the two-line header (4 px snippet gap, top-left unread dot, 18 px receiving-account corner badges with 1.3 px rings in Unified Inbox, and guaranteed AM/PM clock timestamps)",
+  "about.whats_new_v0102_item_3": "Replaced fixed numeric dropdowns across Settings and Editorial Reader with decimal-capable numeric inputs (accepting arbitrary values like 26.1 or 14.5 for icon size, font sizes, scrollbar width, zoom, column gap, and Advanced theme tokens), and unified sidebar section header typography with a bold 17 pt Accounts title",
+  "about.whats_new_v0102_item_4": "Added bridgeless Proton Mail Direct sync with client-side rPGP decryption and encryption alongside bridgeless Aster Mail Direct post-quantum device pairing",
+  "about.whats_new_v0102_item_5": "Added full EtherMail (@ethermail.io) provider support with official vector branding and IMAP/SMTP discovery, plus OpenPGP/MIME signature verification and decryption"
 }
