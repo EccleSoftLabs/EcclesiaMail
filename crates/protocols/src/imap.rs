@@ -2267,13 +2267,7 @@ impl EmailProvider for ImapAdapter {
                         }
                         true
                     }
-                    Err(err) => {
-                        log::warn!(
-                            "IMAP batch UID FETCH failed for {} messages, retrying per-UID on same session: {err}",
-                            chunk.len()
-                        );
-                        false
-                    }
+                    Err(_) => false,
                 };
 
                 // Fallback on the SAME authenticated session for any UID missing from the batch.
