@@ -40,16 +40,12 @@ fn mode_a_to_mode_b_editorial_and_ohttp_blind_image_load() -> Result<(), String>
     app.wait_for("Images loaded privately")?;
     assert!(app.screen().id("id:ohttp-images-loaded-btn").is_ok());
 
-    // Switch to Mode B Editorial Reader (`680pt` `text_view`) with Newsreader font selector.
+    // Switch to Mode B Editorial Reader (`680pt` `text_view`) with Newsreader font selector
+    // and direct arbitrary numeric font-size input (`14..=24pt`).
     app.press("Editorial Reader")?;
     app.wait_for("Newsreader")?;
-    app.wait_for("Text size: 16pt")?;
-
-    // Distinct font-size buttons adjust scale cleanly.
-    app.press("id:editorial-font-increase-btn")?;
-    app.wait_for("Text size: 18pt")?;
-    app.press("id:editorial-font-decrease-btn")?;
-    app.wait_for("Text size: 16pt")?;
+    assert!(app.screen().id("id:editorial-font-size-input").is_ok());
+    assert!(app.screen().id("id:editorial-reader-column").is_ok());
 
     // Switch back to Mode A Structured View.
     app.press("Structured View")?;

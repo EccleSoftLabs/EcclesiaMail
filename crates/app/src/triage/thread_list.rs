@@ -867,35 +867,33 @@ fn thread_row_line1(
                         move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
                         move || icon(UiIcon::Paperclip, 15.0, move || theme().muted_foreground),
                     ))
+                    .child(when(is_multi, move || {
+                        view()
+                            .test_id("row-multi-selected-badge")
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.5))
+                            .border_1()
+                            .border_color(move || theme().primary)
+                            .bg(move || theme().primary)
+                            .items_center()
+                            .justify_center()
+                            .child(icon(UiIcon::Check, 11.0, move || {
+                                theme().primary_foreground
+                            }))
+                    }))
                     .child(when(
-                        move || is_multi.get() || is_select_mode.get(),
+                        move || is_select_mode.get() && !is_multi.get(),
                         move || {
                             view()
-                                .test_id("row-multi-selected-badge")
+                                .test_id("row-multi-unselected-badge")
                                 .w(px(16.0))
                                 .h(px(16.0))
                                 .rounded(px(4.5))
                                 .border_1()
-                                .border_color(move || {
-                                    if is_multi.get() {
-                                        theme().primary
-                                    } else {
-                                        theme().border
-                                    }
-                                })
-                                .bg(move || {
-                                    if is_multi.get() {
-                                        theme().primary
-                                    } else {
-                                        theme().card
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().card)
                                 .accessibility_elements_hidden(true)
-                                .child(when(is_multi, move || {
-                                    icon(UiIcon::Check, 11.0, move || theme().primary_foreground)
-                                }))
                         },
                     ))
                     .child(
