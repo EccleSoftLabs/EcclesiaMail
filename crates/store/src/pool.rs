@@ -40,7 +40,6 @@ pub const DEFAULT_TOMBSTONE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 const READER_POOL_SIZE: usize = 4;
 const SQLITE_IN_CHUNK_SIZE: usize = 500;
-const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
 
 /// Statistics reported by [`VaultPool::ingest_batch_chunked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -322,12 +321,10 @@ impl VaultPool {
 
         let ui_conn = Connection::open_with_flags(&db_path, rw_flags)?;
         initialize_vault_schema(&ui_conn, vault_key)?;
-        ui_conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
         let ingestion_conn = Connection::open_with_flags(&db_path, rw_flags)?;
         apply_connection_pragmas(&ingestion_conn, vault_key)?;
         verify_existing_vault_key(&ingestion_conn, vault_key)?;
-        ingestion_conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
         let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         // Pre-open a single reader connection at cold start; `with_reader` lazily grows up to
@@ -336,7 +333,6 @@ impl VaultPool {
         let reader = Connection::open_with_flags(&db_path, ro_flags)?;
         apply_connection_pragmas(&reader, vault_key)?;
         verify_existing_vault_key(&reader, vault_key)?;
-        reader.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         reader_conns.push(reader);
 
         let crypto = CachedDbCrypto::new(vault_key)?;
@@ -410,7 +406,7 @@ impl VaultPool {
             )?),
             None => None,
         };
-        tx.prepare_cached(
+        tx.prepare(
             "INSERT INTO accounts
                 (id, display_name, email, display_name_enc, email_enc, provider, is_default,
                  credentials_enc, created_at_ms)
@@ -450,7 +446,7 @@ impl VaultPool {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
         self.with_reader(|conn| {
             let raw: Option<Option<Vec<u8>>> = conn
-                .prepare_cached("SELECT credentials_enc FROM accounts WHERE id = ?1")?
+                .prepare("SELECT credentials_enc FROM accounts WHERE id = ?1")?
                 .query_row(params![account_id.as_str()], |r| r.get(0))
                 .optional()?;
             match raw.flatten() {
@@ -476,7 +472,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database, decryption, or enum parsing failure.
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, display_name, email, display_name_enc, email_enc, provider, is_default,
                         created_at_ms
                  FROM accounts
@@ -604,7 +600,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database failure.
     pub fn list_mailboxes(&self, account_id: &AccountId) -> Result<Vec<MailboxRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, account_id, name, remote_name, role, uid_validity, highest_mod_seq, total_count, unread_count
                  FROM mailboxes
                  WHERE account_id = ?1
@@ -761,7 +757,7 @@ impl VaultPool {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let row: Option<(i64, String)> = tx
-            .prepare_cached("SELECT flags, thread_id FROM messages WHERE id = ?1")?
+            .prepare("SELECT flags, thread_id FROM messages WHERE id = ?1")?
             .query_row(params![message_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
 
@@ -773,7 +769,7 @@ impl VaultPool {
         flags.insert(add);
         flags.remove(remove);
 
-        tx.prepare_cached("UPDATE messages SET flags = ?1 WHERE id = ?2")?
+        tx.prepare("UPDATE messages SET flags = ?1 WHERE id = ?2")?
             .execute(params![i64::from(flags.bits()), message_id.as_str()])?;
         refresh_thread_summary_tx(&tx, &self.crypto, &ThreadId::new(thread_id))?;
         tx.commit()?;
@@ -803,7 +799,7 @@ impl VaultPool {
         let seen_bit = i64::from(MessageFlags::SEEN.bits());
 
         let unseen: Vec<(String, String)> = {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = tx.prepare(
                 "SELECT account_id, canonical_msg_id
                  FROM messages
                  WHERE thread_id = ?1 AND (flags & ?2) = 0",
@@ -824,7 +820,7 @@ impl VaultPool {
         }
 
         let updated = tx
-            .prepare_cached(
+            .prepare(
                 "UPDATE messages
                  SET flags = flags | ?1
                  WHERE thread_id = ?2 AND (flags & ?1) = 0",
@@ -833,7 +829,7 @@ impl VaultPool {
 
         let expires_at_ms = now_ms.saturating_add(DEFAULT_TOMBSTONE_TTL_MS);
         {
-            let mut tomb_stmt = tx.prepare_cached(
+            let mut tomb_stmt = tx.prepare(
                 "INSERT INTO local_tombstones
                     (account_id, canonical_msg_id, tombstone_kind, created_at_ms, expires_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -968,7 +964,7 @@ impl VaultPool {
         canonical_msg_id: &CanonicalMessageId,
     ) -> Result<Vec<MessageId>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
             )?;
             let rows = stmt.query_map(
@@ -993,7 +989,7 @@ impl VaultPool {
         message_id: &MessageId,
     ) -> Result<Vec<MailboxLink>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT message_id, mailbox_id, remote_uid, mod_seq
                  FROM message_mailboxes
                  WHERE message_id = ?1
@@ -1029,7 +1025,7 @@ impl VaultPool {
     pub fn count_messages_for_account(&self, account_id: &AccountId) -> Result<u64, StoreError> {
         self.with_reader(|conn| {
             let count: i64 = conn
-                .prepare_cached("SELECT COUNT(*) FROM messages WHERE account_id = ?1")?
+                .prepare("SELECT COUNT(*) FROM messages WHERE account_id = ?1")?
                 .query_row(params![account_id.as_str()], |r| r.get(0))?;
             Ok(u64::try_from(count).unwrap_or(0))
         })
@@ -1052,7 +1048,7 @@ impl VaultPool {
 
             match (&query.mailbox_id, query.stream_category) {
                 (Some(mb), Some(stream)) => {
-                    let mut stmt = conn.prepare_cached(
+                    let mut stmt = conn.prepare(
                         "SELECT DISTINCT t.id, t.account_id, t.subject_enc, t.snippet_enc,
                                 t.participants_enc, t.message_count, t.unread_count,
                                 t.has_attachments, t.is_flagged, t.is_muted,
@@ -1079,7 +1075,7 @@ impl VaultPool {
                     }
                 }
                 (Some(mb), None) => {
-                    let mut stmt = conn.prepare_cached(
+                    let mut stmt = conn.prepare(
                         "SELECT DISTINCT t.id, t.account_id, t.subject_enc, t.snippet_enc,
                                 t.participants_enc, t.message_count, t.unread_count,
                                 t.has_attachments, t.is_flagged, t.is_muted,
@@ -1105,7 +1101,7 @@ impl VaultPool {
                     }
                 }
                 (None, Some(stream)) => {
-                    let mut stmt = conn.prepare_cached(
+                    let mut stmt = conn.prepare(
                         "SELECT id, account_id, subject_enc, snippet_enc,
                                 participants_enc, message_count, unread_count,
                                 has_attachments, is_flagged, is_muted,
@@ -1129,7 +1125,7 @@ impl VaultPool {
                     }
                 }
                 (None, None) => {
-                    let mut stmt = conn.prepare_cached(
+                    let mut stmt = conn.prepare(
                         "SELECT id, account_id, subject_enc, snippet_enc,
                                 participants_enc, message_count, unread_count,
                                 has_attachments, is_flagged, is_muted,
@@ -1165,7 +1161,7 @@ impl VaultPool {
         mailbox_id: &MailboxId,
     ) -> Result<Vec<ThreadId>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT DISTINCT t.id
                  FROM threads t
                  INNER JOIN messages m ON m.thread_id = t.id
@@ -1195,7 +1191,7 @@ impl VaultPool {
         mailbox_id: &MailboxId,
     ) -> Result<HashSet<ThreadId>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT DISTINCT m.thread_id
                  FROM messages m
                  INNER JOIN message_mailboxes mm ON mm.message_id = m.id
@@ -1284,7 +1280,7 @@ impl VaultPool {
         mailbox_id: &MailboxId,
     ) -> Result<HashSet<u32>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT DISTINCT remote_uid
                  FROM message_mailboxes
                  WHERE mailbox_id = ?1 AND remote_uid IS NOT NULL",
@@ -1312,7 +1308,7 @@ impl VaultPool {
     ) -> Result<Vec<MessageRecord>, StoreError> {
         self.with_reader(|conn| {
             let raw_messages: Vec<RawMessageRow> = {
-                let mut stmt = conn.prepare_cached(
+                let mut stmt = conn.prepare(
                     "SELECT id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
                             cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms,
                             received_ms, snippet_enc, body_plain_enc, body_html_enc, raw_blob_hash,
@@ -1335,7 +1331,7 @@ impl VaultPool {
 
             let mut attachments_by_msg: HashMap<String, Vec<AttachmentMeta>> = HashMap::new();
             {
-                let mut att_stmt = conn.prepare_cached(
+                let mut att_stmt = conn.prepare(
                     "SELECT id, message_id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash
                      FROM attachments
                      WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?1)
@@ -1438,7 +1434,7 @@ impl VaultPool {
     ) -> Result<bool, StoreError> {
         self.with_reader(|conn| {
             let exists: Option<i64> = conn
-                .prepare_cached(
+                .prepare(
                     "SELECT 1 FROM local_tombstones
                      WHERE account_id = ?1 AND canonical_msg_id = ?2
                        AND tombstone_kind = ?3 AND expires_at_ms > ?4",
@@ -1538,7 +1534,7 @@ impl VaultPool {
 
         let mut rows = Vec::new();
         {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = tx.prepare(
                 "SELECT id, account_id, canonical_msg_id, mailbox_id, remote_uid, op_kind,
                         payload_enc, created_at_ms, leased_until_ms, attempt_count
                  FROM mutation_queue
@@ -1576,7 +1572,7 @@ impl VaultPool {
 
         for (id, acct, cmid, mb, ruid, op_kind, payload_enc, created_at_ms, attempts) in rows {
             let next_attempts = attempts.saturating_add(1);
-            tx.prepare_cached(
+            tx.prepare(
                 "UPDATE mutation_queue SET leased_until_ms = ?1, attempt_count = ?2 WHERE id = ?3",
             )?
             .execute(params![new_lease, next_attempts, &id])?;
@@ -1637,7 +1633,7 @@ impl VaultPool {
         limit: usize,
     ) -> Result<Vec<QueuedMutation>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, account_id, canonical_msg_id, mailbox_id, remote_uid, op_kind,
                         payload_enc, created_at_ms, leased_until_ms, attempt_count
                  FROM mutation_queue
@@ -1832,7 +1828,7 @@ impl VaultPool {
         )?;
         self.with_reader(|conn| {
             let val: Option<String> = conn
-                .prepare_cached(
+                .prepare(
                     "SELECT decision FROM sender_gate
                      WHERE account_id = ?1 AND sender_addr_hash = ?2",
                 )?
@@ -1940,7 +1936,7 @@ impl VaultPool {
     pub fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, StoreError> {
         self.with_reader(|conn| {
             let row = conn
-                .prepare_cached(
+                .prepare(
                     "SELECT id, account_id, thread_id, subject_enc, recipients_enc,
                             body_plain_enc, body_html_enc, attachments_enc, updated_at_ms
                      FROM drafts WHERE id = ?1",
@@ -1973,7 +1969,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_drafts(&self, account_id: &AccountId) -> Result<Vec<DraftRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, account_id, thread_id, subject_enc, recipients_enc,
                         body_plain_enc, body_html_enc, attachments_enc, updated_at_ms
                  FROM drafts
@@ -2081,7 +2077,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_rules(&self, account_id: &AccountId) -> Result<Vec<Rule>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, rule_json_enc FROM rules
                  WHERE account_id = ?1
                  ORDER BY priority ASC, id ASC",
@@ -2169,7 +2165,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_snippets(&self) -> Result<Vec<SnippetRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, trigger_key, title_enc, body_enc, updated_at_ms
                  FROM snippets
                  ORDER BY trigger_key ASC",
@@ -2274,7 +2270,7 @@ impl VaultPool {
         account_id: &AccountId,
     ) -> Result<Vec<CalendarEventRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, account_id, calendar_href, uid, start_ms, end_ms, etag, ics_enc
                  FROM calendar_events
                  WHERE account_id = ?1
@@ -2404,7 +2400,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_contacts(&self, account_id: &AccountId) -> Result<Vec<ContactRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, account_id, display_name_enc, email_enc, etag, vcard_enc, updated_at_ms
                  FROM contacts
                  WHERE account_id = ?1
@@ -2477,7 +2473,7 @@ impl VaultPool {
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let value_enc = seal_column_cached(&self.crypto, "settings_kv", key, "value_enc", value)?;
-        tx.prepare_cached(
+        tx.prepare(
             "INSERT INTO settings_kv (key, value_enc, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
@@ -2497,7 +2493,7 @@ impl VaultPool {
     pub fn get_setting(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         self.with_reader(|conn| {
             let raw: Option<Vec<u8>> = conn
-                .prepare_cached("SELECT value_enc FROM settings_kv WHERE key = ?1")?
+                .prepare("SELECT value_enc FROM settings_kv WHERE key = ?1")?
                 .query_row(params![key], |r| r.get(0))
                 .optional()?;
             match raw {
@@ -2535,7 +2531,7 @@ impl VaultPool {
         let author_enc =
             seal_string_cached(&self.crypto, "team_notes", note_id, "author_enc", author)?;
         let body_enc = seal_string_cached(&self.crypto, "team_notes", note_id, "body_enc", body)?;
-        tx.prepare_cached(
+        tx.prepare(
             "INSERT INTO team_notes (id, thread_id, author_enc, body_enc, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(id) DO UPDATE SET
@@ -2554,7 +2550,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_team_notes(&self, thread_id: &ThreadId) -> Result<Vec<TeamNoteRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, thread_id, author_enc, body_enc, created_at_ms, updated_at_ms
                  FROM team_notes
                  WHERE thread_id = ?1
@@ -2605,7 +2601,6 @@ impl VaultPool {
                 let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
                 let c = Connection::open_with_flags(&self.db_path, ro_flags)?;
                 apply_connection_pragmas(&c, &self.vault_key)?;
-                c.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
                 c
             }
         };
@@ -2763,7 +2758,7 @@ fn upsert_message_tx(
     // Ensure parent thread placeholder exists before inserting into `messages` (FK enforced).
     // Skip sealing 3 AEAD placeholder columns when the thread row already exists.
     let thread_exists = tx
-        .prepare_cached("SELECT 1 FROM threads WHERE id = ?1")?
+        .prepare("SELECT 1 FROM threads WHERE id = ?1")?
         .query_row(params![msg.thread_id.as_str()], |_| Ok(()))
         .optional()?
         .is_some();
@@ -2791,7 +2786,7 @@ fn upsert_message_tx(
             b"[]",
         )?;
 
-        tx.prepare_cached(
+        tx.prepare(
             "INSERT OR IGNORE INTO threads
                 (id, account_id, subject_enc, snippet_enc, participants_enc, stream_category,
                  latest_timestamp_ms, latest_message_id)
@@ -2814,7 +2809,7 @@ fn upsert_message_tx(
     // arrives claiming the same sender-supplied Message-ID with a distinct raw blob hash, NEVER
     // overwrite the original message: store it under a hash-disambiguated canonical key instead.
     let existing_row: Option<(String, Option<String>)> = tx
-        .prepare_cached(
+        .prepare(
             "SELECT id, raw_blob_hash FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
         )?
         .query_row(
@@ -2831,7 +2826,7 @@ fn upsert_message_tx(
                 let suffix = &new_hash.as_str()[..new_hash.as_str().len().min(16)];
                 let disambiguated = format!("{}#sha256:{suffix}", msg.canonical_msg_id.as_str());
                 let disamb_existing: Option<String> = tx
-                    .prepare_cached(
+                    .prepare(
                         "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
                     )?
                     .query_row(params![msg.account_id.as_str(), &disambiguated], |r| {
@@ -2925,7 +2920,7 @@ fn upsert_message_tx(
     };
     let references_json = serde_json::to_string(&msg.references)?;
 
-    tx.prepare_cached(
+    tx.prepare(
         "INSERT INTO messages
             (id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
              cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms, received_ms,
@@ -2968,7 +2963,7 @@ fn upsert_message_tx(
     ])?;
 
     if !links.is_empty() {
-        let mut link_stmt = tx.prepare_cached(
+        let mut link_stmt = tx.prepare(
             "INSERT INTO message_mailboxes (message_id, mailbox_id, remote_uid, mod_seq)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(message_id, mailbox_id) DO UPDATE SET
@@ -2986,7 +2981,7 @@ fn upsert_message_tx(
     }
 
     if !msg.attachments.is_empty() {
-        let mut att_stmt = tx.prepare_cached(
+        let mut att_stmt = tx.prepare(
             "INSERT INTO attachments
                 (id, message_id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -3024,7 +3019,7 @@ fn refresh_thread_summary_tx(
 ) -> Result<(), StoreError> {
     let mut rows = Vec::new();
     {
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = tx.prepare(
             "SELECT id, subject_enc, snippet_enc, from_enc, date_ms, flags, stream_category
              FROM messages
              WHERE thread_id = ?1
@@ -3111,7 +3106,7 @@ fn refresh_thread_summary_tx(
         &serde_json::to_vec(&participants)?,
     )?;
 
-    tx.prepare_cached(
+    tx.prepare(
         "UPDATE threads
          SET subject_enc = ?1,
              snippet_enc = ?2,
@@ -3306,7 +3301,7 @@ fn load_message_by_id(
     message_id: &MessageId,
 ) -> Result<Option<MessageRecord>, StoreError> {
     let row = conn
-        .prepare_cached(
+        .prepare(
             "SELECT id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
                     cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms,
                     received_ms, snippet_enc, body_plain_enc, body_html_enc, raw_blob_hash,
@@ -3321,7 +3316,7 @@ fn load_message_by_id(
         return Ok(None);
     };
 
-    let mut att_stmt = conn.prepare_cached(
+    let mut att_stmt = conn.prepare(
         "SELECT id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash
          FROM attachments
          WHERE message_id = ?1

@@ -5062,7 +5062,7 @@ impl AppStore {
                 }
                 None => vec![b.primary_account_id.clone()],
             };
-            let target_account_set: HashSet<&AccountId> = target_accounts.iter().collect();
+            let target_account_set: HashSet<AccountId> = target_accounts.iter().cloned().collect();
 
             let searching_all = !trimmed_q.is_empty();
             let is_standard_mailbox = matches!(scope, MailFilterScope::Mailbox) && !searching_all;
