@@ -100,6 +100,22 @@ impl SettingsTab {
         }
     }
 
+    const fn test_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-tab-appearance",
+            Self::Advanced => "settings-tab-advanced",
+            Self::Accounts => "settings-tab-accounts",
+            Self::Notifications => "settings-tab-notifications",
+            Self::Privacy => "settings-tab-privacy",
+            Self::Shortcuts => "settings-tab-shortcuts",
+            Self::Packs => "settings-tab-packs",
+            Self::Portability => "settings-tab-portability",
+            Self::Intelligence => "settings-tab-intelligence",
+            Self::Feedback => "settings-tab-feedback",
+            Self::Updates => "settings-tab-updates",
+        }
+    }
+
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
@@ -396,10 +412,7 @@ fn settings_content(
                                         active_tab.set(tab);
                                     },
                                 )
-                                .test_id(format!(
-                                    "settings-tab-{}",
-                                    tab.label_key().trim_start_matches("settings.")
-                                ))
+                                .test_id(tab.test_id())
                             },
                         ))),
                 ),
