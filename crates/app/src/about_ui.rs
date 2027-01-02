@@ -2004,9 +2004,20 @@ fn about_text_dialog(store: AppStore, active_dialog: Signal<Option<AboutDialog>>
                                         )
                                 }))
                                 .child(whats_new_release_card(
+                                    "about.whats_new_v0104_title",
+                                    "about.whats_new_v0104_date",
+                                    true,
+                                    &[
+                                        "about.whats_new_v0104_item_1",
+                                        "about.whats_new_v0104_item_2",
+                                        "about.whats_new_v0104_item_3",
+                                        "about.whats_new_v0104_item_4",
+                                    ],
+                                ))
+                                .child(whats_new_release_card(
                                     "about.whats_new_v0103_title",
                                     "about.whats_new_v0103_date",
-                                    true,
+                                    false,
                                     &[
                                         "about.whats_new_v0103_item_1",
                                         "about.whats_new_v0103_item_2",

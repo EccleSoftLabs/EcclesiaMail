@@ -1312,5 +1312,11 @@
   "shield.dock_canvas_light_body": "Email body uses a crisp light paper canvas to preserve original newsletter artwork.",
   "shield.dock_canvas_dark_body": "Email body is adapted to a dark surface for comfortable low-light reading.",
   "shield.dock_canvas_to_dark": "Click to switch to Dark canvas",
-  "shield.dock_canvas_to_light": "Click to switch to Light canvas"
+  "shield.dock_canvas_to_light": "Click to switch to Light canvas",
+  "about.whats_new_v0104_title": "Release v0.10.4",
+  "about.whats_new_v0104_date": "Jan 1, 2027",
+  "about.whats_new_v0104_item_1": "Replaced bulky reading-pane warning banners and multi-row pill strips with the compact Option A Inline Header Trust Dock (baseline-locked 26 px icons inside 29 px / 1.5 pt inset boxes, 6 px-inset rich hover popovers, unified Image icon, window-launch View-in-Browser icon, 64-degree red slashed Mail Unsubscribe icon, and Light/Dark canvas toggle)",
+  "about.whats_new_v0104_item_2": "Fixed inline email image dimensions to preserve true natural aspect ratios across wide banners, tall portraits, and small logos with Seamless Inline framing, removed duplicate image privacy badges and blocked-image body banners, extracted View-in-Browser links out of newsletter bodies, and eliminated stray horizontal scrollbars on single-column newsletters",
+  "about.whats_new_v0104_item_3": "Fixed Proton Mail Direct sign-in by forwarding /auth/v4/info session cookies, auto-opening the exact verify.proton.me challenge URL on HTTP 9001, passing x-pm-human-verification-token headers on retry, caching the verified Proton session immediately, and auto-connecting Browser OAuth2 sign-ins on callback",
+  "about.whats_new_v0104_item_4": "Dramatically accelerated email sync and search with 250-message initial IMAP windows, single-session pipelined 20-UID batch IMAP fetches, 6-way concurrent REST/JMAP/Proton/Aster fetching, fast pure-MIME ingest, single-commit batched Tantivy indexing, and instant as-you-type prefix search"
 }
