@@ -2454,7 +2454,8 @@ impl ImapAdapter {
         if let Err(err) = check_imap_tagged_ok(&auth_tag, &auth_resp.tagged_line) {
             if is_imap_rate_limit_line(&auth_resp.tagged_line) {
                 return Err(ProtocolError::RateLimited {
-                    retry_after_secs: Some(180),
+                    message: auth_resp.tagged_line.trim().to_owned(),
+                    retry_after: Some(Duration::from_secs(180)),
                 });
             }
             return Err(ProtocolError::AuthenticationFailed(err.to_string()));

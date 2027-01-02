@@ -2745,8 +2745,8 @@ pub async fn push_remote_mutation_live_with_hooks(
 
 fn map_watch_error(err: ProtocolError) -> PushWatchOutcome {
     match err {
-        ProtocolError::RateLimited { retry_after_secs } => PushWatchOutcome::RateLimited {
-            retry_after_secs: retry_after_secs.unwrap_or(180).max(120),
+        ProtocolError::RateLimited { retry_after, .. } => PushWatchOutcome::RateLimited {
+            retry_after_secs: retry_after.map_or(180, |d| d.as_secs()).max(120),
         },
         other => {
             let msg = plain_protocol_error(&other);
