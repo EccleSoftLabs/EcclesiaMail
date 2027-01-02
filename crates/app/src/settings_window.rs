@@ -12,9 +12,9 @@
 use std::time::Duration;
 
 use ecclesiamail_core::{
-    AccountsBadgeFormat, AccountsHoverCardStyle, AppIconStyle, DecimalNumber, InboxViewMode,
-    ProviderBrand, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AppIconStyle,
+    DecimalNumber, InboxViewMode, ProviderBrand, UiControlHeight, UiDensity, UiIconPack,
+    UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -59,6 +59,7 @@ enum SettingsTab {
     Appearance,
     Advanced,
     Accounts,
+    Notifications,
     Privacy,
     Shortcuts,
     Packs,
@@ -69,10 +70,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Advanced,
         Self::Accounts,
+        Self::Notifications,
         Self::Privacy,
         Self::Shortcuts,
         Self::Packs,
@@ -87,6 +89,7 @@ impl SettingsTab {
             Self::Appearance => "settings.appearance",
             Self::Advanced => "settings.advanced",
             Self::Accounts => "settings.accounts",
+            Self::Notifications => "settings.notifications_tab",
             Self::Privacy => "settings.privacy",
             Self::Shortcuts => "settings.shortcuts",
             Self::Packs => "settings.packs",
@@ -100,7 +103,7 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane conversational chat bubble stacked thread sidebar"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane conversational chat bubble stacked thread sidebar accounts position placement top bottom"
             }
             Self::Advanced => {
                 "advanced theme json tokens spacing sidebar width gap padding row card dialog menu button tabs border shadow elevation ring stroke motion duration scale tooltip delay toast placement conventions"
@@ -108,8 +111,11 @@ impl SettingsTab {
             Self::Accounts => {
                 "account email imap jmap gmail proton alias oauth signature caldav carddav"
             }
+            Self::Notifications => {
+                "notification notifications alert alerts bell mute unmute desktop quiet hours schedule vip tray sound cues"
+            }
             Self::Privacy => {
-                "ohttp relay image shield sender gate recovery key backup default apps mailto notifications quiet hours vip e2ee pqc quantum encrypt key"
+                "ohttp relay image shield sender gate recovery key backup default apps mailto e2ee pqc quantum encrypt key"
             }
             Self::Shortcuts => "keyboard keymap shortcut binding record hotkeys",
             Self::Packs => "expack signed ed25519 transport verify plugin add-ons",
@@ -127,6 +133,7 @@ impl SettingsTab {
             Self::Appearance => UiIcon::Sun,
             Self::Advanced => UiIcon::Sliders,
             Self::Accounts => UiIcon::Users,
+            Self::Notifications => UiIcon::Bell,
             Self::Privacy => UiIcon::ShieldCheck,
             Self::Shortcuts => UiIcon::Command,
             Self::Packs => UiIcon::Key,
@@ -409,6 +416,9 @@ fn settings_content(
                                 SettingsTab::Appearance => appearance_tab(store).into_element(),
                                 SettingsTab::Advanced => advanced_tab(store).into_element(),
                                 SettingsTab::Accounts => accounts_tab(store).into_element(),
+                                SettingsTab::Notifications => {
+                                    notifications_tab(store).into_element()
+                                }
                                 SettingsTab::Privacy => privacy_tab(store).into_element(),
                                 SettingsTab::Shortcuts => shortcuts_tab(store).into_element(),
                                 SettingsTab::Packs => packs_tab(store).into_element(),
@@ -513,6 +523,10 @@ fn appearance_tab(store: AppStore) -> View {
     let accounts_hover_items: Vec<SelectItem> = AccountsHoverCardStyle::ALL
         .iter()
         .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
+        .collect();
+    let accounts_position_items: Vec<SelectItem> = AccountsSidebarPosition::ALL
+        .iter()
+        .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
         .collect();
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
@@ -1188,6 +1202,35 @@ fn appearance_tab(store: AppStore) -> View {
                     )
                     .min_w(px(184.0))
                     .test_id("settings-accounts-hover-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.accounts_position_title")),
+                    move || SharedString::from(t!("settings.accounts_position_desc")),
+                    ui_select(
+                        accounts_position_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.accounts_sidebar_position.get().id(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(t!(store
+                                .accounts_sidebar_position
+                                .get()
+                                .label_key()))
+                        },
+                        move || Some(SharedString::from(t!("settings.accounts_position_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_accounts_sidebar_position(
+                                    AccountsSidebarPosition::from_id(id.as_ref()),
+                                );
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-accounts-position-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -1920,164 +1963,6 @@ fn privacy_tab(store: AppStore) -> View {
         .child(
             ui_card()
                 .child(
-                    text(move || t!("settings.notifications_title"))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.notifications_enabled")),
-                    move || SharedString::from(t!("settings.notifications_title")),
-                    ui_switch(
-                        move || store.notifications_enabled.get(),
-                        move || Some(SharedString::from(t!("settings.notifications_enabled"))),
-                        move |on: &bool| {
-                            store.save_notification_preferences(
-                                *on,
-                                store.quiet_hours_enabled.get_untracked(),
-                                store.quiet_hours_vip_only.get_untracked(),
-                            );
-                        },
-                    ),
-                ))
-                .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
-                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
-                    ui_switch(
-                        move || store.quiet_hours_enabled.get(),
-                        move || Some(SharedString::from(t!("settings.quiet_hours_enabled"))),
-                        move |on: &bool| {
-                            store.save_notification_preferences(
-                                store.notifications_enabled.get_untracked(),
-                                *on,
-                                store.quiet_hours_vip_only.get_untracked(),
-                            );
-                        },
-                    ),
-                ))
-                .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.quiet_hours_schedule")),
-                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
-                    {
-                        let hour_label = |h: u8| -> String {
-                            let h = h % 24;
-                            let suffix = if h < 12 { "AM" } else { "PM" };
-                            let h12 = match h % 12 {
-                                0 => 12,
-                                v => v,
-                            };
-                            format!("{h12}:00 {suffix}")
-                        };
-                        let start_items: Vec<SelectItem> = (0u8..24)
-                            .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
-                            .collect();
-                        let end_items: Vec<SelectItem> = (0u8..24)
-                            .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
-                            .collect();
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                view().w(px(116.0)).child(
-                                    ui_select(
-                                        start_items,
-                                        move || {
-                                            Some(SharedString::from(
-                                                store.quiet_hours_start_hour.get().to_string(),
-                                            ))
-                                        },
-                                        move || {
-                                            SharedString::from(hour_label(
-                                                store.quiet_hours_start_hour.get(),
-                                            ))
-                                        },
-                                        move || {
-                                            Some(SharedString::from(t!(
-                                                "settings.quiet_hours_start"
-                                            )))
-                                        },
-                                        move |next: &Option<SharedString>| {
-                                            if let Some(id) = next
-                                                && let Ok(h) = id.as_ref().parse::<u8>()
-                                            {
-                                                store.save_quiet_hours_schedule(
-                                                    h,
-                                                    store.quiet_hours_end_hour.get_untracked(),
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .w_full(),
-                                ),
-                            )
-                            .child(ui_inline_arrow(14.0, move || theme().muted_foreground))
-                            .child(
-                                view().w(px(116.0)).child(
-                                    ui_select(
-                                        end_items,
-                                        move || {
-                                            Some(SharedString::from(
-                                                store.quiet_hours_end_hour.get().to_string(),
-                                            ))
-                                        },
-                                        move || {
-                                            SharedString::from(hour_label(
-                                                store.quiet_hours_end_hour.get(),
-                                            ))
-                                        },
-                                        move || {
-                                            Some(SharedString::from(t!("settings.quiet_hours_end")))
-                                        },
-                                        move |next: &Option<SharedString>| {
-                                            if let Some(id) = next
-                                                && let Ok(h) = id.as_ref().parse::<u8>()
-                                            {
-                                                store.save_quiet_hours_schedule(
-                                                    store.quiet_hours_start_hour.get_untracked(),
-                                                    h,
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .w_full(),
-                                ),
-                            )
-                    },
-                ))
-                .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.quiet_hours_vip_only")),
-                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
-                    ui_switch(
-                        move || store.quiet_hours_vip_only.get(),
-                        move || Some(SharedString::from(t!("settings.quiet_hours_vip_only"))),
-                        move |on: &bool| {
-                            store.save_notification_preferences(
-                                store.notifications_enabled.get_untracked(),
-                                store.quiet_hours_enabled.get_untracked(),
-                                *on,
-                            );
-                        },
-                    ),
-                ))
-                .child(ui_separator())
-                .child(setting_row(
-                    move || SharedString::from(t!("settings.close_to_tray")),
-                    move || SharedString::from(t!("settings.close_to_tray_desc")),
-                    ui_switch(
-                        move || store.close_to_tray.get(),
-                        move || Some(SharedString::from(t!("settings.close_to_tray"))),
-                        move |on: &bool| store.set_close_to_tray(*on),
-                    )
-                    .test_id("settings-close-to-tray-switch"),
-                )),
-        )
-        .child(
-            ui_card()
-                .child(
                     text(move || t!("settings.recovery_key_title"))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2633,6 +2518,205 @@ fn intelligence_tab(_store: AppStore) -> View {
                 Some(UiIcon::ShieldCheck),
             ),
         )))
+}
+
+fn notifications_tab(store: AppStore) -> View {
+    let hour_label = |h: u8| -> String {
+        let h = h % 24;
+        let suffix = if h < 12 { "AM" } else { "PM" };
+        let h12 = match h % 12 {
+            0 => 12,
+            v => v,
+        };
+        format!("{h12}:00 {suffix}")
+    };
+    let start_items: Vec<SelectItem> = (0u8..24)
+        .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
+        .collect();
+    let end_items: Vec<SelectItem> = (0u8..24)
+        .map(|h| SelectItem::new(h.to_string(), hour_label(h)))
+        .collect();
+
+    view()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(ui_section_header(move || {
+                    SharedString::from(t!("settings.notifications_tab"))
+                }))
+                .child(dynamic(move || {
+                    if store.notifications_enabled.get() {
+                        ui_badge(
+                            move || SharedString::from(t!("settings.notifications_status_on")),
+                            BadgeTone::Success,
+                            Some(UiIcon::Bell),
+                        )
+                        .into_element()
+                    } else {
+                        ui_badge(
+                            move || SharedString::from(t!("settings.notifications_status_off")),
+                            BadgeTone::Neutral,
+                            Some(UiIcon::BellOff),
+                        )
+                        .into_element()
+                    }
+                })),
+        )
+        .child(
+            ui_card()
+                .child(
+                    text(move || t!("settings.notifications_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.notifications_enabled")),
+                    move || SharedString::from(t!("settings.notifications_enabled_desc")),
+                    ui_switch(
+                        move || store.notifications_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.notifications_enabled"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                *on,
+                                store.quiet_hours_enabled.get_untracked(),
+                                store.quiet_hours_vip_only.get_untracked(),
+                            );
+                        },
+                    )
+                    .test_id("settings-notifications-enabled-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
+                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
+                    ui_switch(
+                        move || store.quiet_hours_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.quiet_hours_enabled"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                store.notifications_enabled.get_untracked(),
+                                *on,
+                                store.quiet_hours_vip_only.get_untracked(),
+                            );
+                        },
+                    )
+                    .test_id("settings-quiet-hours-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_schedule")),
+                    move || SharedString::from(t!("settings.quiet_hours_schedule_desc")),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            view().w(px(116.0)).child(
+                                ui_select(
+                                    start_items,
+                                    move || {
+                                        Some(SharedString::from(
+                                            store.quiet_hours_start_hour.get().to_string(),
+                                        ))
+                                    },
+                                    move || {
+                                        SharedString::from(hour_label(
+                                            store.quiet_hours_start_hour.get(),
+                                        ))
+                                    },
+                                    move || {
+                                        Some(SharedString::from(t!("settings.quiet_hours_start")))
+                                    },
+                                    move |next: &Option<SharedString>| {
+                                        if let Some(id) = next
+                                            && let Ok(h) = id.as_ref().parse::<u8>()
+                                        {
+                                            store.save_quiet_hours_schedule(
+                                                h,
+                                                store.quiet_hours_end_hour.get_untracked(),
+                                            );
+                                        }
+                                    },
+                                )
+                                .w_full(),
+                            ),
+                        )
+                        .child(ui_inline_arrow(14.0, move || theme().muted_foreground))
+                        .child(
+                            view().w(px(116.0)).child(
+                                ui_select(
+                                    end_items,
+                                    move || {
+                                        Some(SharedString::from(
+                                            store.quiet_hours_end_hour.get().to_string(),
+                                        ))
+                                    },
+                                    move || {
+                                        SharedString::from(hour_label(
+                                            store.quiet_hours_end_hour.get(),
+                                        ))
+                                    },
+                                    move || {
+                                        Some(SharedString::from(t!("settings.quiet_hours_end")))
+                                    },
+                                    move |next: &Option<SharedString>| {
+                                        if let Some(id) = next
+                                            && let Ok(h) = id.as_ref().parse::<u8>()
+                                        {
+                                            store.save_quiet_hours_schedule(
+                                                store.quiet_hours_start_hour.get_untracked(),
+                                                h,
+                                            );
+                                        }
+                                    },
+                                )
+                                .w_full(),
+                            ),
+                        ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.quiet_hours_vip_only")),
+                    move || SharedString::from(t!("settings.quiet_hours_enabled")),
+                    ui_switch(
+                        move || store.quiet_hours_vip_only.get(),
+                        move || Some(SharedString::from(t!("settings.quiet_hours_vip_only"))),
+                        move |on: &bool| {
+                            store.save_notification_preferences(
+                                store.notifications_enabled.get_untracked(),
+                                store.quiet_hours_enabled.get_untracked(),
+                                *on,
+                            );
+                        },
+                    ),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.close_to_tray")),
+                    move || SharedString::from(t!("settings.close_to_tray_desc")),
+                    ui_switch(
+                        move || store.close_to_tray.get(),
+                        move || Some(SharedString::from(t!("settings.close_to_tray"))),
+                        move |on: &bool| store.set_close_to_tray(*on),
+                    )
+                    .test_id("settings-close-to-tray-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.studio_cues")),
+                    move || SharedString::from(t!("settings.studio_cues_hint")),
+                    ui_switch(
+                        move || store.cues.enabled.get(),
+                        move || Some(SharedString::from(t!("settings.studio_cues"))),
+                        move |on: &bool| store.set_cues_enabled(*on),
+                    ),
+                )),
+        )
 }
 
 fn feedback_tab(store: AppStore) -> View {

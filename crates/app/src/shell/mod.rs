@@ -994,6 +994,42 @@ fn appearance_toggle_button(store: AppStore) -> impl IntoElement {
         ))
 }
 
+fn notifications_toggle_button(store: AppStore) -> impl IntoElement {
+    let tip_text = move || {
+        SharedString::from(if store.notifications_enabled.get() {
+            t!("nav.notifications_on_tip")
+        } else {
+            t!("nav.notifications_off_tip")
+        })
+    };
+
+    nsh_ui::button()
+        .test_id("titlebar-notifications-btn")
+        .variant(nsh_ui::ButtonVariant::Ghost)
+        .size(ControlSize::Md.to_nsh_ui())
+        .icon_only(true)
+        .accessibility_label(move || Some(tip_text()))
+        .tooltip(ui_tooltip(tip_text))
+        .on_press(move |_: &nsh_ui::PressEvent| store.toggle_notifications())
+        .child(dynamic_icon(
+            move || {
+                if store.notifications_enabled.get() {
+                    UiIcon::Bell
+                } else {
+                    UiIcon::BellOff
+                }
+            },
+            22.0,
+            move || {
+                if store.notifications_enabled.get() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            },
+        ))
+}
+
 fn custom_title_bar(store: AppStore) -> impl IntoElement {
     let insets = move || desktop_title_bar_insets();
 
@@ -1023,7 +1059,8 @@ fn custom_title_bar(store: AppStore) -> impl IntoElement {
                     move || !store.focus_mode.get(),
                     move || sidebar_toggle_button(store),
                 ))
-                .child(appearance_toggle_button(store)),
+                .child(appearance_toggle_button(store))
+                .child(notifications_toggle_button(store)),
         )
         .child(
             view()

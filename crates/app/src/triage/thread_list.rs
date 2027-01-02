@@ -82,6 +82,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.is_pinned)));
             let is_important =
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)));
+            let is_any_selected = computed(move || is_selected.get() || is_multi.get());
 
             let select_this_row = move || {
                 if let Some(item) = row.get_untracked() {
@@ -110,8 +111,18 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .border_s(px(3.0))
                         .border_s_color(move || theme().primary)
                 })
-                .style_when(is_selected, |s| s.bg(move || theme().accent))
-                .style_when(is_multi, |s| s.bg(move || theme().primary.opacity(0.14)))
+                .style_when(is_selected, |s| {
+                    s.bg(move || theme().primary.opacity(0.14))
+                        .border_s(px(3.0))
+                        .border_s_color(move || theme().primary)
+                        .border_b_color(move || theme().primary.opacity(0.28))
+                })
+                .style_when(is_multi, |s| {
+                    s.bg(move || theme().primary.opacity(0.22))
+                        .border_s(px(3.5))
+                        .border_s_color(move || theme().primary)
+                        .border_b_color(move || theme().primary.opacity(0.45))
+                })
                 .on_mouse_enter(move |_: &MouseEvent| {
                     if let Some(item) = row.get_untracked() {
                         hovered_thread_id.set(Some(item.thread_id));
@@ -222,6 +233,26 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                             )
                                             .into_element()
                                         }))
+                                        // Top-right multi-select checkmark badge over avatar.
+                                        .child(when(is_multi, move || {
+                                            view()
+                                                .test_id("row-multi-selected-badge")
+                                                .absolute()
+                                                .top(px(-3.0))
+                                                .end(px(-3.0))
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded_full()
+                                                .bg(move || theme().primary)
+                                                .border(px(1.5))
+                                                .border_color(move || theme().card)
+                                                .items_center()
+                                                .justify_center()
+                                                .accessibility_elements_hidden(true)
+                                                .child(icon(UiIcon::Check, 10.0, move || {
+                                                    theme().primary_foreground
+                                                }))
+                                        }))
                                         // Top-left unread dot inset cleanly over the sender avatar.
                                         .child(when(is_unread, move || {
                                             view()
@@ -233,13 +264,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                                 .rounded_full()
                                                 .bg(move || theme().primary)
                                                 .border(px(2.0))
-                                                .border_color(move || {
-                                                    if is_selected.get() {
-                                                        theme().accent
-                                                    } else {
-                                                        theme().card
-                                                    }
-                                                })
+                                                .border_color(move || theme().card)
                                                 .accessibility_elements_hidden(true)
                                         }))
                                         // Bottom-right receiving-account provider badge (Unified
@@ -265,20 +290,8 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                                     .rounded(px(5.2))
                                                     .border_curve(BorderCurve::Continuous)
                                                     .border(px(1.3))
-                                                    .border_color(move || {
-                                                        if is_selected.get() {
-                                                            theme().accent
-                                                        } else {
-                                                            theme().card
-                                                        }
-                                                    })
-                                                    .bg(move || {
-                                                        if is_selected.get() {
-                                                            theme().accent
-                                                        } else {
-                                                            theme().card
-                                                        }
-                                                    })
+                                                    .border_color(move || theme().card)
+                                                    .bg(move || theme().card)
                                                     .items_center()
                                                     .justify_center()
                                                     .tooltip(ui_tooltip(move || {
@@ -325,7 +338,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                         .gap(px(2.0))
                                         .child(thread_row_line1(
                                             row,
-                                            is_selected,
+                                            is_any_selected,
                                             is_unread,
                                             is_compact,
                                             show_quick_actions,
@@ -346,9 +359,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                                 s.font_weight(FontWeight::BOLD)
                                             })
                                             .text_color(move || {
-                                                if is_selected.get() {
-                                                    theme().accent_foreground
-                                                } else if is_unread.get() {
+                                                if is_any_selected.get() || is_unread.get() {
                                                     theme().foreground
                                                 } else {
                                                     theme().foreground.opacity(0.84)
@@ -379,13 +390,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .px_1()
                         .py_0p5()
                         .rounded(px(6.0))
-                        .bg(move || {
-                            if is_selected.get() {
-                                theme().accent
-                            } else {
-                                theme().card
-                            }
-                        })
+                        .bg(move || theme().card)
                         .border_1()
                         .border_color(move || theme().border.opacity(0.75))
                         .child(
@@ -814,9 +819,7 @@ fn thread_row_line1(
                     .font_weight(FontWeight::NORMAL)
                     .style_when(is_unread, |s| s.font_weight(FontWeight::BOLD))
                     .text_color(move || {
-                        if is_selected.get() {
-                            theme().accent_foreground
-                        } else if is_unread.get() {
+                        if is_selected.get() || is_unread.get() {
                             theme().foreground
                         } else {
                             theme().foreground.opacity(0.80)

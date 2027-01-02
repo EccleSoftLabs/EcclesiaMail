@@ -13,7 +13,10 @@ use ecclesiamail_core::{
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::{FadingEdge, ScrollbarSetting};
-use nsh_ui::theme::{semantic::RADIUS_MD, theme as nsh_ui_theme};
+use nsh_ui::{
+    Size as NshSize,
+    theme::{semantic::RADIUS_MD, theme as nsh_ui_theme},
+};
 
 use crate::find_in_message::DestructivePurgeTarget;
 use crate::state::{AppStore, MailFilterScope, OutboxStatus, ReadingPaneLayout, WorkspaceSection};
@@ -22,8 +25,8 @@ use crate::triage::thread_list::thread_list_view;
 use crate::ui::{
     BadgeTone, ButtonVariant, ControlSize, DialogPlacement, UiIcon, dialog_body, dialog_card,
     dialog_close_button, dialog_header, dismissible_dialog, icon, ui_badge, ui_badge_reactive,
-    ui_button, ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized, ui_input, ui_menu,
-    ui_menu_item, ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_tooltip,
+    ui_button, ui_button_icon_sized, ui_card, ui_empty_state, ui_icon_button, ui_icon_button_sized,
+    ui_input, ui_menu, ui_menu_item, ui_menu_separator, ui_separator, ui_tab, ui_tabs, ui_tooltip,
 };
 
 /// Renders the persistent Outbox list when `MailboxRole::Outbox` or `MailFilterScope::Scheduled`
@@ -199,9 +202,9 @@ const STREAMS: [(StreamCategory, &str); 6] = [
     (StreamCategory::Team, "stream.team"),
 ];
 
-/// Renders the middle triage pane containing the encrypted search box, fast filter chips, Stream
-/// Tabs strip with overflow menu, contextual bulk action bar, compact triage action toolbar, and
-/// 120Hz virtualized thread list.
+/// Renders the middle triage pane containing the encrypted search box, Stream Tabs strip with
+/// overflow menu, merged compact filter + count + action toolbar row, conditional recent-search
+/// chips and contextual bulk action bar, and 120Hz virtualized thread list.
 pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> impl IntoElement {
     let initial_mount = stored(true);
     effect(move || {
@@ -268,7 +271,14 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                 .min_w(px(0.0))
                 .child(search_bar_row(store, search_ref))
                 .child(stream_tabs_bar(store))
-                .child(filter_chips_strip(store))
+                .child(triage_toolbar_row(store))
+                .child(when(
+                    move || {
+                        store.search_query.with(String::is_empty)
+                            && !store.recent_searches.with(Vec::is_empty)
+                    },
+                    move || recent_searches_strip(store),
+                ))
                 .child(when(
                     move || store.compiled_nl_query.with(Option::is_some),
                     move || {
@@ -285,8 +295,7 @@ pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -
                 .child(when(
                     move || !store.multi_selected.with(|s| s.is_empty()),
                     move || bulk_selection_bar(store),
-                ))
-                .child(triage_toolbar_row(store)),
+                )),
         )
         .child(ui_separator())
         .child(dynamic(move || {
@@ -415,90 +424,28 @@ fn search_bar_row(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> i
         ))
 }
 
-fn filter_chips_strip(store: AppStore) -> impl IntoElement {
+fn recent_searches_strip(store: AppStore) -> impl IntoElement {
     view()
+        .w_full()
+        .max_w(relative(1.0))
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .min_w(px(0.0))
-        .child(
-            when(
-                move || store.search_filter_unread.get(),
-                move || {
-                    ui_button(
-                        move || SharedString::from(t!("triage.filter_unread")),
-                        ButtonVariant::Primary,
-                        ControlSize::Md,
-                        Some(UiIcon::Check),
-                        move || store.search_filter_unread.set(false),
-                    )
-                    .test_id("filter-unread-chip")
-                },
-            )
-            .otherwise(move || {
+        .child(each(
+            store.recent_searches,
+            |q| q.to_string(),
+            move |q_sig, _| {
                 ui_button(
-                    move || SharedString::from(t!("triage.filter_unread")),
-                    ButtonVariant::Outline,
-                    ControlSize::Md,
-                    Some(UiIcon::Mail),
-                    move || store.search_filter_unread.set(true),
+                    move || q_sig.get(),
+                    ButtonVariant::Ghost,
+                    ControlSize::Sm,
+                    Some(UiIcon::Clock),
+                    move || {
+                        store.search_query.set(q_sig.get_untracked().to_string());
+                    },
                 )
-                .test_id("filter-unread-chip")
-            }),
-        )
-        .child(
-            when(
-                move || store.search_filter_has_attachment.get(),
-                move || {
-                    ui_button(
-                        move || SharedString::from(t!("triage.filter_attachments")),
-                        ButtonVariant::Primary,
-                        ControlSize::Md,
-                        Some(UiIcon::Check),
-                        move || store.search_filter_has_attachment.set(false),
-                    )
-                    .test_id("filter-attachments-chip")
-                },
-            )
-            .otherwise(move || {
-                ui_button(
-                    move || SharedString::from(t!("triage.filter_attachments")),
-                    ButtonVariant::Outline,
-                    ControlSize::Md,
-                    Some(UiIcon::Paperclip),
-                    move || store.search_filter_has_attachment.set(true),
-                )
-                .test_id("filter-attachments-chip")
-            }),
-        )
-        .child(when(
-            move || {
-                store.search_query.with(String::is_empty)
-                    && !store.recent_searches.with(Vec::is_empty)
-            },
-            move || {
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .min_w(px(0.0))
-                    .child(each(
-                        store.recent_searches,
-                        |q| q.to_string(),
-                        move |q_sig, _| {
-                            ui_button(
-                                move || q_sig.get(),
-                                ButtonVariant::Ghost,
-                                ControlSize::Sm,
-                                Some(UiIcon::Clock),
-                                move || {
-                                    store.search_query.set(q_sig.get_untracked().to_string());
-                                },
-                            )
-                        },
-                    ))
             },
         ))
 }
@@ -615,6 +562,7 @@ fn stream_tabs_bar(store: AppStore) -> impl IntoElement {
 
 fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
     view()
+        .w_full()
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -622,29 +570,102 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
         .gap_1p5()
         .min_w(px(0.0))
         .child(
-            text(move || {
-                let count = store.threads.with(Vec::len);
-                if count == 1 {
-                    t!("triage.threads_count_one")
-                } else {
-                    t!("triage.threads_count", count = count.to_string())
-                }
-            })
-            .text_xs()
-            .tabular_nums()
-            .text_color(move || theme().muted_foreground),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .child(
+                    when(
+                        move || store.search_filter_unread.get(),
+                        move || {
+                            ui_button_icon_sized(
+                                move || SharedString::from(t!("triage.filter_unread")),
+                                ButtonVariant::Primary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Check),
+                                13.0,
+                                move || store.search_filter_unread.set(false),
+                            )
+                            .size(NshSize::Xs)
+                            .px(px(6.0))
+                            .test_id("filter-unread-chip")
+                        },
+                    )
+                    .otherwise(move || {
+                        ui_button_icon_sized(
+                            move || SharedString::from(t!("triage.filter_unread")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::Mail),
+                            13.0,
+                            move || store.search_filter_unread.set(true),
+                        )
+                        .size(NshSize::Xs)
+                        .px(px(6.0))
+                        .test_id("filter-unread-chip")
+                    }),
+                )
+                .child(
+                    when(
+                        move || store.search_filter_has_attachment.get(),
+                        move || {
+                            ui_button_icon_sized(
+                                move || SharedString::from(t!("triage.filter_attachments")),
+                                ButtonVariant::Primary,
+                                ControlSize::Sm,
+                                Some(UiIcon::Check),
+                                13.0,
+                                move || store.search_filter_has_attachment.set(false),
+                            )
+                            .size(NshSize::Xs)
+                            .px(px(6.0))
+                            .test_id("filter-attachments-chip")
+                        },
+                    )
+                    .otherwise(move || {
+                        ui_button_icon_sized(
+                            move || SharedString::from(t!("triage.filter_attachments")),
+                            ButtonVariant::Outline,
+                            ControlSize::Sm,
+                            Some(UiIcon::Paperclip),
+                            13.0,
+                            move || store.search_filter_has_attachment.set(true),
+                        )
+                        .size(NshSize::Xs)
+                        .px(px(6.0))
+                        .test_id("filter-attachments-chip")
+                    }),
+                )
+                .child(
+                    text(move || {
+                        let count = store.threads.with(Vec::len);
+                        if count == 1 {
+                            t!("triage.threads_count_one")
+                        } else {
+                            t!("triage.threads_count", count = count.to_string())
+                        }
+                    })
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap_0p5()
+                .gap(px(0.0))
                 .min_w(px(0.0))
+                .max_w(relative(1.0))
                 .child(
                     ui_icon_button_sized(
                         UiIcon::CheckSquare,
-                        21.0,
+                        17.0,
                         move || {
                             Some(SharedString::from(t!(
                                 "triage.selected_count",
@@ -655,12 +676,13 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                         move || !store.multi_selected.with(|s| s.is_empty()),
                         move || store.toggle_multi_select_current(),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-select-btn"),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Pin,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("command.pin"))),
                         ControlSize::Sm,
                         move || {
@@ -670,39 +692,43 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                         },
                         move || execute_command(store, CommandAction::TogglePin),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-pin-btn"),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Archive,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("command.archive"))),
                         ControlSize::Sm,
                         || false,
                         move || execute_command(store, CommandAction::Archive),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-archive-btn"),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Clock,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("triage.snooze"))),
                         ControlSize::Sm,
                         move || store.snooze_picker_open.get(),
                         move || execute_command(store, CommandAction::Snooze),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-snooze-btn"),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Folder,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("triage.move_to"))),
                         ControlSize::Sm,
                         move || store.move_to_open.get(),
                         move || execute_command(store, CommandAction::MoveToFolder),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-move-btn"),
                 )
                 .child(
@@ -716,41 +742,45 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                                 Some(UiIcon::ShieldCheck),
                                 move || store.mark_not_spam_selected(),
                             )
+                            .size(NshSize::Xs)
                             .test_id("toolbar-not-spam-btn")
                         },
                     )
                     .otherwise(move || {
                         ui_icon_button_sized(
                             UiIcon::AlertOctagon,
-                            21.0,
+                            17.0,
                             move || Some(SharedString::from(t!("triage.report_spam"))),
                             ControlSize::Sm,
                             || false,
                             move || execute_command(store, CommandAction::ReportSpam),
                         )
+                        .size(NshSize::Xs)
                         .test_id("toolbar-spam-btn")
                     }),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Trash,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("command.delete"))),
                         ControlSize::Sm,
                         || false,
                         move || execute_command(store, CommandAction::Trash),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-trash-btn"),
                 )
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Undo,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("command.undo"))),
                         ControlSize::Sm,
                         || false,
                         move || execute_command(store, CommandAction::Undo),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-undo-btn"),
                 )
                 .child(when(
@@ -782,18 +812,20 @@ fn triage_toolbar_row(store: AppStore) -> impl IntoElement {
                                 }
                             },
                         )
+                        .size(NshSize::Xs)
                         .test_id("toolbar-empty-folder-btn")
                     },
                 ))
                 .child(
                     ui_icon_button_sized(
                         UiIcon::Refresh,
-                        21.0,
+                        17.0,
                         move || Some(SharedString::from(t!("command.check_mail"))),
                         ControlSize::Sm,
                         || false,
                         move || execute_command(store, CommandAction::CheckMail),
                     )
+                    .size(NshSize::Xs)
                     .test_id("toolbar-sync-btn"),
                 ),
         )
@@ -822,6 +854,7 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
                     count = store.multi_selected.with(|s| s.len()).to_string()
                 )
             })
+            .whitespace_nowrap()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .tabular_nums()
@@ -834,34 +867,45 @@ fn bulk_selection_bar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .flex_shrink(1.0)
                 .child(
-                    ui_button(
+                    ui_button_icon_sized(
                         move || SharedString::from(t!("triage.bulk_archive")),
                         ButtonVariant::Secondary,
-                        ControlSize::Md,
+                        ControlSize::Sm,
                         Some(UiIcon::Archive),
+                        14.0,
                         move || store.move_selected_thread(MailboxRole::Archive),
                     )
+                    .px_2()
+                    .text_xs()
                     .test_id("bulk-archive-btn"),
                 )
                 .child(
-                    ui_button(
+                    ui_button_icon_sized(
                         move || SharedString::from(t!("triage.bulk_read")),
                         ButtonVariant::Outline,
-                        ControlSize::Md,
+                        ControlSize::Sm,
                         Some(UiIcon::MailOpen),
+                        14.0,
                         move || store.toggle_read_selected(),
                     )
+                    .px_2()
+                    .text_xs()
                     .test_id("bulk-read-btn"),
                 )
                 .child(
-                    ui_button(
+                    ui_button_icon_sized(
                         move || SharedString::from(t!("triage.bulk_trash")),
                         ButtonVariant::Danger,
-                        ControlSize::Md,
+                        ControlSize::Sm,
                         Some(UiIcon::Trash),
+                        14.0,
                         move || store.move_selected_thread(MailboxRole::Trash),
                     )
+                    .px_2()
+                    .text_xs()
                     .test_id("bulk-trash-btn"),
                 )
                 .child(ui_icon_button(

@@ -1769,11 +1769,17 @@ fn resolve_border(
         let mut width = 0.0_f32;
         let mut color = None;
         for token in border.split_whitespace() {
+            if token.eq_ignore_ascii_case("none") || token.eq_ignore_ascii_case("hidden") {
+                return (0.0, None);
+            }
             if let Some(px) = parse_css_px_dimension(token) {
                 width = px as f32;
             } else if let Some(c) = parse_css_color(token) {
                 color = Some(ctx.resolve_color(c, ColorRole::Border, bg));
             }
+        }
+        if color.is_some_and(Srgb::is_transparent) {
+            return (0.0, None);
         }
         return (width, color);
     }

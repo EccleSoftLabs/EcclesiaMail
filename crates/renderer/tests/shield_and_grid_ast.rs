@@ -1458,3 +1458,69 @@ fn oklab_hex_color_and_svg_doctype_handle_multibyte_utf8_without_panicking() {
         "external SYSTEM DTD following non-ASCII characters in DOCTYPE must still be blocked"
     );
 }
+
+#[test]
+fn resolve_border_treats_none_hidden_and_transparent_as_zero_width() {
+    let html = r##"
+    <html>
+    <body>
+      <table style="border: 1px none #ccc;">
+        <tr>
+          <td style="border: 2px hidden #111111;">None and hidden borders</td>
+          <td style="border: 1px solid transparent;">Transparent border</td>
+          <td style="border: 1px solid #2563eb;">Visible border</td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    "##;
+
+    for surface_mode in [SurfaceMode::Light, SurfaceMode::Dark] {
+        let doc = compile_html_to_nsh_tree(
+            html,
+            &CompileOptions {
+                surface_mode,
+                ..CompileOptions::default()
+            },
+        );
+        let grid = doc
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                NshEmailNode::Grid { style, cells, .. } => Some((style, cells)),
+                _ => None,
+            })
+            .expect("expected compiled Grid node");
+
+        assert!(
+            grid.0.border_width_px.abs() < f32::EPSILON,
+            "border: 1px none #ccc must resolve to 0px width ({surface_mode:?})"
+        );
+        assert!(grid.0.border_color.is_none());
+
+        assert_eq!(grid.1.len(), 3);
+        assert!(
+            grid.1[0].style.border_width_px.abs() < f32::EPSILON,
+            "border: 2px hidden must resolve to 0px width ({surface_mode:?})"
+        );
+        assert!(grid.1[0].style.border_color.is_none());
+
+        assert!(
+            grid.1[1].style.border_width_px.abs() < f32::EPSILON,
+            "border: 1px solid transparent must resolve to 0px width ({surface_mode:?})"
+        );
+        assert!(grid.1[1].style.border_color.is_none());
+
+        assert!(
+            (grid.1[2].style.border_width_px - 1.0).abs() < f32::EPSILON,
+            "opaque solid border must retain 1px width ({surface_mode:?})"
+        );
+        assert!(
+            grid.1[2]
+                .style
+                .border_color
+                .is_some_and(|c| !c.is_transparent()),
+            "opaque solid border must retain non-transparent color ({surface_mode:?})"
+        );
+    }
+}

@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
-    AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides, AppIconStyle,
-    FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor, SidebarLabel,
-    UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AdvancedThemeOverrides,
+    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor,
+    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -204,6 +205,8 @@ pub struct AppSettings {
     pub accounts_badge_format: AccountsBadgeFormat,
     /// Hover card style for sidebar account tiles (`TopCallout` default, `FloatingGlass` / `RichSplit` optional).
     pub accounts_hover_style: AccountsHoverCardStyle,
+    /// Vertical placement of the sidebar Accounts grid (`Bottom` default, `Top` right above Inbox optional).
+    pub accounts_sidebar_position: AccountsSidebarPosition,
     /// Whether changing the application icon also refreshes Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: bool,
     /// Whether the user dismissed the compact keyboard shortcuts coach tip in the triage list.
@@ -308,6 +311,7 @@ impl Default for AppSettings {
             accounts_grid_col_gap: 8.0,
             accounts_badge_format: AccountsBadgeFormat::CompactK,
             accounts_hover_style: AccountsHoverCardStyle::TopCallout,
+            accounts_sidebar_position: AccountsSidebarPosition::Bottom,
             sync_shell_icon_shortcuts: true,
             tip_dismissed: false,
             auto_check_updates: true,
@@ -940,6 +944,7 @@ mod tests {
             accounts_grid_col_gap: 10.5,
             accounts_badge_format: AccountsBadgeFormat::Cap99Plus,
             accounts_hover_style: AccountsHoverCardStyle::RichSplit,
+            accounts_sidebar_position: AccountsSidebarPosition::Top,
             sync_shell_icon_shortcuts: false,
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
@@ -987,6 +992,10 @@ mod tests {
         assert_eq!(
             loaded.accounts_hover_style,
             AccountsHoverCardStyle::RichSplit
+        );
+        assert_eq!(
+            loaded.accounts_sidebar_position,
+            AccountsSidebarPosition::Top
         );
         assert_eq!(loaded.list_density, "compact");
         assert!(loaded.focus_mode);

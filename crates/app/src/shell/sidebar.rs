@@ -4,8 +4,8 @@
 //! and `Workspace` sections.
 
 use ecclesiamail_core::{
-    AccountId, AccountsHoverCardStyle, FolderSortOrder, MailboxRole, ProviderBrand, ProviderKind,
-    SidebarColor,
+    AccountId, AccountsHoverCardStyle, AccountsSidebarPosition, FolderSortOrder, MailboxRole,
+    ProviderBrand, ProviderKind, SidebarColor,
 };
 use nsh_base::{HoverCardEvent, button, hover_card, theme};
 use nsh_core::element::StyleRefinement;
@@ -1471,6 +1471,18 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
                 .px_2()
                 .py_2p5()
                 .gap(section_gap)
+                // Accounts Logo-Only Grid when configured to appear at the top above Inbox.
+                .child(when(
+                    move || {
+                        store.accounts_sidebar_position.get() == AccountsSidebarPosition::Top
+                    },
+                    move || {
+                        view()
+                            .gap(section_gap)
+                            .child(accounts_logo_grid_section(store, close_drawer_if_compact))
+                            .child(ui_separator())
+                    },
+                ))
                 // Primary top navigation + collapsible Less / More secondary group.
                 .child(
                     view()
@@ -1740,11 +1752,17 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
                         )),
                 )
                 .child(ui_separator())
-                // Accounts Logo-Only Grid, Settings, and About footer controls.
+                // Accounts Logo-Only Grid (when placed at Bottom), Settings, and About footer controls.
                 .child(
                     view()
                         .gap(item_gap)
-                        .child(accounts_logo_grid_section(store, close_drawer_if_compact))
+                        .child(when(
+                            move || {
+                                store.accounts_sidebar_position.get()
+                                    == AccountsSidebarPosition::Bottom
+                            },
+                            move || accounts_logo_grid_section(store, close_drawer_if_compact),
+                        ))
                         .child(
                             ui_nav_row(
                                 UiIcon::Settings,
@@ -2126,6 +2144,21 @@ fn account_hover_popup_style(s: StyleRefinement) -> StyleRefinement {
     floating_popup_style(s).p(px(0.0)).overflow_hidden()
 }
 
+fn account_hover_placement(store: AppStore) -> Placement {
+    match store.accounts_hover_style.get() {
+        AccountsHoverCardStyle::TopCallout => {
+            if store.accounts_sidebar_position.get() == AccountsSidebarPosition::Top {
+                Placement::Bottom
+            } else {
+                Placement::Top
+            }
+        }
+        AccountsHoverCardStyle::FloatingGlass | AccountsHoverCardStyle::RichSplit => {
+            Placement::Right
+        }
+    }
+}
+
 fn account_unread_badge_pill(
     count_fn: impl Fn() -> usize + Copy + 'static,
     store: AppStore,
@@ -2349,12 +2382,7 @@ fn unified_inbox_logo_tile(
     hover_card()
         .open_delay(180.0)
         .close_delay(240.0)
-        .placement(move || match store.accounts_hover_style.get() {
-            AccountsHoverCardStyle::TopCallout => Placement::Top,
-            AccountsHoverCardStyle::FloatingGlass | AccountsHoverCardStyle::RichSplit => {
-                Placement::Right
-            }
-        })
+        .placement(move || account_hover_placement(store))
         .align(Align::Center)
         .offset(move || {
             px(
@@ -2721,12 +2749,7 @@ fn account_logo_tile(
         })
         .open_delay(180.0)
         .close_delay(240.0)
-        .placement(move || match store.accounts_hover_style.get() {
-            AccountsHoverCardStyle::TopCallout => Placement::Top,
-            AccountsHoverCardStyle::FloatingGlass | AccountsHoverCardStyle::RichSplit => {
-                Placement::Right
-            }
-        })
+        .placement(move || account_hover_placement(store))
         .align(Align::Center)
         .offset(move || {
             px(

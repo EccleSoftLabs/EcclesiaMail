@@ -24,13 +24,14 @@ use ecclesiamail_ai::{
 use ecclesiamail_cli::mbox_eml::{MboxMessage, export_mbox, import_eml, import_mbox};
 use ecclesiamail_cli::pst_import::parse_pst_messages;
 use ecclesiamail_core::{
-    AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AdvancedThemeOverrides,
-    AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine, BlobHash, CanonicalMessageId,
-    ComposedDraft, DraftAttachment, EmailAddress, FocusedTab, FolderSortOrder, GmailCategory,
-    InboxViewMode, InlineImagePart, LintError, MailboxId, MailboxLink, MailboxRecord, MailboxRole,
-    MessageFlags, MessageId, MessageRecord, MutationId, ProviderBrand, ProviderKind, Rule,
-    RuleAction, RuleCondition, RuleId, RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor,
-    SidebarLabel, StreamCategory, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
+    AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition,
+    AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine, BlobHash,
+    CanonicalMessageId, ComposedDraft, DraftAttachment, EmailAddress, FocusedTab, FolderSortOrder,
+    GmailCategory, InboxViewMode, InlineImagePart, LintError, MailboxId, MailboxLink,
+    MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId, ProviderBrand,
+    ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode, SenderDecision,
+    SidebarAlias, SidebarColor, SidebarLabel, StreamCategory, ThreadId, UiIconPack,
+    build_and_lint_rfc5322_with_inline,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -2248,6 +2249,8 @@ pub struct AppStore {
     pub accounts_badge_format: Signal<AccountsBadgeFormat>,
     /// Hover detail card style on sidebar account tiles (`TopCallout` default, `FloatingGlass` / `RichSplit` optional).
     pub accounts_hover_style: Signal<AccountsHoverCardStyle>,
+    /// Vertical placement of the sidebar Accounts grid (`Bottom` default, `Top` above Inbox optional).
+    pub accounts_sidebar_position: Signal<AccountsSidebarPosition>,
     /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: Signal<bool>,
     /// Current interface language.
@@ -2503,6 +2506,7 @@ impl AppStore {
         let initial_accounts_grid_col_gap = loaded_settings.accounts_grid_col_gap.clamp(2.0, 24.0);
         let initial_accounts_badge_format = loaded_settings.accounts_badge_format;
         let initial_accounts_hover_style = loaded_settings.accounts_hover_style;
+        let initial_accounts_sidebar_position = loaded_settings.accounts_sidebar_position;
 
         // Apply saved language, theme, font scale, and desktop scrollbar width BEFORE building
         // localized UI labels so Arabic / RTL persists cleanly across restarts.
@@ -2819,6 +2823,7 @@ impl AppStore {
             accounts_grid_col_gap: signal(initial_accounts_grid_col_gap),
             accounts_badge_format: signal(initial_accounts_badge_format),
             accounts_hover_style: signal(initial_accounts_hover_style),
+            accounts_sidebar_position: signal(initial_accounts_sidebar_position),
             sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
             language: signal(initial_lang),
             ui_zoom: signal(initial_zoom),
@@ -7842,6 +7847,13 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.accounts_hover_style = style);
     }
 
+    /// Moves the sidebar Accounts logo grid between the bottom of the sidebar (default) and the
+    /// top right above Inbox live, persisting to `settings.toml`.
+    pub fn set_accounts_sidebar_position(&self, position: AccountsSidebarPosition) {
+        self.accounts_sidebar_position.set(position);
+        self.update_and_persist_settings(|s| s.accounts_sidebar_position = position);
+    }
+
     /// Triggers an on-demand sync pass across every connected external account.
     pub fn sync_all_external_accounts(&self) {
         let ids: Vec<AccountId> = self.accounts.with_untracked(|accs| {
@@ -8764,6 +8776,7 @@ impl AppStore {
             };
 
             let mut pending_search_docs: Vec<IndexedEmailDoc> = Vec::with_capacity(fetched.len());
+            let mut notify_candidates: Vec<PendingDesktopAlert> = Vec::new();
 
             for item in fetched {
                 let raw = &item.raw_rfc5322;
@@ -8998,31 +9011,22 @@ impl AppStore {
                             m.remove(&tid_wake);
                         });
                     }
-                    // Notify on newly arrived unread inbox mail when desktop notifications are on.
+                    // Queue newly arrived unread inbox mail for coalesced desktop notifications
+                    // (prevents bulk/initial syncs from spamming dozens of OS notification popups).
                     if item.mailbox_role == MailboxRole::Inbox
                         && !msg.flags.contains(MessageFlags::SEEN)
-                        && self.notifications_enabled.get_untracked()
                     {
-                        let quiet = ecclesiamail_platform::notifications::QuietHours {
-                            enabled: self.quiet_hours_enabled.get_untracked(),
-                            start_hour: self.quiet_hours_start_hour.get_untracked().min(23),
-                            end_hour: self.quiet_hours_end_hour.get_untracked().min(23),
-                            vip_only: self.quiet_hours_vip_only.get_untracked(),
-                        };
-                        let payload = ecclesiamail_platform::notifications::NotificationPayload {
-                            title: msg
+                        notify_candidates.push(PendingDesktopAlert {
+                            sender: msg
                                 .from
                                 .display_name
                                 .clone()
                                 .unwrap_or_else(|| msg.from.address.clone()),
-                            body: msg.subject.clone(),
-                            thread_id: Some(msg.thread_id.as_str().to_owned()),
-                        };
-                        let hour = u8::try_from(Local::now().hour()).unwrap_or(12);
-                        let is_vip = msg.stream_category == StreamCategory::Vip;
-                        let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
-                            &payload, &quiet, hour, is_vip,
-                        );
+                            subject: msg.subject.clone(),
+                            thread_id: msg.thread_id.as_str().to_owned(),
+                            is_vip: msg.stream_category == StreamCategory::Vip,
+                            date_ms: msg.date_ms,
+                        });
                     }
                     imported += 1;
                 }
@@ -9032,6 +9036,58 @@ impl AppStore {
             }
             if imported > 0 {
                 b.flush_search_if_loaded();
+            }
+            if self.notifications_enabled.get_untracked() && !notify_candidates.is_empty() {
+                let quiet = ecclesiamail_platform::notifications::QuietHours {
+                    enabled: self.quiet_hours_enabled.get_untracked(),
+                    start_hour: self.quiet_hours_start_hour.get_untracked().min(23),
+                    end_hour: self.quiet_hours_end_hour.get_untracked().min(23),
+                    vip_only: self.quiet_hours_vip_only.get_untracked(),
+                };
+                let hour = u8::try_from(Local::now().hour()).unwrap_or(12);
+                let now_ms = Utc::now().timestamp_millis();
+                match plan_batch_desktop_notifications(&notify_candidates, now_ms) {
+                    BatchNotificationPlan::None => {}
+                    BatchNotificationPlan::Individual(alerts) => {
+                        for alert in alerts {
+                            let payload =
+                                ecclesiamail_platform::notifications::NotificationPayload {
+                                    title: alert.sender,
+                                    body: alert.subject,
+                                    thread_id: Some(alert.thread_id),
+                                };
+                            let _ =
+                                ecclesiamail_platform::notifications::dispatch_desktop_notification(
+                                    &payload,
+                                    &quiet,
+                                    hour,
+                                    alert.is_vip,
+                                );
+                        }
+                    }
+                    BatchNotificationPlan::Summary {
+                        count,
+                        latest_sender,
+                        latest_subject,
+                        any_vip,
+                    } => {
+                        let payload = ecclesiamail_platform::notifications::NotificationPayload {
+                            title: t!(
+                                "notifications.batch_summary_title",
+                                count = count.to_string()
+                            ),
+                            body: t!(
+                                "notifications.batch_summary_body",
+                                sender = latest_sender.as_str(),
+                                subject = latest_subject.as_str()
+                            ),
+                            thread_id: None,
+                        };
+                        let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
+                            &payload, &quiet, hour, any_vip,
+                        );
+                    }
+                }
             }
         });
         if imported > 0 {
@@ -11093,6 +11149,23 @@ impl AppStore {
         });
     }
 
+    /// Toggles desktop notifications on or off live, persists the setting, and displays a concise
+    /// confirmation toast.
+    pub fn toggle_notifications(&self) {
+        let next = !self.notifications_enabled.get_untracked();
+        self.save_notification_preferences(
+            next,
+            self.quiet_hours_enabled.get_untracked(),
+            self.quiet_hours_vip_only.get_untracked(),
+        );
+        let msg = if next {
+            t!("settings.notifications_toast_on")
+        } else {
+            t!("settings.notifications_toast_off")
+        };
+        self.toasts.push(msg, Duration::from_secs(3));
+    }
+
     /// Saves configurable quiet-hours start and end hours (`0..=23`) to `settings.toml`.
     pub fn save_quiet_hours_schedule(&self, start_hour: u8, end_hour: u8) {
         let start = start_hour.min(23);
@@ -12610,6 +12683,99 @@ pub fn compute_snooze_wake_timestamp_ms(label: &str) -> Option<i64> {
     Some((Utc::now() + chrono::Duration::hours(4)).timestamp_millis())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingDesktopAlert {
+    sender: String,
+    subject: String,
+    thread_id: String,
+    is_vip: bool,
+    date_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchNotificationPlan {
+    None,
+    Individual(Vec<PendingDesktopAlert>),
+    Summary {
+        count: usize,
+        latest_sender: String,
+        latest_subject: String,
+        any_vip: bool,
+    },
+}
+
+/// Coalesces unread inbox messages ingested during a sync batch so real-time arrivals (1..=3
+/// messages) deliver individual alerts, bursts of 4+ recent messages deliver one clean summary,
+/// and bulk historical backfills older than 24 hours do not flood the OS notification center.
+fn plan_batch_desktop_notifications(
+    candidates: &[PendingDesktopAlert],
+    now_ms: i64,
+) -> BatchNotificationPlan {
+    if candidates.is_empty() {
+        return BatchNotificationPlan::None;
+    }
+    const RECENT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+    let selected: Vec<PendingDesktopAlert> = if candidates.len() > 3 {
+        candidates
+            .iter()
+            .filter(|c| now_ms.saturating_sub(c.date_ms) <= RECENT_WINDOW_MS)
+            .cloned()
+            .collect()
+    } else {
+        candidates.to_vec()
+    };
+
+    if selected.is_empty() {
+        return BatchNotificationPlan::None;
+    }
+    if selected.len() <= 3 {
+        return BatchNotificationPlan::Individual(selected);
+    }
+
+    let latest = selected
+        .iter()
+        .max_by_key(|c| c.date_ms)
+        .unwrap_or(&selected[0]);
+    BatchNotificationPlan::Summary {
+        count: selected.len(),
+        latest_sender: latest.sender.clone(),
+        latest_subject: latest.subject.clone(),
+        any_vip: selected.iter().any(|c| c.is_vip),
+    }
+}
+
+fn month_label_key(month: u32) -> &'static str {
+    match month {
+        1 => "date.month_jan",
+        2 => "date.month_feb",
+        3 => "date.month_mar",
+        4 => "date.month_apr",
+        5 => "date.month_may",
+        6 => "date.month_jun",
+        7 => "date.month_jul",
+        8 => "date.month_aug",
+        9 => "date.month_sep",
+        10 => "date.month_oct",
+        11 => "date.month_nov",
+        _ => "date.month_dec",
+    }
+}
+
+fn format_calendar_date(dt: chrono::DateTime<Local>, now_local: chrono::DateTime<Local>) -> String {
+    let month = t!(month_label_key(dt.month()));
+    let day = dt.day().to_string();
+    if dt.year() != now_local.year() {
+        t!(
+            "date.month_day_year",
+            month = month,
+            day = day,
+            year = dt.year().to_string()
+        )
+    } else {
+        t!("date.month_day", month = month, day = day)
+    }
+}
+
 fn format_day_divider(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> String {
     let dt = Utc
         .timestamp_millis_opt(timestamp_ms)
@@ -12624,25 +12790,7 @@ fn format_day_divider(timestamp_ms: i64, now_local: chrono::DateTime<Local>) -> 
     } else if days_ago == 1 {
         t!("triage.date_yesterday")
     } else {
-        let month_key = match dt.month() {
-            1 => "date.month_jan",
-            2 => "date.month_feb",
-            3 => "date.month_mar",
-            4 => "date.month_apr",
-            5 => "date.month_may",
-            6 => "date.month_jun",
-            7 => "date.month_jul",
-            8 => "date.month_aug",
-            9 => "date.month_sep",
-            10 => "date.month_oct",
-            11 => "date.month_nov",
-            _ => "date.month_dec",
-        };
-        t!(
-            "date.month_day",
-            month = t!(month_key),
-            day = dt.day().to_string()
-        )
+        format_calendar_date(dt, now_local)
     }
 }
 
@@ -12686,28 +12834,7 @@ fn format_date_context(timestamp_ms: i64, now_local: chrono::DateTime<Local>) ->
     } else if (2..=6).contains(&days_ago) {
         (format!("{} {clock}", t!(weekday_key)), earlier_word)
     } else {
-        let month_key = match dt.month() {
-            1 => "date.month_jan",
-            2 => "date.month_feb",
-            3 => "date.month_mar",
-            4 => "date.month_apr",
-            5 => "date.month_may",
-            6 => "date.month_jun",
-            7 => "date.month_jul",
-            8 => "date.month_aug",
-            9 => "date.month_sep",
-            10 => "date.month_oct",
-            11 => "date.month_nov",
-            _ => "date.month_dec",
-        };
-        (
-            t!(
-                "date.month_day",
-                month = t!(month_key),
-                day = dt.day().to_string()
-            ),
-            earlier_word,
-        )
+        (format_calendar_date(dt, now_local), earlier_word)
     }
 }
 
@@ -12735,6 +12862,11 @@ fn format_date_context_with_labels(
         (yesterday_label.to_owned(), yesterday_label.to_owned())
     } else if (2..=6).contains(&days_ago) {
         (dt.format("%a").to_string(), earlier_label.to_owned())
+    } else if dt.year() != now_utc.year() {
+        (
+            dt.format("%b %-d, %Y").to_string(),
+            earlier_label.to_owned(),
+        )
     } else {
         (dt.format("%b %-d").to_string(), earlier_label.to_owned())
     }
@@ -12804,11 +12936,12 @@ pub fn use_store() -> Option<AppStore> {
 }
 
 /// Helper converting an `ecclesiamail_renderer::oklab::Srgb` color into an NSH `Hsla` value
-/// (used exclusively when rendering email-authored HTML data colors in Mode A).
+/// while preserving its alpha channel (used exclusively when rendering email-authored HTML data
+/// colors in Mode A so `transparent` / `rgba(..., 0)` never turns into opaque black).
 #[must_use]
 pub fn srgb_to_hsla(c: ecclesiamail_renderer::Srgb) -> Hsla {
     let hex = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-    Hsla::from(rgb(hex))
+    Hsla::from(rgb(hex)).opacity(f32::from(c.a) / 255.0)
 }
 
 /// Creates a standard `AdaptiveColor` from a resolved [`ecclesiamail_renderer::Srgb`] email color.
@@ -13512,6 +13645,121 @@ mod tests {
         assert_eq!(
             format_clock_time_with_meridiem(afternoon, "AM", "PM"),
             "4:42 PM"
+        );
+    }
+
+    #[test]
+    fn format_date_context_includes_year_for_prior_years() {
+        let now = Utc
+            .with_ymd_and_hms(2027, 5, 15, 14, 0, 0)
+            .single()
+            .expect("valid now");
+        let same_year = Utc
+            .with_ymd_and_hms(2027, 4, 3, 9, 0, 0)
+            .single()
+            .expect("valid same year");
+        let last_year = Utc
+            .with_ymd_and_hms(2026, 4, 3, 9, 0, 0)
+            .single()
+            .expect("valid last year");
+        let old_year = Utc
+            .with_ymd_and_hms(2024, 3, 29, 9, 0, 0)
+            .single()
+            .expect("valid old year");
+
+        let (same_lbl, _) = format_date_context_with_labels(
+            same_year.timestamp_millis(),
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        let (last_lbl, _) = format_date_context_with_labels(
+            last_year.timestamp_millis(),
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+        let (old_lbl, _) = format_date_context_with_labels(
+            old_year.timestamp_millis(),
+            now,
+            "Today",
+            "Yesterday",
+            "Earlier",
+        );
+
+        assert_eq!(same_lbl, "Apr 3");
+        assert_eq!(last_lbl, "Apr 3, 2026");
+        assert_eq!(old_lbl, "Mar 29, 2024");
+    }
+
+    #[test]
+    fn srgb_to_hsla_preserves_transparent_alpha() {
+        let transparent = srgb_to_hsla(ecclesiamail_renderer::Srgb::rgba(0, 0, 0, 0));
+        assert!(transparent.a.abs() < 0.001);
+
+        let opaque = srgb_to_hsla(ecclesiamail_renderer::Srgb::rgb(0, 113, 227));
+        assert!((opaque.a - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn batch_notification_planner_coalesces_bursts_and_suppresses_old_backfill() {
+        let now_ms = 1_800_000_000_000_i64;
+        let hour_ms = 3_600_000_i64;
+
+        let two_fresh = vec![
+            PendingDesktopAlert {
+                sender: "Alice".to_owned(),
+                subject: "Hello".to_owned(),
+                thread_id: "t1".to_owned(),
+                is_vip: false,
+                date_ms: now_ms - hour_ms,
+            },
+            PendingDesktopAlert {
+                sender: "Bob".to_owned(),
+                subject: "Update".to_owned(),
+                thread_id: "t2".to_owned(),
+                is_vip: true,
+                date_ms: now_ms - 2 * hour_ms,
+            },
+        ];
+        assert!(matches!(
+            plan_batch_desktop_notifications(&two_fresh, now_ms),
+            BatchNotificationPlan::Individual(ref list) if list.len() == 2
+        ));
+
+        let five_fresh: Vec<PendingDesktopAlert> = (0..5)
+            .map(|i| PendingDesktopAlert {
+                sender: format!("Sender {i}"),
+                subject: format!("Subject {i}"),
+                thread_id: format!("t-{i}"),
+                is_vip: i == 4,
+                date_ms: now_ms - (5 - i) * hour_ms,
+            })
+            .collect();
+        assert_eq!(
+            plan_batch_desktop_notifications(&five_fresh, now_ms),
+            BatchNotificationPlan::Summary {
+                count: 5,
+                latest_sender: "Sender 4".to_owned(),
+                latest_subject: "Subject 4".to_owned(),
+                any_vip: true,
+            }
+        );
+
+        let ten_ancient: Vec<PendingDesktopAlert> = (0..10)
+            .map(|i| PendingDesktopAlert {
+                sender: format!("Old {i}"),
+                subject: format!("Archive {i}"),
+                thread_id: format!("old-{i}"),
+                is_vip: false,
+                date_ms: now_ms - (48 + i) * hour_ms,
+            })
+            .collect();
+        assert_eq!(
+            plan_batch_desktop_notifications(&ten_ancient, now_ms),
+            BatchNotificationPlan::None
         );
     }
 }

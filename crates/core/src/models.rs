@@ -1760,6 +1760,49 @@ impl AccountsHoverCardStyle {
     }
 }
 
+/// Vertical placement of the logo-only Accounts grid inside the left navigation sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountsSidebarPosition {
+    /// Default: placed near the bottom of the left sidebar above Settings and About.
+    #[default]
+    Bottom,
+    /// Placed at the top of the left sidebar, directly above Inbox.
+    Top,
+}
+
+impl AccountsSidebarPosition {
+    /// All selectable sidebar placements in Settings display order.
+    pub const ALL: [Self; 2] = [Self::Bottom, Self::Top];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+        }
+    }
+
+    /// Parses a persisted sidebar placement identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "top" => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Bottom => "settings.accounts_position_bottom",
+            Self::Top => "settings.accounts_position_top",
+        }
+    }
+}
+
 /// Power-user overrides for `nsh-ui` `theme.json` tokens and main navigation sidebar geometry.
 ///
 /// Every `Option<T>` field defaults to `None`, inheriting the active [`UiStyle`] and color theme
