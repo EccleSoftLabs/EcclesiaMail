@@ -224,7 +224,7 @@ pub fn parse_proton_events(json_str: &str) -> ProtonResult<ProtonEventBatch> {
 #[derive(Clone)]
 pub struct ProtonDirectAdapter {
     config: ProtonDirectConfig,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
     account_email: Option<String>,
     keyring: Option<Arc<Mutex<ProtonKeyring>>>,
     openpgp_keyring: Option<Arc<ProtonOpenPgpKeyring>>,
@@ -248,14 +248,11 @@ impl ProtonDirectAdapter {
     /// # Errors
     /// Returns [`ProtonError::Transport`] if HTTP client initialization fails.
     pub fn new(config: ProtonDirectConfig) -> ProtonResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtonError::Transport(format!("proton mail http init: {err}")))?;
+        let http = crate::discovery::shared_http_client()
+            .map_err(|err| ProtonError::Transport(err.to_string()))?;
         Ok(Self {
             config,
-            http: Arc::new(http),
+            http,
             account_email: None,
             keyring: None,
             openpgp_keyring: None,
@@ -351,9 +348,9 @@ impl ProtonDirectAdapter {
         parse_proton_recipient_keys_response(&body)
     }
 
-    /// Fetches `/core/v4/users`, `/core/v4/keys/salts`, and `/core/v4/addresses`, unlocks all
-    /// User Keys and Address Keys locally with pure-Rust rPGP, and attaches the unlocked keyring
-    /// to this adapter.
+    /// Fetches `/core/v4/users`, `/core/v4/keys/salts`, and `/core/v4/addresses` concurrently,
+    /// unlocks all User Keys and Address Keys locally with pure-Rust rPGP, and attaches the
+    /// unlocked keyring to this adapter.
     ///
     /// # Errors
     /// Returns [`ProtonError`] if API calls fail or `mailbox_password` cannot unlock the keys.
@@ -361,9 +358,11 @@ impl ProtonDirectAdapter {
         &mut self,
         mailbox_password: &[u8],
     ) -> ProtonResult<Arc<ProtonOpenPgpKeyring>> {
-        let (user_email, user_keys) = self.fetch_user_keys().await?;
-        let key_salts = self.fetch_key_salts().await?;
-        let addresses = self.fetch_addresses().await?;
+        let ((user_email, user_keys), key_salts, addresses) = tokio::try_join!(
+            self.fetch_user_keys(),
+            self.fetch_key_salts(),
+            self.fetch_addresses(),
+        )?;
         let keyring = Arc::new(ProtonOpenPgpKeyring::unlock_from_api_payloads(
             mailbox_password,
             &user_keys,

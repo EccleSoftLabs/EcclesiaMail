@@ -167,7 +167,15 @@ pub fn workspace_shell(store: AppStore) -> impl IntoElement {
                                         && !store.focus_mode.get()
                                         && store.sidebar_mode.get() == SidebarMode::Expanded
                                 },
-                                move || navigation_rail(store),
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .h_full()
+                                        .min_h(px(0.0))
+                                        .flex_shrink(0.0)
+                                        .child(navigation_rail(store))
+                                        .child(sidebar_resize_divider(store))
+                                },
                             ))
                             .child(when(
                                 move || {
@@ -688,6 +696,75 @@ fn mail_workspace(
                     .into_element(),
             })
         }))
+}
+
+fn sidebar_resize_divider(store: AppStore) -> impl IntoElement {
+    let dragging = signal(false);
+    let hovered = signal(false);
+    let start_width = stored(256.0_f32);
+
+    view()
+        .test_id("sidebar-resize-divider")
+        .w(px(6.0))
+        .h_full()
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ColResize)
+        .focusable(true)
+        .label(move || SharedString::from(t!("settings.advanced_sidebar_width")))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            start_width.with(|w| *w = store.sidebar_width.get_untracked());
+            dragging.set(true);
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            let sign = if current_direction() == LayoutDirection::Rtl {
+                -1.0
+            } else {
+                1.0
+            };
+            let base = start_width.with(|w| *w);
+            let next = (base + e.gesture.delta.x.0 * sign).clamp(160.0, 380.0);
+            store.sidebar_width.set(next);
+        })
+        .on_responder_release(move |_: &ResponderEvent| {
+            dragging.set(false);
+            store.set_sidebar_width(store.sidebar_width.get_untracked());
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            dragging.set(false);
+            store.set_sidebar_width(store.sidebar_width.get_untracked());
+        })
+        .on_press(move |e: &PressEvent| {
+            if e.clicks >= 2 {
+                store.reset_sidebar_width();
+            }
+        })
+        .child(
+            view()
+                .w(move || {
+                    if dragging.get() || hovered.get() {
+                        px(2.0)
+                    } else {
+                        px(1.0)
+                    }
+                })
+                .h_full()
+                .bg(move || {
+                    if dragging.get() {
+                        theme().primary
+                    } else if hovered.get() {
+                        theme().primary.opacity(0.60)
+                    } else {
+                        theme().sidebar_border
+                    }
+                }),
+        )
 }
 
 fn vertical_pane_divider(store: AppStore) -> impl IntoElement {

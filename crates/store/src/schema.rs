@@ -145,6 +145,8 @@ CREATE INDEX IF NOT EXISTS idx_threads_stream_time
     ON threads(account_id, stream_category, latest_timestamp_ms DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_threads_time
     ON threads(account_id, latest_timestamp_ms DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_threads_unread
+    ON threads(account_id, id) WHERE unread_count > 0;
 
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY NOT NULL,
@@ -366,7 +368,9 @@ pub fn apply_connection_pragmas(
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
          PRAGMA secure_delete = ON;
-         PRAGMA cache_size = -1024;",
+         PRAGMA cache_size = -16384;
+         PRAGMA wal_autocheckpoint = 2000;
+         PRAGMA journal_size_limit = 67108864;",
     )?;
     Ok(())
 }
@@ -439,13 +443,15 @@ pub fn migrate_vault_schema(
     }
 
     if from_version == SCHEMA_VERSION {
-        // Ensure migration audit table is present even on already-current databases.
+        // Ensure migration audit table and unread partial index exist on current databases.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY NOT NULL,
                 applied_at_ms INTEGER NOT NULL,
                 description TEXT NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_threads_unread
+                ON threads(account_id, id) WHERE unread_count > 0;",
         )?;
         return Ok(MigrationReport {
             from_version,
@@ -547,7 +553,9 @@ fn migrate_v1_to_v2(
             updated_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_drafts_account_updated
-            ON drafts(account_id, updated_at_ms DESC);",
+            ON drafts(account_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_threads_unread
+            ON threads(account_id, id) WHERE unread_count > 0;",
     )?;
 
     if !table_has_column(conn, "accounts", "display_name_enc")? {
@@ -762,12 +770,11 @@ fn compute_vault_key_verifier_v1(
     Ok(out)
 }
 
-fn compute_vault_key_verifier_v2(
-    vault_key: &SecretKeyBytes,
+fn compute_vault_key_verifier_v2_with_key(
+    verifier_key: &SecretKeyBytes,
     salt: &[u8],
 ) -> Result<[u8; 32], StoreError> {
-    let subkey = derive_db_verifier_key(vault_key)?;
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(subkey.as_bytes())
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(verifier_key.as_bytes())
         .map_err(|e| StoreError::Crypto(e.to_string()))?;
     mac.update(b"ecclesiamail:vault-key-verifier:v2\0");
     mac.update(salt);
@@ -777,21 +784,202 @@ fn compute_vault_key_verifier_v2(
     Ok(out)
 }
 
-/// Computes a keyed HMAC-SHA256 deterministic lookup token so indexed unique/lookup columns
-/// never expose plaintext email addresses on disk.
-pub(crate) fn keyed_lookup_token(
+fn compute_vault_key_verifier_v2(
     vault_key: &SecretKeyBytes,
+    salt: &[u8],
+) -> Result<[u8; 32], StoreError> {
+    let subkey = derive_db_verifier_key(vault_key)?;
+    compute_vault_key_verifier_v2_with_key(&subkey, salt)
+}
+
+/// Pre-derived database cryptographic primitives cached once per database pool.
+///
+/// Pre-computes the HKDF-SHA256 column AEAD cipher (plus legacy v1 fallback cipher),
+/// lookup HMAC subkey, and key-verifier subkey so hot column reads and writes avoid
+/// per-column HKDF derivation and key-schedule setup.
+pub struct CachedDbCrypto {
+    column_cipher: XChaCha20Poly1305,
+    legacy_column_cipher: XChaCha20Poly1305,
+    lookup_hmac_key: SecretKeyBytes,
+    verifier_key: SecretKeyBytes,
+}
+
+impl std::fmt::Debug for CachedDbCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDbCrypto").finish_non_exhaustive()
+    }
+}
+
+impl CachedDbCrypto {
+    /// Derives and caches database AEAD ciphers and HMAC subkeys once from `vault_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] if HKDF subkey derivation or cipher setup fails.
+    pub fn new(vault_key: &SecretKeyBytes) -> Result<Self, StoreError> {
+        let col_key = derive_db_column_aead_key(vault_key)?;
+        let column_cipher = XChaCha20Poly1305::new_from_slice(col_key.as_bytes())
+            .map_err(|e| StoreError::Crypto(e.to_string()))?;
+        let legacy_column_cipher = XChaCha20Poly1305::new_from_slice(vault_key.as_bytes())
+            .map_err(|e| StoreError::Crypto(e.to_string()))?;
+        let lookup_hmac_key = derive_db_lookup_hmac_key(vault_key)?;
+        let verifier_key = derive_db_verifier_key(vault_key)?;
+        Ok(Self {
+            column_cipher,
+            legacy_column_cipher,
+            lookup_hmac_key,
+            verifier_key,
+        })
+    }
+
+    /// Computes the HKDF-separated v2 vault key verifier tag for `salt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] if HMAC setup fails.
+    pub fn compute_key_verifier_v2(&self, salt: &[u8]) -> Result<[u8; 32], StoreError> {
+        compute_vault_key_verifier_v2_with_key(&self.verifier_key, salt)
+    }
+
+    /// Computes a keyed HMAC-SHA256 lookup token using the cached lookup subkey.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] if HMAC setup fails.
+    pub fn keyed_lookup_token(&self, domain: &str, value: &str) -> Result<String, StoreError> {
+        keyed_lookup_token_with_key(&self.lookup_hmac_key, domain, value)
+    }
+
+    /// Encrypts a column payload with the cached v2 `XChaCha20-Poly1305` cipher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] if authenticated encryption fails.
+    pub fn seal_column(
+        &self,
+        table: &str,
+        row_id: &str,
+        column: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        seal_column_with_cipher(&self.column_cipher, table, row_id, column, plaintext)
+    }
+
+    /// Decrypts a column payload sealed as `EMF2` or legacy `EMF1` using cached ciphers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] for malformed envelopes or [`StoreError::InvalidVaultKey`]
+    /// if AEAD authentication fails.
+    pub fn open_column(
+        &self,
+        table: &str,
+        row_id: &str,
+        column: &str,
+        blob: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        if blob.len() < 4 + 24 + 16 {
+            return Err(StoreError::Crypto(format!(
+                "corrupted encrypted field envelope in {table}.{column}"
+            )));
+        }
+        let cipher = if &blob[..4] == FIELD_ENVELOPE_MAGIC_V2 {
+            &self.column_cipher
+        } else if &blob[..4] == FIELD_ENVELOPE_MAGIC_V1 {
+            &self.legacy_column_cipher
+        } else {
+            return Err(StoreError::Crypto(format!(
+                "corrupted encrypted field envelope in {table}.{column}"
+            )));
+        };
+        open_column_with_cipher(cipher, table, row_id, column, blob)
+    }
+
+    /// Encrypts a UTF-8 string column using the cached v2 cipher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`] if authenticated encryption fails.
+    pub fn seal_string(
+        &self,
+        table: &str,
+        row_id: &str,
+        column: &str,
+        value: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.seal_column(table, row_id, column, value.as_bytes())
+    }
+
+    /// Decrypts a UTF-8 string column using cached ciphers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Crypto`], [`StoreError::InvalidVaultKey`], or
+    /// [`StoreError::Integrity`] if decryption or UTF-8 validation fails.
+    pub fn open_string(
+        &self,
+        table: &str,
+        row_id: &str,
+        column: &str,
+        blob: &[u8],
+    ) -> Result<String, StoreError> {
+        let bytes = self.open_column(table, row_id, column, blob)?;
+        String::from_utf8(bytes)
+            .map_err(|e| StoreError::Integrity(format!("invalid UTF-8 in {table}.{column}: {e}")))
+    }
+}
+
+#[inline]
+fn with_column_aad<R>(table: &str, row_id: &str, column: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK_CAP: usize = 256;
+    let total_len = table
+        .len()
+        .saturating_add(row_id.len())
+        .saturating_add(column.len())
+        .saturating_add(2);
+    if total_len <= STACK_CAP {
+        let mut buf = [0u8; STACK_CAP];
+        let mut pos = 0;
+        buf[pos..pos + table.len()].copy_from_slice(table.as_bytes());
+        pos += table.len();
+        buf[pos] = b':';
+        pos += 1;
+        buf[pos..pos + row_id.len()].copy_from_slice(row_id.as_bytes());
+        pos += row_id.len();
+        buf[pos] = b':';
+        pos += 1;
+        buf[pos..pos + column.len()].copy_from_slice(column.as_bytes());
+        pos += column.len();
+        f(&buf[..pos])
+    } else {
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(table.as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(row_id.as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(column.as_bytes());
+        f(&buf)
+    }
+}
+
+fn keyed_lookup_token_with_key(
+    key: &SecretKeyBytes,
     domain: &str,
     value: &str,
 ) -> Result<String, StoreError> {
-    let key = derive_db_lookup_hmac_key(vault_key)?;
-    let normalized = value.trim().to_ascii_lowercase();
+    let trimmed = value.trim().as_bytes();
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key.as_bytes())
         .map_err(|e| StoreError::Crypto(e.to_string()))?;
     mac.update(b"ecclesiamail:db-lookup:v2\0");
     mac.update(domain.as_bytes());
     mac.update(b"\0");
-    mac.update(normalized.as_bytes());
+    let mut lower_buf = [0u8; 128];
+    for chunk in trimmed.chunks(lower_buf.len()) {
+        for (dst, &src) in lower_buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_lowercase();
+        }
+        mac.update(&lower_buf[..chunk.len()]);
+    }
     let digest = mac.finalize().into_bytes();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -802,9 +990,92 @@ pub(crate) fn keyed_lookup_token(
     Ok(out)
 }
 
+fn seal_column_with_cipher(
+    cipher: &XChaCha20Poly1305,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = with_column_aad(table, row_id, column, |aad| {
+        cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|e| StoreError::Crypto(e.to_string()))
+    })?;
+
+    let mut out = Vec::with_capacity(4 + 24 + ct.len());
+    out.extend_from_slice(FIELD_ENVELOPE_MAGIC_V2);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn open_column_with_cipher(
+    cipher: &XChaCha20Poly1305,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    blob: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let nonce = XNonce::from_slice(&blob[4..28]);
+    with_column_aad(table, row_id, column, |aad| {
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &blob[28..],
+                    aad,
+                },
+            )
+            .map_err(|_| StoreError::InvalidVaultKey)
+    })
+}
+
+/// Computes a keyed HMAC-SHA256 deterministic lookup token so indexed unique/lookup columns
+/// never expose plaintext email addresses on disk.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if subkey derivation or HMAC setup fails.
+pub fn keyed_lookup_token(
+    vault_key: &SecretKeyBytes,
+    domain: &str,
+    value: &str,
+) -> Result<String, StoreError> {
+    let key = derive_db_lookup_hmac_key(vault_key)?;
+    keyed_lookup_token_with_key(&key, domain, value)
+}
+
+/// Computes a keyed HMAC-SHA256 deterministic lookup token using a pre-derived [`CachedDbCrypto`].
+///
+/// Produces byte-for-byte identical output to [`keyed_lookup_token`] without repeating HKDF.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if HMAC setup fails.
+pub fn keyed_lookup_token_cached(
+    crypto: &CachedDbCrypto,
+    domain: &str,
+    value: &str,
+) -> Result<String, StoreError> {
+    crypto.keyed_lookup_token(domain, value)
+}
+
 /// Encrypts a sensitive column payload with XChaCha20-Poly1305 under the dedicated HKDF DB
 /// column subkey, bound via AAD to `(table, row_id, column)`.
-pub(crate) fn seal_column(
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if subkey derivation or encryption fails.
+pub fn seal_column(
     vault_key: &SecretKeyBytes,
     table: &str,
     row_id: &str,
@@ -814,29 +1085,35 @@ pub(crate) fn seal_column(
     let col_key = derive_db_column_aead_key(vault_key)?;
     let cipher = XChaCha20Poly1305::new_from_slice(col_key.as_bytes())
         .map_err(|e| StoreError::Crypto(e.to_string()))?;
-    let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce);
-    let aad = format!("{table}:{row_id}:{column}");
-    let ct = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|e| StoreError::Crypto(e.to_string()))?;
+    seal_column_with_cipher(&cipher, table, row_id, column, plaintext)
+}
 
-    let mut out = Vec::with_capacity(4 + 24 + ct.len());
-    out.extend_from_slice(FIELD_ENVELOPE_MAGIC_V2);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
+/// Encrypts a sensitive column payload using a pre-derived [`CachedDbCrypto`] cipher.
+///
+/// Produces the exact same `EMF2` envelope format as [`seal_column`] without repeating HKDF
+/// derivation or heap AAD formatting.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if authenticated encryption fails.
+pub fn seal_column_cached(
+    crypto: &CachedDbCrypto,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    crypto.seal_column(table, row_id, column, plaintext)
 }
 
 /// Decrypts a sensitive column payload sealed by [`seal_column`] (supports both `EMF2` HKDF
 /// subkey envelopes and legacy `EMF1` v1 envelopes for seamless schema upgrades).
-pub(crate) fn open_column(
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] for malformed envelopes or [`StoreError::InvalidVaultKey`]
+/// if AEAD authentication fails.
+pub fn open_column(
     vault_key: &SecretKeyBytes,
     table: &str,
     row_id: &str,
@@ -860,20 +1137,32 @@ pub(crate) fn open_column(
 
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
         .map_err(|e| StoreError::Crypto(e.to_string()))?;
-    let nonce = XNonce::from_slice(&blob[4..28]);
-    let aad = format!("{table}:{row_id}:{column}");
-    cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: &blob[28..],
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|_| StoreError::InvalidVaultKey)
+    open_column_with_cipher(&cipher, table, row_id, column, blob)
 }
 
-pub(crate) fn seal_string(
+/// Decrypts a sensitive column payload sealed by [`seal_column`] or [`seal_column_cached`]
+/// using pre-derived [`CachedDbCrypto`] ciphers (supporting both `EMF2` and legacy `EMF1`).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] for malformed envelopes or [`StoreError::InvalidVaultKey`]
+/// if AEAD authentication fails.
+pub fn open_column_cached(
+    crypto: &CachedDbCrypto,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    blob: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    crypto.open_column(table, row_id, column, blob)
+}
+
+/// Encrypts a UTF-8 string column with [`seal_column`].
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if encryption fails.
+pub fn seal_string(
     vault_key: &SecretKeyBytes,
     table: &str,
     row_id: &str,
@@ -883,7 +1172,28 @@ pub(crate) fn seal_string(
     seal_column(vault_key, table, row_id, column, value.as_bytes())
 }
 
-pub(crate) fn open_string(
+/// Encrypts a UTF-8 string column with [`seal_column_cached`].
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`] if encryption fails.
+pub fn seal_string_cached(
+    crypto: &CachedDbCrypto,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    value: &str,
+) -> Result<Vec<u8>, StoreError> {
+    crypto.seal_string(table, row_id, column, value)
+}
+
+/// Decrypts a UTF-8 string column with [`open_column`].
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`], [`StoreError::InvalidVaultKey`], or
+/// [`StoreError::Integrity`] if decryption or UTF-8 validation fails.
+pub fn open_string(
     vault_key: &SecretKeyBytes,
     table: &str,
     row_id: &str,
@@ -893,4 +1203,20 @@ pub(crate) fn open_string(
     let bytes = open_column(vault_key, table, row_id, column, blob)?;
     String::from_utf8(bytes)
         .map_err(|e| StoreError::Integrity(format!("invalid UTF-8 in {table}.{column}: {e}")))
+}
+
+/// Decrypts a UTF-8 string column with [`open_column_cached`].
+///
+/// # Errors
+///
+/// Returns [`StoreError::Crypto`], [`StoreError::InvalidVaultKey`], or
+/// [`StoreError::Integrity`] if decryption or UTF-8 validation fails.
+pub fn open_string_cached(
+    crypto: &CachedDbCrypto,
+    table: &str,
+    row_id: &str,
+    column: &str,
+    blob: &[u8],
+) -> Result<String, StoreError> {
+    crypto.open_string(table, row_id, column, blob)
 }

@@ -11,7 +11,8 @@ pub mod url_hover;
 
 use std::collections::BTreeSet;
 
-use ecclesiamail_core::{MailboxRole, ProviderBrand};
+use ecclesiamail_core::{MailboxRole, ProviderBrand, ThreadId};
+use ecclesiamail_renderer::{SurfaceHint, SurfaceMode};
 use ecclesiamail_sync::dossier::RelationshipCadence;
 use nsh_base::theme;
 use nsh_core::element::ImageSrc;
@@ -39,9 +40,56 @@ use self::url_hover::url_hover_pill;
 
 /// Renders the right-hand email reading pane on a strictly opaque reading canvas.
 pub fn email_viewport(store: AppStore) -> impl IntoElement {
-    let surface_override = move || {
+    let selected_thread_sig = computed(move || -> Option<(ThreadId, usize, i64, bool)> {
         let tid = store.selected_thread_id.get()?;
-        Some(store.effective_surface_mode(&tid) == ecclesiamail_renderer::SurfaceMode::Light)
+        store.threads.with(|rows| {
+            rows.iter().find(|r| r.thread_id == tid).map(|r| {
+                (
+                    r.thread_id.clone(),
+                    r.message_count,
+                    r.timestamp_ms,
+                    r.is_pinned,
+                )
+            })
+        })
+    });
+    let theme_appearance = computed(move || store.theme_choice.with(|c| c.appearance));
+    let selected_surface_override = computed(move || {
+        let tid = store.selected_thread_id.get()?;
+        store.surface_overrides.with(|map| map.get(&tid).copied())
+    });
+    let effective_surface = computed(move || -> Option<SurfaceMode> {
+        let tid = store.selected_thread_id.get()?;
+        if let Some(overridden) = selected_surface_override.get() {
+            return Some(overridden);
+        }
+        if theme_appearance.get() == Appearance::Light {
+            return Some(SurfaceMode::Light);
+        }
+        let preserve_light = store.backend.with(|opt| {
+            opt.as_ref()
+                .and_then(|b| b.render_thread(&tid, SurfaceMode::Dark))
+                .is_some_and(|r| {
+                    matches!(r.native_doc.surface_hint, SurfaceHint::PreserveLight { .. })
+                })
+        });
+        Some(if preserve_light {
+            SurfaceMode::Light
+        } else {
+            SurfaceMode::Dark
+        })
+    });
+    let selected_blind_loaded = computed(move || {
+        store
+            .selected_thread_id
+            .get()
+            .is_some_and(|tid| store.blind_images_loaded.with(|set| set.contains(&tid)))
+    });
+
+    let surface_override = move || {
+        effective_surface
+            .get()
+            .map(|mode| mode == SurfaceMode::Light)
     };
 
     opaque_canvas(
@@ -92,18 +140,14 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             )
                             .into_element();
                         };
-                        // Subscribe to message-count changes on the selected thread so inline
-                        // replies immediately appear in the stacked conversation view.
-                        let _thread_sig = store.threads.with(|rows| {
-                            rows.iter()
-                                .find(|r| r.thread_id == tid)
-                                .map(|r| (r.message_count, r.timestamp_ms))
-                        });
+                        // Subscribe only to metadata changes on the selected thread so starring,
+                        // archiving, syncing, or filtering unrelated threads never rebuilds the
+                        // active reading pane.
+                        let _thread_sig = selected_thread_sig.get();
                         let mode = store.reader_mode.get();
                         let thread_style = store.thread_style.get();
-                        let surface = store.effective_surface_mode(&tid);
-                        let blind_loaded = store.blind_images_loaded.with(|set| set.contains(&tid));
-                        let unsubscribe_target = store.one_click_unsubscribe_target(&tid);
+                        let surface = effective_surface.get().unwrap_or(SurfaceMode::Dark);
+                        let blind_loaded = selected_blind_loaded.get();
 
                         let rendered = store
                             .backend
@@ -121,6 +165,12 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             )
                             .into_element();
                         };
+                        let unsubscribe_target = rendered
+                            .mime
+                            .list_unsubscribe
+                            .as_ref()
+                            .filter(|lu| lu.one_click_post)
+                            .and_then(|lu| lu.https_urls.first().cloned());
 
                         let row_meta = store.threads.with_untracked(|rows| {
                             rows.iter().find(|r| r.thread_id == tid).cloned()
@@ -157,7 +207,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                         {
                             let mut meta_bar = view().flex_row().flex_wrap().items_center().gap_2();
                             if let Some(badge) = bimi_badge {
-                                let uri = badge.to_data_uri();
+                                let uri = badge.to_data_uri_shared();
                                 let label = if badge.vmc_verified {
                                     t!(
                                         "bimi.verified_vmc_badge",
@@ -180,7 +230,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                         .rounded(px(999.0))
                                         .bg(move || theme().muted.opacity(0.65))
                                         .child(
-                                            image(ImageSrc::from(SharedString::from(uri)))
+                                            image(ImageSrc::from(uri))
                                                 .w(px(15.0))
                                                 .h(px(15.0))
                                                 .rounded_sm()

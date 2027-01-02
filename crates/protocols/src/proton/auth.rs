@@ -1,9 +1,6 @@
 //! Proton `/auth/v4/info`, `/auth/v4`, `/auth/v4/2fa` (TOTP), entitlement checks,
 //! honest `x-pm-appversion` headers, and visible HTTP `9001` Human Verification handoff.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -307,7 +304,7 @@ pub fn compute_totp_sha1(secret: &[u8], unix_timestamp_secs: u64, time_step_secs
 pub struct ProtonAuthClient {
     api_base_url: String,
     app_version: String,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
     trusted_modulus_keys: Vec<PinnedModulusKey>,
 }
 
@@ -331,20 +328,17 @@ impl ProtonAuthClient {
     /// Returns [`ProtonError::AuthenticationFailed`] if `app_version` attempts to spoof `web-mail`,
     /// or [`ProtonError::Transport`] if HTTP client setup fails.
     pub fn new(api_base_url: Option<&str>, app_version: Option<&str>) -> ProtonResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
         let ver = app_version.unwrap_or(PROTON_APP_VERSION);
         validate_honest_app_version(ver)?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtonError::Transport(format!("proton auth http init: {err}")))?;
+        let http = crate::discovery::shared_http_client()
+            .map_err(|err| ProtonError::Transport(err.to_string()))?;
         Ok(Self {
             api_base_url: api_base_url
                 .unwrap_or(DEFAULT_PROTON_API_BASE)
                 .trim_end_matches('/')
                 .to_owned(),
             app_version: ver.to_owned(),
-            http: Arc::new(http),
+            http,
             trusted_modulus_keys: Vec::new(),
         })
     }

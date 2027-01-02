@@ -7,6 +7,7 @@
 //! column as JSON-encoded [`AccountConnectionProfile`] records, zeroized on drop, and redacted
 //! from `Debug` output and diagnostics.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -1380,6 +1381,39 @@ async fn sync_via_provider(
     max_messages: usize,
     max_custom_folders: usize,
 ) -> Result<ProviderSyncBatch, String> {
+    let empty_known: HashMap<MailboxRole, HashSet<u32>> = HashMap::new();
+    sync_via_provider_with_known_uids(
+        provider,
+        account_id,
+        cursors,
+        &empty_known,
+        max_messages,
+        max_custom_folders,
+    )
+    .await
+}
+
+fn is_uid_locally_known(
+    known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
+    role: MailboxRole,
+    remote_uid: Option<u64>,
+) -> bool {
+    let Some(uid_u32) = remote_uid.and_then(|u| u32::try_from(u).ok()) else {
+        return false;
+    };
+    known_remote_uids
+        .get(&role)
+        .is_some_and(|set| set.contains(&uid_u32))
+}
+
+async fn sync_via_provider_with_known_uids(
+    provider: &dyn EmailProvider,
+    account_id: &AccountId,
+    cursors: &PersistedSyncCursors,
+    known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
+    max_messages: usize,
+    max_custom_folders: usize,
+) -> Result<ProviderSyncBatch, String> {
     let mailboxes = provider
         .list_mailboxes()
         .await
@@ -1427,12 +1461,15 @@ async fn sync_via_provider(
             vanished_ids.push((mb_id.clone(), gone));
         }
 
-        // Exclude items already downloaded during an earlier partial pass and sort newest-first
-        // (highest server UID / most recent date first) so the latest mail always arrives first.
+        // Exclude items already downloaded during an earlier partial pass or already present in
+        // local SQLite (`known_remote_uids`), and sort newest-first so latest mail arrives first.
         let mut unseen: Vec<_> = delta
             .upserted
             .into_iter()
-            .filter(|env| !cursors.is_remote_id_fetched(account_id, &mb_id, &env.remote_id))
+            .filter(|env| {
+                !cursors.is_remote_id_fetched(account_id, &mb_id, &env.remote_id)
+                    && !is_uid_locally_known(known_remote_uids, role, env.remote_uid)
+            })
             .collect();
         unseen.sort_by(|a, b| {
             b.remote_uid
@@ -1449,7 +1486,7 @@ async fn sync_via_provider(
 
         if !batch_envs.is_empty() {
             let batch_ids: Vec<String> = batch_envs.iter().map(|e| e.remote_id.clone()).collect();
-            let env_by_id: std::collections::HashMap<String, _> = batch_envs
+            let env_by_id: HashMap<String, _> = batch_envs
                 .into_iter()
                 .map(|e| (e.remote_id.clone(), e))
                 .collect();
@@ -1499,6 +1536,158 @@ async fn sync_via_provider(
             completed_mailboxes.push(mb_id);
         }
     }
+    Ok(ProviderSyncBatch {
+        fetched,
+        updated_cursors,
+        completed_mailboxes,
+        fetched_remote_ids,
+        flag_changes,
+        vanished_ids,
+        discovered_folders,
+    })
+}
+
+/// Synchronizes all prioritized IMAP folders (`LIST` + per-folder `SELECT`/`sync_delta` +
+/// pipelined `fetch_messages_batch`) over ONE single authenticated TCP+TLS [`ImapSyncSession`],
+/// collapsing 15-25 network handshakes into a single round-trip handshake.
+async fn sync_via_imap_session(
+    adapter: &ImapAdapter,
+    account_id: &AccountId,
+    cursors: &PersistedSyncCursors,
+    known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
+    max_messages: usize,
+    max_custom_folders: usize,
+) -> Result<ProviderSyncBatch, String> {
+    let mut session = adapter
+        .open_sync_session()
+        .await
+        .map_err(|e| plain_protocol_error(&e))?;
+
+    let mailboxes = match session.list_mailboxes().await {
+        Ok(mbs) => mbs,
+        Err(err) => {
+            session.logout().await;
+            return Err(plain_protocol_error(&err));
+        }
+    };
+
+    let targets = prioritize_remote_mailboxes(&mailboxes, max_custom_folders);
+    let mut discovered_folders = Vec::new();
+    for (_, _, custom_name) in &targets {
+        if let Some(name) = custom_name
+            && !name.trim().is_empty()
+            && !discovered_folders
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(name))
+        {
+            discovered_folders.push(name.clone());
+        }
+    }
+
+    let mut fetched = Vec::new();
+    let mut updated_cursors = Vec::new();
+    let mut completed_mailboxes = Vec::new();
+    let mut fetched_remote_ids = Vec::new();
+    let mut flag_changes = Vec::new();
+    let mut vanished_ids = Vec::new();
+
+    for (mb_id, role, custom_folder_name) in targets {
+        if fetched.len() >= max_messages {
+            break;
+        }
+        let cursor = cursors.get_cursor(account_id, &mb_id);
+        let delta = match session.sync_delta(&mb_id, &cursor).await {
+            Ok(d) => d,
+            Err(err) => {
+                if role == MailboxRole::Inbox {
+                    session.logout().await;
+                    return Err(plain_protocol_error(&err));
+                }
+                log::warn!("skipping IMAP folder {mb_id} during single-session sync: {err}");
+                continue;
+            }
+        };
+
+        for change in delta.flag_changes {
+            flag_changes.push((mb_id.clone(), change));
+        }
+        for gone in delta.vanished_ids {
+            vanished_ids.push((mb_id.clone(), gone));
+        }
+
+        let mut unseen: Vec<_> = delta
+            .upserted
+            .into_iter()
+            .filter(|env| {
+                !cursors.is_remote_id_fetched(account_id, &mb_id, &env.remote_id)
+                    && !is_uid_locally_known(known_remote_uids, role, env.remote_uid)
+            })
+            .collect();
+        unseen.sort_by(|a, b| {
+            b.remote_uid
+                .cmp(&a.remote_uid)
+                .then_with(|| b.date.cmp(&a.date))
+                .then_with(|| b.remote_id.cmp(&a.remote_id))
+        });
+
+        let total_unseen = unseen.len();
+        let remaining = max_messages.saturating_sub(fetched.len());
+        let batch_envs: Vec<_> = unseen.into_iter().take(remaining).collect();
+        let mut fetched_in_mb = 0usize;
+        let mut had_fetch_error = false;
+
+        if !batch_envs.is_empty() {
+            let batch_ids: Vec<String> = batch_envs.iter().map(|e| e.remote_id.clone()).collect();
+            let env_by_id: HashMap<String, _> = batch_envs
+                .into_iter()
+                .map(|e| (e.remote_id.clone(), e))
+                .collect();
+
+            match session.fetch_messages_batch(&mb_id, &batch_ids).await {
+                Ok(batch_results) => {
+                    for (remote_id, msg_res) in batch_results {
+                        let Some(env) = env_by_id.get(&remote_id) else {
+                            continue;
+                        };
+                        match msg_res {
+                            Ok(raw_msg) => {
+                                fetched_remote_ids.push((mb_id.clone(), env.remote_id.clone()));
+                                fetched.push(FetchedRemoteMessage {
+                                    remote_id: env.remote_id.clone(),
+                                    remote_mailbox_id: mb_id.clone(),
+                                    remote_uid: env.remote_uid,
+                                    mailbox_role: role,
+                                    custom_folder_name: custom_folder_name.clone(),
+                                    canonical_msg_id: env.canonical_msg_id.clone(),
+                                    flags: map_proto_flags(&env.flags),
+                                    raw_rfc5322: raw_msg.raw_rfc5322,
+                                });
+                                fetched_in_mb += 1;
+                            }
+                            Err(err) => {
+                                had_fetch_error = true;
+                                log::warn!(
+                                    "retrying IMAP message {} on next sync: {err}",
+                                    env.remote_id
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    had_fetch_error = true;
+                    log::warn!("IMAP batch fetch failed for folder {mb_id}: {err}");
+                }
+            }
+        }
+
+        if !had_fetch_error && fetched_in_mb == total_unseen && !delta.has_more {
+            updated_cursors.push(delta.next_cursor);
+            completed_mailboxes.push(mb_id);
+        }
+    }
+
+    session.logout().await;
     Ok(ProviderSyncBatch {
         fetched,
         updated_cursors,
@@ -1765,6 +1954,23 @@ pub async fn sync_account_live(
     cursors: &PersistedSyncCursors,
     max_messages: usize,
 ) -> Result<SyncAccountOutcome, String> {
+    let empty_known: HashMap<MailboxRole, HashSet<u32>> = HashMap::new();
+    sync_account_live_with_known_uids(account, profile, cursors, &empty_known, max_messages).await
+}
+
+/// Synchronizes one connected external account while pre-filtering against locally known remote
+/// UIDs (`known_remote_uids`) so already-stored messages are never re-downloaded over the wire,
+/// and routing all IMAP-backed providers over a single persistent [`ImapSyncSession`].
+///
+/// # Errors
+/// Returns a plain-language error string when authentication, DNS/TLS, or protocol sync fails.
+pub async fn sync_account_live_with_known_uids(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    cursors: &PersistedSyncCursors,
+    known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
+    max_messages: usize,
+) -> Result<SyncAccountOutcome, String> {
     let mut effective_profile = profile.clone();
     effective_profile.sanitize_profile_hosts();
     validate_otp_provider_compatibility(&effective_profile)?;
@@ -1785,20 +1991,44 @@ pub async fn sync_account_live(
         },
         ProviderKind::Imap => {
             let adapter = build_imap_adapter(&effective_profile)?;
-            sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+            sync_via_imap_session(
+                &adapter,
+                &account.id,
+                cursors,
+                known_remote_uids,
+                max_messages,
+                12,
+            )
+            .await?
         }
         ProviderKind::Jmap => {
             if is_fastmail_app_password_profile(&effective_profile) {
                 let imap_profile = fastmail_imap_fallback_profile(&effective_profile);
                 let adapter = build_imap_adapter(&imap_profile)?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_imap_session(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             } else {
                 let session_url = effective_profile
                     .jmap_session_url
                     .clone()
                     .ok_or_else(|| "Missing JMAP session URL for this account.".to_owned())?;
                 let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_provider_with_known_uids(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             }
         }
         ProviderKind::Gmail => {
@@ -1809,7 +2039,15 @@ pub async fn sync_account_live(
                     effective_profile.inbound_tls = Some(TlsMode::ImplicitTls);
                 }
                 let adapter = build_imap_adapter(&effective_profile)?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_imap_session(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             } else {
                 if effective_profile.secret.is_empty() {
                     return Err("Missing Gmail OAuth2 access token for this account.".to_owned());
@@ -1823,13 +2061,29 @@ pub async fn sync_account_live(
                     user_id: "me".to_owned(),
                 })
                 .map_err(|e| plain_protocol_error(&e))?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_provider_with_known_uids(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             }
         }
         ProviderKind::MicrosoftGraph | ProviderKind::ExchangeEws | ProviderKind::ExchangeEas => {
             if !effective_profile.use_xoauth2 && effective_profile.inbound_host.is_some() {
                 let adapter = build_imap_adapter(&effective_profile)?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_imap_session(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             } else {
                 if effective_profile.secret.is_empty() {
                     return Err(
@@ -1847,7 +2101,15 @@ pub async fn sync_account_live(
                     shared_mailbox: None,
                 })
                 .map_err(|e| plain_protocol_error(&e))?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_provider_with_known_uids(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             }
         }
         ProviderKind::Pop3 => {
@@ -1880,8 +2142,15 @@ pub async fn sync_account_live(
                 .map_err(|e| plain_protocol_error(&e))?;
                 adapter = adapter.with_tls_config(bridge_tls);
             }
-            let pop_batch =
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 0).await?;
+            let pop_batch = sync_via_provider_with_known_uids(
+                &adapter,
+                &account.id,
+                cursors,
+                known_remote_uids,
+                max_messages,
+                0,
+            )
+            .await?;
             let now = Utc::now();
             for msg in &pop_batch.fetched {
                 pop3_ledger.record_downloaded(msg.remote_id.clone(), now);
@@ -1892,7 +2161,15 @@ pub async fn sync_account_live(
         ProviderKind::ProtonDirect => {
             if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge {
                 let adapter = build_imap_adapter(&effective_profile)?;
-                sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                sync_via_imap_session(
+                    &adapter,
+                    &account.id,
+                    cursors,
+                    known_remote_uids,
+                    max_messages,
+                    12,
+                )
+                .await?
             } else {
                 let (sync_batch, new_stored) = sync_proton_direct_with_refresh(
                     &account.id,
@@ -1912,11 +2189,27 @@ pub async fn sync_account_live(
                     format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
                 });
                     let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                    sync_via_provider_with_known_uids(
+                        &adapter,
+                        &account.id,
+                        cursors,
+                        known_remote_uids,
+                        max_messages,
+                        12,
+                    )
+                    .await?
                 }
                 BridgeTransportMode::AsterBridgeImap => {
                     let adapter = build_imap_adapter(&effective_profile)?;
-                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                    sync_via_imap_session(
+                        &adapter,
+                        &account.id,
+                        cursors,
+                        known_remote_uids,
+                        max_messages,
+                        12,
+                    )
+                    .await?
                 }
                 BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
                     let adapter = build_aster_direct_adapter(&effective_profile)?;
@@ -1927,7 +2220,15 @@ pub async fn sync_account_live(
                             .map_err(|e| plain_protocol_error(&e))?;
                         updated_aster_device_identity = Some(refreshed);
                     }
-                    sync_via_provider(&adapter, &account.id, cursors, max_messages, 12).await?
+                    sync_via_provider_with_known_uids(
+                        &adapter,
+                        &account.id,
+                        cursors,
+                        known_remote_uids,
+                        max_messages,
+                        12,
+                    )
+                    .await?
                 }
             }
         }
@@ -2981,6 +3282,23 @@ mod tests {
             .await
             .expect("pass 3");
         assert!(pass3.fetched.is_empty());
+
+        // Pre-filtering against known local UIDs skips already-stored messages even when cursors
+        // are reset (e.g. "Load older messages").
+        let fresh_cursors = PersistedSyncCursors::default();
+        let mut known = HashMap::new();
+        known.insert(MailboxRole::Inbox, (1u32..=38u32).collect::<HashSet<u32>>());
+        let prefiltered =
+            sync_via_provider_with_known_uids(&stub, &acc, &fresh_cursors, &known, 30, 0)
+                .await
+                .expect("prefiltered pass");
+        assert_eq!(
+            prefiltered.fetched.len(),
+            2,
+            "only UIDs 39 and 40 should be downloaded when 1..=38 are already stored locally"
+        );
+        assert_eq!(prefiltered.fetched[0].remote_uid, Some(40));
+        assert_eq!(prefiltered.fetched[1].remote_uid, Some(39));
     }
 
     #[test]

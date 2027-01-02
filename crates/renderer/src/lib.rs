@@ -41,12 +41,12 @@ pub use css_scrubber::{
 };
 pub use editorial::{
     DEFAULT_EDITORIAL_MEASURE_PT, EditorialBlock, EditorialDoc, extract_editorial_blocks,
-    extract_editorial_from_plain_text,
+    extract_editorial_blocks_from_dom, extract_editorial_from_plain_text,
 };
 pub use layout_ast::{
     BoxStyle, CompileOptions, EdgeInsets, FlexDirection, GridCell, HorizontalAlign, ImageSource,
     NativeEmailDoc, NshEmailNode, RichTextRun, SurfaceMode, TextStyle, VerticalAlign,
-    compile_html_to_nsh_tree, compile_plain_text_to_nsh_tree,
+    compile_html_to_nsh_tree, compile_plain_text_to_nsh_tree, compile_sanitized_html_to_nsh_tree,
 };
 pub use mime::{
     AttachmentPart, AuthVerdict, AuthenticationBadges, EmailAddress, InlinePart, ListUnsubscribe,
@@ -165,9 +165,13 @@ pub fn render_raw_email(
         .map(|addr| addr.name.as_deref().unwrap_or(addr.address.as_str()));
 
     let (native_doc, editorial_doc) = if let Some(ref html) = parsed.text_html {
-        let native = compile_html_to_nsh_tree(html, &compile_opts);
-        let editorial =
-            extract_editorial_blocks(html, compile_opts.subject_hint.as_deref(), byline);
+        let sanitized = sanitize_html(html);
+        let editorial = extract_editorial_blocks_from_dom(
+            &sanitized.dom,
+            compile_opts.subject_hint.as_deref(),
+            byline,
+        );
+        let native = compile_sanitized_html_to_nsh_tree(sanitized, &compile_opts);
         (native, editorial)
     } else {
         let plain = parsed.text_plain.as_deref().unwrap_or("");

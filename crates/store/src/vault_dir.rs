@@ -130,6 +130,7 @@ struct VaultManifest {
 struct VaultInner {
     root_dir: PathBuf,
     keys: VaultDirSubkeys,
+    block_cipher: XChaCha20Poly1305,
     manifest: RwLock<VaultManifest>,
     active_writers: Mutex<HashSet<String>>,
     block_cache: BlockCache,
@@ -171,6 +172,8 @@ impl EncryptedVaultDirectory {
         fs::create_dir_all(&root_dir)?;
 
         let keys = VaultDirSubkeys::derive(enc_key, mac_key)?;
+        let block_cipher = XChaCha20Poly1305::new_from_slice(keys.block_aead_key.as_bytes())
+            .map_err(|e| StoreError::Crypto(e.to_string()))?;
         let manifest_path = root_dir.join(MANIFEST_FILENAME);
         let manifest = if manifest_path.exists() {
             load_manifest(&manifest_path, &keys)?
@@ -189,6 +192,7 @@ impl EncryptedVaultDirectory {
             inner: Arc::new(VaultInner {
                 root_dir,
                 keys,
+                block_cipher,
                 manifest: RwLock::new(manifest),
                 active_writers: Mutex::new(HashSet::new()),
                 block_cache: Mutex::new(LruCache::new(cap)),
@@ -253,7 +257,7 @@ impl EncryptedVaultDirectory {
                     "HMAC verification failed for encrypted segment {logical_path}"
                 )));
             }
-            let _ = decrypt_full_segment(&self.inner.keys.block_aead_key, &entry, &raw)
+            let _ = decrypt_full_segment(&self.inner.block_cipher, &entry, &raw)
                 .map_err(|e| StoreError::Integrity(format!("{logical_path}: {e}")))?;
         }
         Ok(())
@@ -288,8 +292,7 @@ impl EncryptedVaultDirectory {
         );
         raw_segment.extend_from_slice(&header);
 
-        let cipher = XChaCha20Poly1305::new_from_slice(self.inner.keys.block_aead_key.as_bytes())
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let cipher = &self.inner.block_cipher;
 
         for (idx, chunk) in plaintext.chunks(VAULT_BLOCK_SIZE).enumerate() {
             let block_idx =
@@ -444,7 +447,7 @@ impl EncryptedFileHandle {
         file.read_exact(&mut frame)?;
 
         let plaintext = decrypt_block_frame(
-            &self.inner.keys.block_aead_key,
+            &self.inner.block_cipher,
             &self.file_id,
             block_idx,
             self.generation,
@@ -708,7 +711,7 @@ impl Directory for EncryptedVaultDirectory {
             });
         }
 
-        decrypt_full_segment(&self.inner.keys.block_aead_key, &entry, &raw).map_err(|e| {
+        decrypt_full_segment(&self.inner.block_cipher, &entry, &raw).map_err(|e| {
             OpenReadError::IoError {
                 io_error: Arc::new(e),
                 filepath: path.to_path_buf(),
@@ -784,7 +787,7 @@ fn build_block_aad(file_id: &[u8; 16], block_idx: u64, generation: u64) -> [u8; 
 }
 
 fn decrypt_block_frame(
-    block_aead_key: &SecretKeyBytes,
+    block_cipher: &XChaCha20Poly1305,
     file_id: &[u8; 16],
     block_idx: u64,
     generation: u64,
@@ -796,11 +799,9 @@ fn decrypt_block_frame(
             "truncated encrypted vault block frame",
         ));
     }
-    let cipher = XChaCha20Poly1305::new_from_slice(block_aead_key.as_bytes())
-        .map_err(|e| io::Error::other(e.to_string()))?;
     let nonce = XNonce::from_slice(&frame[..BLOCK_NONCE_LEN]);
     let aad = build_block_aad(file_id, block_idx, generation);
-    cipher
+    block_cipher
         .decrypt(
             nonce,
             Payload {
@@ -817,7 +818,7 @@ fn decrypt_block_frame(
 }
 
 fn decrypt_full_segment(
-    block_aead_key: &SecretKeyBytes,
+    block_cipher: &XChaCha20Poly1305,
     entry: &ManifestEntry,
     raw: &[u8],
 ) -> io::Result<Vec<u8>> {
@@ -863,7 +864,7 @@ fn decrypt_full_segment(
             ));
         }
         let block = decrypt_block_frame(
-            block_aead_key,
+            block_cipher,
             &entry.file_id,
             block_idx,
             entry.generation,

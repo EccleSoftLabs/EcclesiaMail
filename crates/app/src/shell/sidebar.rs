@@ -1430,14 +1430,7 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
         }
     };
 
-    let sidebar_width = move || {
-        px(store
-            .theme_choice
-            .get()
-            .look
-            .advanced
-            .effective_sidebar_width())
-    };
+    let sidebar_width = move || px(store.sidebar_width.get().clamp(160.0, 380.0));
     let item_gap = move || {
         px(store
             .theme_choice
@@ -1459,11 +1452,11 @@ pub fn navigation_rail(store: AppStore) -> impl IntoElement {
         view()
             .test_id("navigation-rail")
             .w(sidebar_width)
-            .min_w(px(180.0))
+            .min_w(px(160.0))
+            .max_w(px(380.0))
+            .flex_shrink(0.0)
             .h_full()
-            .min_h(px(0.0))
-            .border_e(px(1.0))
-            .border_e_color(move || theme().sidebar_border),
+            .min_h(px(0.0)),
     )
     .child(
         scroll().flex_1().min_h(px(0.0)).child(
@@ -2200,12 +2193,7 @@ fn accounts_logo_grid_section(
     close_drawer_if_compact: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let grid_cols = move || {
-        let width = store
-            .theme_choice
-            .get()
-            .look
-            .advanced
-            .effective_sidebar_width();
+        let width = store.sidebar_width.get().clamp(160.0, 380.0);
         let col_gap = store.accounts_grid_col_gap.get().clamp(2.0, 24.0);
         let avail = (width - 18.0).max(110.0);
         let fit = ((avail + col_gap) / (ACCOUNT_TILE_SIZE + col_gap)).floor() as usize;
@@ -2226,37 +2214,14 @@ fn accounts_logo_grid_section(
         .test_id("rail-accounts-grid-section")
         .gap(px(8.0))
         .child(
-            view()
-                .px(px(6.0))
-                .flex_row()
-                .items_baseline()
-                .justify_between()
-                .gap_2()
-                .child(
-                    text(move || t!("nav.accounts"))
-                        .role(AccessibilityRole::Header)
-                        .text_size(px(17.0))
-                        .line_height(px(22.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().sidebar_foreground),
-                )
-                .child(
-                    text(move || {
-                        let (ref ids, cols) = grid_structure.get();
-                        if ids.is_empty() {
-                            t!("nav.accounts_cols_only", cols = cols.to_string())
-                        } else {
-                            t!(
-                                "nav.accounts_cols_meta",
-                                cols = cols.to_string(),
-                                count = ids.len().to_string()
-                            )
-                        }
-                    })
-                    .text_xs()
-                    .tabular_nums()
-                    .text_color(move || theme().muted_foreground),
-                ),
+            view().px(px(6.0)).child(
+                text(move || t!("nav.accounts"))
+                    .role(AccessibilityRole::Header)
+                    .text_size(px(17.0))
+                    .line_height(px(22.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || theme().sidebar_foreground),
+            ),
         )
         .child(dynamic(move || {
             let (ids, cols) = grid_structure.get();

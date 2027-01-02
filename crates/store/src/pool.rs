@@ -5,7 +5,7 @@
 //! and yields immediately whenever a UI writer is pending so user triage actions commit in
 //! single-digit milliseconds even under heavy sync load.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,13 +19,14 @@ use ecclesiamail_core::{
     StreamCategory, ThreadId, ThreadSummary,
 };
 use ecclesiamail_crypto::SecretKeyBytes;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::schema::{
-    StoreError, apply_connection_pragmas, initialize_vault_schema, keyed_lookup_token, open_column,
-    open_string, read_schema_version, seal_column, seal_string, verify_existing_vault_key,
+    CachedDbCrypto, StoreError, apply_connection_pragmas, initialize_vault_schema,
+    keyed_lookup_token_cached, open_column_cached, open_string_cached, read_schema_version,
+    seal_column_cached, seal_string_cached, verify_existing_vault_key,
 };
 
 /// Maximum rows committed per `INGESTION_WRITER` chunk before checking UI preemption.
@@ -38,6 +39,8 @@ pub const INGESTION_CHUNK_MAX_MS: u64 = 20;
 pub const DEFAULT_TOMBSTONE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 const READER_POOL_SIZE: usize = 4;
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
+const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
 
 /// Statistics reported by [`VaultPool::ingest_batch_chunked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -280,6 +283,7 @@ impl Drop for UiPreemptGuard<'_> {
 pub struct VaultPool {
     db_path: PathBuf,
     vault_key: SecretKeyBytes,
+    crypto: CachedDbCrypto,
     ui_writer: Mutex<Connection>,
     ingestion_writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
@@ -318,10 +322,12 @@ impl VaultPool {
 
         let ui_conn = Connection::open_with_flags(&db_path, rw_flags)?;
         initialize_vault_schema(&ui_conn, vault_key)?;
+        ui_conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
         let ingestion_conn = Connection::open_with_flags(&db_path, rw_flags)?;
         apply_connection_pragmas(&ingestion_conn, vault_key)?;
         verify_existing_vault_key(&ingestion_conn, vault_key)?;
+        ingestion_conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
         let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         // Pre-open a single reader connection at cold start; `with_reader` lazily grows up to
@@ -330,11 +336,15 @@ impl VaultPool {
         let reader = Connection::open_with_flags(&db_path, ro_flags)?;
         apply_connection_pragmas(&reader, vault_key)?;
         verify_existing_vault_key(&reader, vault_key)?;
+        reader.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         reader_conns.push(reader);
+
+        let crypto = CachedDbCrypto::new(vault_key)?;
 
         Ok(Self {
             db_path,
             vault_key: vault_key.clone(),
+            crypto,
             ui_writer: Mutex::new(ui_conn),
             ingestion_writer: Mutex::new(ingestion_conn),
             readers: Mutex::new(reader_conns),
@@ -374,24 +384,25 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let display_name_enc = seal_string(
-            &self.vault_key,
+        let display_name_enc = seal_string_cached(
+            &self.crypto,
             "accounts",
             account.id.as_str(),
             "display_name_enc",
             &account.display_name,
         )?;
-        let email_enc = seal_string(
-            &self.vault_key,
+        let email_enc = seal_string_cached(
+            &self.crypto,
             "accounts",
             account.id.as_str(),
             "email_enc",
             &account.email,
         )?;
-        let email_token = keyed_lookup_token(&self.vault_key, "accounts-email", &account.email)?;
+        let email_token =
+            keyed_lookup_token_cached(&self.crypto, "accounts-email", &account.email)?;
         let cred_enc = match credentials_plaintext {
-            Some(bytes) => Some(seal_column(
-                &self.vault_key,
+            Some(bytes) => Some(seal_column_cached(
+                &self.crypto,
                 "accounts",
                 account.id.as_str(),
                 "credentials_enc",
@@ -399,7 +410,7 @@ impl VaultPool {
             )?),
             None => None,
         };
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO accounts
                 (id, display_name, email, display_name_enc, email_enc, provider, is_default,
                  credentials_enc, created_at_ms)
@@ -412,17 +423,17 @@ impl VaultPool {
                provider = excluded.provider,
                is_default = excluded.is_default,
                credentials_enc = COALESCE(excluded.credentials_enc, accounts.credentials_enc)",
-            params![
-                account.id.as_str(),
-                email_token,
-                display_name_enc,
-                email_enc,
-                account.provider.as_str(),
-                i64::from(account.is_default),
-                cred_enc,
-                account.created_at_ms
-            ],
-        )?;
+        )?
+        .execute(params![
+            account.id.as_str(),
+            email_token,
+            display_name_enc,
+            email_enc,
+            account.provider.as_str(),
+            i64::from(account.is_default),
+            cred_enc,
+            account.created_at_ms
+        ])?;
         tx.commit()?;
         Ok(())
     }
@@ -439,16 +450,13 @@ impl VaultPool {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
         self.with_reader(|conn| {
             let raw: Option<Option<Vec<u8>>> = conn
-                .query_row(
-                    "SELECT credentials_enc FROM accounts WHERE id = ?1",
-                    params![account_id.as_str()],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT credentials_enc FROM accounts WHERE id = ?1")?
+                .query_row(params![account_id.as_str()], |r| r.get(0))
                 .optional()?;
             match raw.flatten() {
                 Some(blob) => {
-                    let pt = open_column(
-                        &self.vault_key,
+                    let pt = open_column_cached(
+                        &self.crypto,
                         "accounts",
                         account_id.as_str(),
                         "credentials_enc",
@@ -468,7 +476,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database, decryption, or enum parsing failure.
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, display_name, email, display_name_enc, email_enc, provider, is_default,
                         created_at_ms
                  FROM accounts
@@ -499,14 +507,18 @@ impl VaultPool {
                     created_at_ms,
                 ) = item?;
                 let display_name = match display_name_enc {
-                    Some(blob) => {
-                        open_string(&self.vault_key, "accounts", &id, "display_name_enc", &blob)?
-                    }
+                    Some(blob) => open_string_cached(
+                        &self.crypto,
+                        "accounts",
+                        &id,
+                        "display_name_enc",
+                        &blob,
+                    )?,
                     None => legacy_display_name,
                 };
                 let email = match email_enc {
                     Some(blob) => {
-                        open_string(&self.vault_key, "accounts", &id, "email_enc", &blob)?
+                        open_string_cached(&self.crypto, "accounts", &id, "email_enc", &blob)?
                     }
                     None => legacy_email,
                 };
@@ -592,7 +604,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database failure.
     pub fn list_mailboxes(&self, account_id: &AccountId) -> Result<Vec<MailboxRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, name, remote_name, role, uid_validity, highest_mod_seq, total_count, unread_count
                  FROM mailboxes
                  WHERE account_id = ?1
@@ -662,8 +674,8 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let stored_id = upsert_message_tx(&tx, &self.vault_key, msg, links)?;
-        refresh_thread_summary_tx(&tx, &self.vault_key, &msg.thread_id)?;
+        let stored_id = upsert_message_tx(&tx, &self.crypto, msg, links)?;
+        refresh_thread_summary_tx(&tx, &self.crypto, &msg.thread_id)?;
         tx.commit()?;
         Ok(stored_id)
     }
@@ -707,7 +719,7 @@ impl VaultPool {
                     break;
                 }
                 let (msg, links) = &batch[cursor];
-                let _ = upsert_message_tx(&tx, &self.vault_key, msg, links)?;
+                let _ = upsert_message_tx(&tx, &self.crypto, msg, links)?;
                 touched_threads.insert(msg.thread_id.clone());
                 cursor += 1;
                 rows_in_chunk += 1;
@@ -715,7 +727,7 @@ impl VaultPool {
             }
 
             for thread_id in touched_threads {
-                refresh_thread_summary_tx(&tx, &self.vault_key, &thread_id)?;
+                refresh_thread_summary_tx(&tx, &self.crypto, &thread_id)?;
             }
 
             tx.commit()?;
@@ -749,11 +761,8 @@ impl VaultPool {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let row: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT flags, thread_id FROM messages WHERE id = ?1",
-                params![message_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT flags, thread_id FROM messages WHERE id = ?1")?
+            .query_row(params![message_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
 
         let Some((raw_flags, thread_id)) = row else {
@@ -764,13 +773,88 @@ impl VaultPool {
         flags.insert(add);
         flags.remove(remove);
 
-        tx.execute(
-            "UPDATE messages SET flags = ?1 WHERE id = ?2",
-            params![i64::from(flags.bits()), message_id.as_str()],
-        )?;
-        refresh_thread_summary_tx(&tx, &self.vault_key, &ThreadId::new(thread_id))?;
+        tx.prepare_cached("UPDATE messages SET flags = ?1 WHERE id = ?2")?
+            .execute(params![i64::from(flags.bits()), message_id.as_str()])?;
+        refresh_thread_summary_tx(&tx, &self.crypto, &ThreadId::new(thread_id))?;
         tx.commit()?;
         Ok(flags)
+    }
+
+    /// Marks every unseen message in `thread_id` as [`MessageFlags::SEEN`], records
+    /// [`TombstoneKind::MarkedRead`] tombstones at `now_ms`, and refreshes the thread summary
+    /// inside a single `UI_MUTATION_WRITER` immediate transaction.
+    ///
+    /// Returns the number of previously unseen messages updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or encryption failure.
+    pub fn ui_mark_thread_read(
+        &self,
+        thread_id: &ThreadId,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let seen_bit = i64::from(MessageFlags::SEEN.bits());
+
+        let unseen: Vec<(String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT account_id, canonical_msg_id
+                 FROM messages
+                 WHERE thread_id = ?1 AND (flags & ?2) = 0",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), seen_bit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        };
+
+        if unseen.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let updated = tx
+            .prepare_cached(
+                "UPDATE messages
+                 SET flags = flags | ?1
+                 WHERE thread_id = ?2 AND (flags & ?1) = 0",
+            )?
+            .execute(params![seen_bit, thread_id.as_str()])?;
+
+        let expires_at_ms = now_ms.saturating_add(DEFAULT_TOMBSTONE_TTL_MS);
+        {
+            let mut tomb_stmt = tx.prepare_cached(
+                "INSERT INTO local_tombstones
+                    (account_id, canonical_msg_id, tombstone_kind, created_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_id, canonical_msg_id, tombstone_kind) DO UPDATE SET
+                    created_at_ms = excluded.created_at_ms,
+                    expires_at_ms = excluded.expires_at_ms",
+            )?;
+            for (account_id, canonical_msg_id) in &unseen {
+                tomb_stmt.execute(params![
+                    account_id,
+                    canonical_msg_id,
+                    TombstoneKind::MarkedRead.as_str(),
+                    now_ms,
+                    expires_at_ms,
+                ])?;
+            }
+        }
+
+        refresh_thread_summary_tx(&tx, &self.crypto, thread_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Moves a message between mailboxes on `UI_MUTATION_WRITER`.
@@ -869,7 +953,7 @@ impl VaultPool {
     ///
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn get_message(&self, message_id: &MessageId) -> Result<Option<MessageRecord>, StoreError> {
-        self.with_reader(|conn| load_message_by_id(conn, &self.vault_key, message_id))
+        self.with_reader(|conn| load_message_by_id(conn, &self.crypto, message_id))
     }
 
     /// Resolves local [`MessageId`] rows matching `(account_id, canonical_msg_id)` (including
@@ -884,7 +968,7 @@ impl VaultPool {
         canonical_msg_id: &CanonicalMessageId,
     ) -> Result<Vec<MessageId>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
             )?;
             let rows = stmt.query_map(
@@ -909,7 +993,7 @@ impl VaultPool {
         message_id: &MessageId,
     ) -> Result<Vec<MailboxLink>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT message_id, mailbox_id, remote_uid, mod_seq
                  FROM message_mailboxes
                  WHERE message_id = ?1
@@ -944,11 +1028,9 @@ impl VaultPool {
     /// Returns [`StoreError`] on database failure.
     pub fn count_messages_for_account(&self, account_id: &AccountId) -> Result<u64, StoreError> {
         self.with_reader(|conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM messages WHERE account_id = ?1",
-                params![account_id.as_str()],
-                |r| r.get(0),
-            )?;
+            let count: i64 = conn
+                .prepare_cached("SELECT COUNT(*) FROM messages WHERE account_id = ?1")?
+                .query_row(params![account_id.as_str()], |r| r.get(0))?;
             Ok(u64::try_from(count).unwrap_or(0))
         })
     }
@@ -970,7 +1052,7 @@ impl VaultPool {
 
             match (&query.mailbox_id, query.stream_category) {
                 (Some(mb), Some(stream)) => {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT DISTINCT t.id, t.account_id, t.subject_enc, t.snippet_enc,
                                 t.participants_enc, t.message_count, t.unread_count,
                                 t.has_attachments, t.is_flagged, t.is_muted,
@@ -997,7 +1079,7 @@ impl VaultPool {
                     }
                 }
                 (Some(mb), None) => {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT DISTINCT t.id, t.account_id, t.subject_enc, t.snippet_enc,
                                 t.participants_enc, t.message_count, t.unread_count,
                                 t.has_attachments, t.is_flagged, t.is_muted,
@@ -1023,7 +1105,7 @@ impl VaultPool {
                     }
                 }
                 (None, Some(stream)) => {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT id, account_id, subject_enc, snippet_enc,
                                 participants_enc, message_count, unread_count,
                                 has_attachments, is_flagged, is_muted,
@@ -1047,7 +1129,7 @@ impl VaultPool {
                     }
                 }
                 (None, None) => {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT id, account_id, subject_enc, snippet_enc,
                                 participants_enc, message_count, unread_count,
                                 has_attachments, is_flagged, is_muted,
@@ -1067,69 +1149,159 @@ impl VaultPool {
                 }
             }
 
-            let mut summaries = Vec::with_capacity(rows_raw.len());
-            for row in rows_raw {
-                let subject = open_string(
-                    &self.vault_key,
-                    "threads",
-                    &row.id,
-                    "subject_enc",
-                    &row.subject_enc,
-                )?;
-                let snippet = open_string(
-                    &self.vault_key,
-                    "threads",
-                    &row.id,
-                    "snippet_enc",
-                    &row.snippet_enc,
-                )?;
-                let part_json = open_column(
-                    &self.vault_key,
-                    "threads",
-                    &row.id,
-                    "participants_enc",
-                    &row.participants_enc,
-                )?;
-                let participants: Vec<EmailAddress> = serde_json::from_slice(&part_json)?;
-                let stream_category = StreamCategory::from_str(&row.stream_category)
-                    .map_err(|e| StoreError::Integrity(e.to_string()))?;
+            decode_thread_summaries(conn, &self.crypto, rows_raw)
+        })
+    }
 
-                let mut mb_stmt = conn.prepare(
-                    "SELECT DISTINCT mm.mailbox_id
-                     FROM message_mailboxes mm
-                     INNER JOIN messages m ON m.id = mm.message_id
-                     WHERE m.thread_id = ?1
-                     ORDER BY mm.mailbox_id ASC",
+    /// Lists thread identifiers with at least one unread message in `mailbox_id` without
+    /// performing any AEAD column decryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_unread_thread_ids_in_mailbox(
+        &self,
+        account_id: &AccountId,
+        mailbox_id: &MailboxId,
+    ) -> Result<Vec<ThreadId>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT t.id
+                 FROM threads t
+                 INNER JOIN messages m ON m.thread_id = t.id
+                 INNER JOIN message_mailboxes mm ON mm.message_id = m.id
+                 WHERE t.account_id = ?1 AND mm.mailbox_id = ?2 AND t.unread_count > 0",
+            )?;
+            let rows = stmt.query_map(params![account_id.as_str(), mailbox_id.as_str()], |r| {
+                r.get::<_, String>(0)
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(ThreadId::new(item?));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Returns the set of all thread identifiers linked to `mailbox_id` for `account_id`
+    /// without performing any AEAD column decryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_thread_ids_in_mailbox(
+        &self,
+        account_id: &AccountId,
+        mailbox_id: &MailboxId,
+    ) -> Result<HashSet<ThreadId>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT m.thread_id
+                 FROM messages m
+                 INNER JOIN message_mailboxes mm ON mm.message_id = m.id
+                 WHERE m.account_id = ?1 AND mm.mailbox_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![account_id.as_str(), mailbox_id.as_str()], |r| {
+                r.get::<_, String>(0)
+            })?;
+            let mut out = HashSet::new();
+            for item in rows {
+                out.insert(ThreadId::new(item?));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fetches decrypted [`ThreadSummary`] rows for `thread_ids` in batched SQL queries with a
+    /// single batched mailbox lookup, preserving the first-seen order of `thread_ids`.
+    ///
+    /// Returns an empty `Vec` immediately when `thread_ids` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or decryption failure.
+    pub fn get_thread_summaries_by_ids(
+        &self,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(thread_ids.len());
+        let mut order_index: HashMap<&str, usize> = HashMap::with_capacity(thread_ids.len());
+        for tid in thread_ids {
+            let s = tid.as_str();
+            if !order_index.contains_key(s) {
+                order_index.insert(s, unique_ids.len());
+                unique_ids.push(s);
+            }
+        }
+
+        self.with_reader(|conn| {
+            let mut rows_raw: Vec<RawThreadRow> = Vec::with_capacity(unique_ids.len());
+            for chunk in unique_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+                let mut sql = String::with_capacity(280 + chunk.len() * 2);
+                sql.push_str(
+                    "SELECT id, account_id, subject_enc, snippet_enc,
+                            participants_enc, message_count, unread_count,
+                            has_attachments, is_flagged, is_muted,
+                            stream_category, latest_timestamp_ms, latest_message_id
+                     FROM threads
+                     WHERE id IN (",
+                );
+                push_placeholders(&mut sql, chunk.len());
+                sql.push(')');
+
+                let mut stmt = conn.prepare(&sql)?;
+                let mapped = stmt.query_map(
+                    params_from_iter(chunk.iter().copied()),
+                    extract_raw_thread_row,
                 )?;
-                let mb_rows = mb_stmt.query_map(params![&row.id], |r| r.get::<_, String>(0))?;
-                let mut mailbox_ids = Vec::new();
-                for mb in mb_rows {
-                    mailbox_ids.push(MailboxId::new(mb?));
+                for item in mapped {
+                    rows_raw.push(item?);
                 }
-
-                summaries.push(ThreadSummary {
-                    thread_id: ThreadId::new(row.id),
-                    account_id: AccountId::new(row.account_id),
-                    subject,
-                    snippet,
-                    participants,
-                    message_count: u32::try_from(row.message_count).unwrap_or(0),
-                    unread_count: u32::try_from(row.unread_count).unwrap_or(0),
-                    has_attachments: row.has_attachments != 0,
-                    is_flagged: row.is_flagged != 0,
-                    is_muted: row.is_muted != 0,
-                    stream_category,
-                    latest_timestamp_ms: row.latest_timestamp_ms,
-                    latest_message_id: MessageId::new(row.latest_message_id),
-                    mailbox_ids,
-                });
             }
 
+            let mut summaries = decode_thread_summaries(conn, &self.crypto, rows_raw)?;
+            summaries.sort_by_key(|s| {
+                order_index
+                    .get(s.thread_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
             Ok(summaries)
         })
     }
 
-    /// Loads all decrypted messages belonging to `thread_id` in chronological order.
+    /// Returns the set of all non-null remote server UIDs stored for `mailbox_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database failure.
+    pub fn list_known_remote_uids_for_mailbox(
+        &self,
+        mailbox_id: &MailboxId,
+    ) -> Result<HashSet<u32>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT remote_uid
+                 FROM message_mailboxes
+                 WHERE mailbox_id = ?1 AND remote_uid IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![mailbox_id.as_str()], |r| r.get::<_, i64>(0))?;
+            let mut out = HashSet::new();
+            for item in rows {
+                if let Ok(uid) = u32::try_from(item?) {
+                    out.insert(uid);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Loads all decrypted messages belonging to `thread_id` in chronological order using two
+    /// batched queries (one for messages and one for all attachments in the thread).
     ///
     /// # Errors
     ///
@@ -1139,21 +1311,75 @@ impl VaultPool {
         thread_id: &ThreadId,
     ) -> Result<Vec<MessageRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY date_ms ASC, id ASC",
-            )?;
-            let ids: Vec<MessageId> = stmt
-                .query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(MessageId::new)
-                .collect();
-
-            let mut messages = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(msg) = load_message_by_id(conn, &self.vault_key, &id)? {
-                    messages.push(msg);
+            let raw_messages: Vec<RawMessageRow> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
+                            cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms,
+                            received_ms, snippet_enc, body_plain_enc, body_html_enc, raw_blob_hash,
+                            size_bytes, flags, stream_category, sender_decision
+                     FROM messages
+                     WHERE thread_id = ?1
+                     ORDER BY date_ms ASC, id ASC",
+                )?;
+                let mapped = stmt.query_map(params![thread_id.as_str()], extract_raw_message_row)?;
+                let mut out = Vec::new();
+                for item in mapped {
+                    out.push(item?);
                 }
+                out
+            };
+
+            if raw_messages.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut attachments_by_msg: HashMap<String, Vec<AttachmentMeta>> = HashMap::new();
+            {
+                let mut att_stmt = conn.prepare_cached(
+                    "SELECT id, message_id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash
+                     FROM attachments
+                     WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?1)
+                     ORDER BY message_id ASC, id ASC",
+                )?;
+                let att_rows = att_stmt.query_map(params![thread_id.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })?;
+                for item in att_rows {
+                    let (aid, msg_id, fn_enc, content_type, content_id, sz, inline, bhash) = item?;
+                    let filename = open_string_cached(
+                        &self.crypto,
+                        "attachments",
+                        &aid,
+                        "filename_enc",
+                        &fn_enc,
+                    )?;
+                    let meta = AttachmentMeta {
+                        id: AttachmentId::new(aid),
+                        message_id: MessageId::new(msg_id.clone()),
+                        filename,
+                        content_type,
+                        content_id,
+                        size_bytes: u64::try_from(sz).unwrap_or(0),
+                        is_inline: inline != 0,
+                        blob_hash: bhash.map(BlobHash::new),
+                    };
+                    attachments_by_msg.entry(msg_id).or_default().push(meta);
+                }
+            }
+
+            let mut messages = Vec::with_capacity(raw_messages.len());
+            for row in raw_messages {
+                let attachments = attachments_by_msg.remove(&row.id).unwrap_or_default();
+                messages.push(decode_message_row(&self.crypto, row, attachments)?);
             }
             Ok(messages)
         })
@@ -1212,10 +1438,12 @@ impl VaultPool {
     ) -> Result<bool, StoreError> {
         self.with_reader(|conn| {
             let exists: Option<i64> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT 1 FROM local_tombstones
                      WHERE account_id = ?1 AND canonical_msg_id = ?2
                        AND tombstone_kind = ?3 AND expires_at_ms > ?4",
+                )?
+                .query_row(
                     params![
                         account_id.as_str(),
                         canonical_msg_id.as_str(),
@@ -1260,8 +1488,8 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let payload_enc = seal_column(
-            &self.vault_key,
+        let payload_enc = seal_column_cached(
+            &self.crypto,
             "mutation_queue",
             mutation.id.as_str(),
             "payload_enc",
@@ -1310,7 +1538,7 @@ impl VaultPool {
 
         let mut rows = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, account_id, canonical_msg_id, mailbox_id, remote_uid, op_kind,
                         payload_enc, created_at_ms, leased_until_ms, attempt_count
                  FROM mutation_queue
@@ -1348,12 +1576,12 @@ impl VaultPool {
 
         for (id, acct, cmid, mb, ruid, op_kind, payload_enc, created_at_ms, attempts) in rows {
             let next_attempts = attempts.saturating_add(1);
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE mutation_queue SET leased_until_ms = ?1, attempt_count = ?2 WHERE id = ?3",
-                params![new_lease, next_attempts, &id],
-            )?;
-            let payload = open_column(
-                &self.vault_key,
+            )?
+            .execute(params![new_lease, next_attempts, &id])?;
+            let payload = open_column_cached(
+                &self.crypto,
                 "mutation_queue",
                 &id,
                 "payload_enc",
@@ -1409,7 +1637,7 @@ impl VaultPool {
         limit: usize,
     ) -> Result<Vec<QueuedMutation>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, canonical_msg_id, mailbox_id, remote_uid, op_kind,
                         payload_enc, created_at_ms, leased_until_ms, attempt_count
                  FROM mutation_queue
@@ -1448,8 +1676,8 @@ impl VaultPool {
                     leased_until_ms,
                     attempts,
                 ) = item?;
-                let payload = open_column(
-                    &self.vault_key,
+                let payload = open_column_cached(
+                    &self.crypto,
                     "mutation_queue",
                     &id,
                     "payload_enc",
@@ -1489,8 +1717,8 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let payload_enc = seal_column(
-            &self.vault_key,
+        let payload_enc = seal_column_cached(
+            &self.crypto,
             "mutation_queue",
             mutation_id.as_str(),
             "payload_enc",
@@ -1555,13 +1783,13 @@ impl VaultPool {
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let normalized = sender_email.trim().to_ascii_lowercase();
-        let addr_hash = keyed_lookup_token(
-            &self.vault_key,
+        let addr_hash = keyed_lookup_token_cached(
+            &self.crypto,
             &format!("sender-gate:{}", account_id.as_str()),
             &normalized,
         )?;
-        let addr_enc = seal_string(
-            &self.vault_key,
+        let addr_enc = seal_string_cached(
+            &self.crypto,
             "sender_gate",
             &addr_hash,
             "sender_addr_enc",
@@ -1597,19 +1825,18 @@ impl VaultPool {
         sender_email: &str,
     ) -> Result<Option<SenderDecision>, StoreError> {
         let normalized = sender_email.trim().to_ascii_lowercase();
-        let addr_hash = keyed_lookup_token(
-            &self.vault_key,
+        let addr_hash = keyed_lookup_token_cached(
+            &self.crypto,
             &format!("sender-gate:{}", account_id.as_str()),
             &normalized,
         )?;
         self.with_reader(|conn| {
             let val: Option<String> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT decision FROM sender_gate
                      WHERE account_id = ?1 AND sender_addr_hash = ?2",
-                    params![account_id.as_str(), &addr_hash],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row(params![account_id.as_str(), &addr_hash], |r| r.get(0))
                 .optional()?;
             match val {
                 Some(s) => Ok(Some(
@@ -1633,8 +1860,8 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let subject_enc = seal_string(
-            &self.vault_key,
+        let subject_enc = seal_string_cached(
+            &self.crypto,
             "drafts",
             &draft.id,
             "subject_enc",
@@ -1645,23 +1872,23 @@ impl VaultPool {
             cc: draft.cc.clone(),
             bcc: draft.bcc.clone(),
         })?;
-        let recipients_enc = seal_column(
-            &self.vault_key,
+        let recipients_enc = seal_column_cached(
+            &self.crypto,
             "drafts",
             &draft.id,
             "recipients_enc",
             &recipients_json,
         )?;
-        let body_plain_enc = seal_string(
-            &self.vault_key,
+        let body_plain_enc = seal_string_cached(
+            &self.crypto,
             "drafts",
             &draft.id,
             "body_plain_enc",
             &draft.body_plain,
         )?;
         let body_html_enc = match &draft.body_html {
-            Some(html) => Some(seal_string(
-                &self.vault_key,
+            Some(html) => Some(seal_string_cached(
+                &self.crypto,
                 "drafts",
                 &draft.id,
                 "body_html_enc",
@@ -1669,8 +1896,8 @@ impl VaultPool {
             )?),
             None => None,
         };
-        let attachments_enc = seal_column(
-            &self.vault_key,
+        let attachments_enc = seal_column_cached(
+            &self.crypto,
             "drafts",
             &draft.id,
             "attachments_enc",
@@ -1713,28 +1940,27 @@ impl VaultPool {
     pub fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, StoreError> {
         self.with_reader(|conn| {
             let row = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT id, account_id, thread_id, subject_enc, recipients_enc,
                             body_plain_enc, body_html_enc, attachments_enc, updated_at_ms
                      FROM drafts WHERE id = ?1",
-                    params![draft_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Vec<u8>>(3)?,
-                            r.get::<_, Vec<u8>>(4)?,
-                            r.get::<_, Vec<u8>>(5)?,
-                            r.get::<_, Option<Vec<u8>>>(6)?,
-                            r.get::<_, Vec<u8>>(7)?,
-                            r.get::<_, i64>(8)?,
-                        ))
-                    },
-                )
+                )?
+                .query_row(params![draft_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
+                        r.get::<_, Vec<u8>>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                })
                 .optional()?;
             match row {
-                Some(r) => Ok(Some(decode_draft_row(&self.vault_key, r)?)),
+                Some(r) => Ok(Some(decode_draft_row(&self.crypto, r)?)),
                 None => Ok(None),
             }
         })
@@ -1747,7 +1973,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_drafts(&self, account_id: &AccountId) -> Result<Vec<DraftRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, thread_id, subject_enc, recipients_enc,
                         body_plain_enc, body_html_enc, attachments_enc, updated_at_ms
                  FROM drafts
@@ -1769,7 +1995,7 @@ impl VaultPool {
             })?;
             let mut out = Vec::new();
             for item in mapped {
-                out.push(decode_draft_row(&self.vault_key, item?)?);
+                out.push(decode_draft_row(&self.crypto, item?)?);
             }
             Ok(out)
         })
@@ -1809,15 +2035,15 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let name_enc = seal_string(
-            &self.vault_key,
+        let name_enc = seal_string_cached(
+            &self.crypto,
             "rules",
             rule.id.as_str(),
             "name_enc",
             &rule.name,
         )?;
-        let rule_json_enc = seal_column(
-            &self.vault_key,
+        let rule_json_enc = seal_column_cached(
+            &self.crypto,
             "rules",
             rule.id.as_str(),
             "rule_json_enc",
@@ -1855,7 +2081,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_rules(&self, account_id: &AccountId) -> Result<Vec<Rule>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, rule_json_enc FROM rules
                  WHERE account_id = ?1
                  ORDER BY priority ASC, id ASC",
@@ -1866,7 +2092,7 @@ impl VaultPool {
             let mut out = Vec::new();
             for item in rows {
                 let (id, blob) = item?;
-                let json = open_column(&self.vault_key, "rules", &id, "rule_json_enc", &blob)?;
+                let json = open_column_cached(&self.crypto, "rules", &id, "rule_json_enc", &blob)?;
                 out.push(serde_json::from_slice(&json)?);
             }
             Ok(out)
@@ -1902,15 +2128,15 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let title_enc = seal_string(
-            &self.vault_key,
+        let title_enc = seal_string_cached(
+            &self.crypto,
             "snippets",
             &snippet.id,
             "title_enc",
             &snippet.title,
         )?;
-        let body_enc = seal_string(
-            &self.vault_key,
+        let body_enc = seal_string_cached(
+            &self.crypto,
             "snippets",
             &snippet.id,
             "body_enc",
@@ -1943,7 +2169,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_snippets(&self) -> Result<Vec<SnippetRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, trigger_key, title_enc, body_enc, updated_at_ms
                  FROM snippets
                  ORDER BY trigger_key ASC",
@@ -1960,8 +2186,10 @@ impl VaultPool {
             let mut out = Vec::new();
             for item in rows {
                 let (id, trigger_key, title_enc, body_enc, updated_at_ms) = item?;
-                let title = open_string(&self.vault_key, "snippets", &id, "title_enc", &title_enc)?;
-                let body = open_string(&self.vault_key, "snippets", &id, "body_enc", &body_enc)?;
+                let title =
+                    open_string_cached(&self.crypto, "snippets", &id, "title_enc", &title_enc)?;
+                let body =
+                    open_string_cached(&self.crypto, "snippets", &id, "body_enc", &body_enc)?;
                 out.push(SnippetRecord {
                     id,
                     trigger_key,
@@ -2003,8 +2231,8 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let ics_enc = seal_string(
-            &self.vault_key,
+        let ics_enc = seal_string_cached(
+            &self.crypto,
             "calendar_events",
             event.id.as_str(),
             "ics_enc",
@@ -2046,7 +2274,7 @@ impl VaultPool {
         account_id: &AccountId,
     ) -> Result<Vec<CalendarEventRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, calendar_href, uid, start_ms, end_ms, etag, ics_enc
                  FROM calendar_events
                  WHERE account_id = ?1
@@ -2068,7 +2296,7 @@ impl VaultPool {
             for item in rows {
                 let (id, acct, calendar_href, uid, start_ms, end_ms, etag, ics_enc) = item?;
                 let ics_payload =
-                    open_string(&self.vault_key, "calendar_events", &id, "ics_enc", &ics_enc)?;
+                    open_string_cached(&self.crypto, "calendar_events", &id, "ics_enc", &ics_enc)?;
                 out.push(CalendarEventRecord {
                     id: EventId::new(id),
                     account_id: AccountId::new(acct),
@@ -2116,27 +2344,27 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let email_hash = keyed_lookup_token(
-            &self.vault_key,
+        let email_hash = keyed_lookup_token_cached(
+            &self.crypto,
             &format!("contacts:{}", contact.account_id.as_str()),
             &contact.email,
         )?;
-        let display_name_enc = seal_string(
-            &self.vault_key,
+        let display_name_enc = seal_string_cached(
+            &self.crypto,
             "contacts",
             contact.id.as_str(),
             "display_name_enc",
             &contact.display_name,
         )?;
-        let email_enc = seal_string(
-            &self.vault_key,
+        let email_enc = seal_string_cached(
+            &self.crypto,
             "contacts",
             contact.id.as_str(),
             "email_enc",
             &contact.email,
         )?;
-        let vcard_enc = seal_string(
-            &self.vault_key,
+        let vcard_enc = seal_string_cached(
+            &self.crypto,
             "contacts",
             contact.id.as_str(),
             "vcard_enc",
@@ -2176,7 +2404,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_contacts(&self, account_id: &AccountId) -> Result<Vec<ContactRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, display_name_enc, email_enc, etag, vcard_enc, updated_at_ms
                  FROM contacts
                  WHERE account_id = ?1
@@ -2196,16 +2424,12 @@ impl VaultPool {
             let mut out = Vec::new();
             for item in rows {
                 let (id, acct, dn_enc, em_enc, etag, vc_enc, updated_at_ms) = item?;
-                let display_name = open_string(
-                    &self.vault_key,
-                    "contacts",
-                    &id,
-                    "display_name_enc",
-                    &dn_enc,
-                )?;
-                let email = open_string(&self.vault_key, "contacts", &id, "email_enc", &em_enc)?;
+                let display_name =
+                    open_string_cached(&self.crypto, "contacts", &id, "display_name_enc", &dn_enc)?;
+                let email =
+                    open_string_cached(&self.crypto, "contacts", &id, "email_enc", &em_enc)?;
                 let vcard_payload =
-                    open_string(&self.vault_key, "contacts", &id, "vcard_enc", &vc_enc)?;
+                    open_string_cached(&self.crypto, "contacts", &id, "vcard_enc", &vc_enc)?;
                 out.push(ContactRecord {
                     id: ContactId::new(id),
                     account_id: AccountId::new(acct),
@@ -2252,15 +2476,15 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let value_enc = seal_column(&self.vault_key, "settings_kv", key, "value_enc", value)?;
-        tx.execute(
+        let value_enc = seal_column_cached(&self.crypto, "settings_kv", key, "value_enc", value)?;
+        tx.prepare_cached(
             "INSERT INTO settings_kv (key, value_enc, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                 value_enc = excluded.value_enc,
                 updated_at_ms = excluded.updated_at_ms",
-            params![key, value_enc, now_ms],
-        )?;
+        )?
+        .execute(params![key, value_enc, now_ms])?;
         tx.commit()?;
         Ok(())
     }
@@ -2273,15 +2497,12 @@ impl VaultPool {
     pub fn get_setting(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         self.with_reader(|conn| {
             let raw: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT value_enc FROM settings_kv WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT value_enc FROM settings_kv WHERE key = ?1")?
+                .query_row(params![key], |r| r.get(0))
                 .optional()?;
             match raw {
-                Some(blob) => Ok(Some(open_column(
-                    &self.vault_key,
+                Some(blob) => Ok(Some(open_column_cached(
+                    &self.crypto,
                     "settings_kv",
                     key,
                     "value_enc",
@@ -2311,16 +2532,17 @@ impl VaultPool {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let author_enc = seal_string(&self.vault_key, "team_notes", note_id, "author_enc", author)?;
-        let body_enc = seal_string(&self.vault_key, "team_notes", note_id, "body_enc", body)?;
-        tx.execute(
+        let author_enc =
+            seal_string_cached(&self.crypto, "team_notes", note_id, "author_enc", author)?;
+        let body_enc = seal_string_cached(&self.crypto, "team_notes", note_id, "body_enc", body)?;
+        tx.prepare_cached(
             "INSERT INTO team_notes (id, thread_id, author_enc, body_enc, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(id) DO UPDATE SET
                 body_enc = excluded.body_enc,
                 updated_at_ms = excluded.updated_at_ms",
-            params![note_id, thread_id.as_str(), author_enc, body_enc, now_ms],
-        )?;
+        )?
+        .execute(params![note_id, thread_id.as_str(), author_enc, body_enc, now_ms])?;
         tx.commit()?;
         Ok(())
     }
@@ -2332,7 +2554,7 @@ impl VaultPool {
     /// Returns [`StoreError`] on database or decryption failure.
     pub fn list_team_notes(&self, thread_id: &ThreadId) -> Result<Vec<TeamNoteRecord>, StoreError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, thread_id, author_enc, body_enc, created_at_ms, updated_at_ms
                  FROM team_notes
                  WHERE thread_id = ?1
@@ -2351,14 +2573,10 @@ impl VaultPool {
             let mut out = Vec::new();
             for item in rows {
                 let (id, tid, author_enc, body_enc, created_at_ms, updated_at_ms) = item?;
-                let author = open_string(
-                    &self.vault_key,
-                    "team_notes",
-                    &id,
-                    "author_enc",
-                    &author_enc,
-                )?;
-                let body = open_string(&self.vault_key, "team_notes", &id, "body_enc", &body_enc)?;
+                let author =
+                    open_string_cached(&self.crypto, "team_notes", &id, "author_enc", &author_enc)?;
+                let body =
+                    open_string_cached(&self.crypto, "team_notes", &id, "body_enc", &body_enc)?;
                 out.push(TeamNoteRecord {
                     id,
                     thread_id: ThreadId::new(tid),
@@ -2387,6 +2605,7 @@ impl VaultPool {
                 let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
                 let c = Connection::open_with_flags(&self.db_path, ro_flags)?;
                 apply_connection_pragmas(&c, &self.vault_key)?;
+                c.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
                 c
             }
         };
@@ -2437,42 +2656,148 @@ fn extract_raw_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawThread
     })
 }
 
+fn push_placeholders(sql: &mut String, count: usize) {
+    for idx in 0..count {
+        if idx > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+}
+
+fn load_mailbox_ids_for_threads(
+    conn: &Connection,
+    thread_ids: &[&str],
+) -> Result<HashMap<String, Vec<MailboxId>>, StoreError> {
+    let mut by_thread: HashMap<String, Vec<MailboxId>> = HashMap::with_capacity(thread_ids.len());
+    if thread_ids.is_empty() {
+        return Ok(by_thread);
+    }
+
+    for chunk in thread_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+        let mut sql = String::with_capacity(180 + chunk.len() * 2);
+        sql.push_str(
+            "SELECT DISTINCT m.thread_id, mm.mailbox_id
+             FROM message_mailboxes mm
+             INNER JOIN messages m ON m.id = mm.message_id
+             WHERE m.thread_id IN (",
+        );
+        push_placeholders(&mut sql, chunk.len());
+        sql.push_str(") ORDER BY m.thread_id ASC, mm.mailbox_id ASC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for item in rows {
+            let (tid, mb_id) = item?;
+            by_thread
+                .entry(tid)
+                .or_default()
+                .push(MailboxId::new(mb_id));
+        }
+    }
+
+    Ok(by_thread)
+}
+
+fn decode_thread_summaries(
+    conn: &Connection,
+    crypto: &CachedDbCrypto,
+    rows_raw: Vec<RawThreadRow>,
+) -> Result<Vec<ThreadSummary>, StoreError> {
+    if rows_raw.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut mailboxes_by_thread = {
+        let thread_id_refs: Vec<&str> = rows_raw.iter().map(|r| r.id.as_str()).collect();
+        load_mailbox_ids_for_threads(conn, &thread_id_refs)?
+    };
+
+    let mut summaries = Vec::with_capacity(rows_raw.len());
+    for row in rows_raw {
+        let subject =
+            open_string_cached(crypto, "threads", &row.id, "subject_enc", &row.subject_enc)?;
+        let snippet =
+            open_string_cached(crypto, "threads", &row.id, "snippet_enc", &row.snippet_enc)?;
+        let part_json = open_column_cached(
+            crypto,
+            "threads",
+            &row.id,
+            "participants_enc",
+            &row.participants_enc,
+        )?;
+        let participants: Vec<EmailAddress> = serde_json::from_slice(&part_json)?;
+        let stream_category = StreamCategory::from_str(&row.stream_category)
+            .map_err(|e| StoreError::Integrity(e.to_string()))?;
+        let mailbox_ids = mailboxes_by_thread.remove(&row.id).unwrap_or_default();
+
+        summaries.push(ThreadSummary {
+            thread_id: ThreadId::new(row.id),
+            account_id: AccountId::new(row.account_id),
+            subject,
+            snippet,
+            participants,
+            message_count: u32::try_from(row.message_count).unwrap_or(0),
+            unread_count: u32::try_from(row.unread_count).unwrap_or(0),
+            has_attachments: row.has_attachments != 0,
+            is_flagged: row.is_flagged != 0,
+            is_muted: row.is_muted != 0,
+            stream_category,
+            latest_timestamp_ms: row.latest_timestamp_ms,
+            latest_message_id: MessageId::new(row.latest_message_id),
+            mailbox_ids,
+        });
+    }
+
+    Ok(summaries)
+}
+
 fn upsert_message_tx(
     tx: &Transaction<'_>,
-    vault_key: &SecretKeyBytes,
+    crypto: &CachedDbCrypto,
     msg: &MessageRecord,
     links: &[MailboxLink],
 ) -> Result<MessageId, StoreError> {
     // Ensure parent thread placeholder exists before inserting into `messages` (FK enforced).
-    let empty_parts = serde_json::to_vec(&Vec::<EmailAddress>::new())?;
-    let placeholder_subj = seal_string(
-        vault_key,
-        "threads",
-        msg.thread_id.as_str(),
-        "subject_enc",
-        &msg.subject,
-    )?;
-    let placeholder_snip = seal_string(
-        vault_key,
-        "threads",
-        msg.thread_id.as_str(),
-        "snippet_enc",
-        &msg.snippet,
-    )?;
-    let placeholder_parts = seal_column(
-        vault_key,
-        "threads",
-        msg.thread_id.as_str(),
-        "participants_enc",
-        &empty_parts,
-    )?;
+    // Skip sealing 3 AEAD placeholder columns when the thread row already exists.
+    let thread_exists = tx
+        .prepare_cached("SELECT 1 FROM threads WHERE id = ?1")?
+        .query_row(params![msg.thread_id.as_str()], |_| Ok(()))
+        .optional()?
+        .is_some();
 
-    tx.execute(
-        "INSERT OR IGNORE INTO threads
-            (id, account_id, subject_enc, snippet_enc, participants_enc, stream_category,
-             latest_timestamp_ms, latest_message_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
+    if !thread_exists {
+        let placeholder_subj = seal_string_cached(
+            crypto,
+            "threads",
+            msg.thread_id.as_str(),
+            "subject_enc",
+            &msg.subject,
+        )?;
+        let placeholder_snip = seal_string_cached(
+            crypto,
+            "threads",
+            msg.thread_id.as_str(),
+            "snippet_enc",
+            &msg.snippet,
+        )?;
+        let placeholder_parts = seal_column_cached(
+            crypto,
+            "threads",
+            msg.thread_id.as_str(),
+            "participants_enc",
+            b"[]",
+        )?;
+
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO threads
+                (id, account_id, subject_enc, snippet_enc, participants_enc, stream_category,
+                 latest_timestamp_ms, latest_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
             msg.thread_id.as_str(),
             msg.account_id.as_str(),
             placeholder_subj,
@@ -2481,16 +2806,18 @@ fn upsert_message_tx(
             msg.stream_category.as_str(),
             msg.date_ms,
             msg.id.as_str(),
-        ],
-    )?;
+        ])?;
+    }
 
     // Deduplicate by (account_id, canonical_msg_id) ONLY when content matches (for example a
     // multi-label Gmail/JMAP message appearing in Inbox and All Mail). If a different message
     // arrives claiming the same sender-supplied Message-ID with a distinct raw blob hash, NEVER
     // overwrite the original message: store it under a hash-disambiguated canonical key instead.
     let existing_row: Option<(String, Option<String>)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT id, raw_blob_hash FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
+        )?
+        .query_row(
             params![msg.account_id.as_str(), msg.canonical_msg_id.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2504,11 +2831,12 @@ fn upsert_message_tx(
                 let suffix = &new_hash.as_str()[..new_hash.as_str().len().min(16)];
                 let disambiguated = format!("{}#sha256:{suffix}", msg.canonical_msg_id.as_str());
                 let disamb_existing: Option<String> = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT id FROM messages WHERE account_id = ?1 AND canonical_msg_id = ?2",
-                        params![msg.account_id.as_str(), &disambiguated],
-                        |r| r.get(0),
-                    )
+                    )?
+                    .query_row(params![msg.account_id.as_str(), &disambiguated], |r| {
+                        r.get(0)
+                    })
                     .optional()?;
                 let id = disamb_existing.unwrap_or_else(|| {
                     if msg.id.as_str() == existing_id {
@@ -2526,58 +2854,58 @@ fn upsert_message_tx(
             ),
         };
 
-    let subject_enc = seal_string(
-        vault_key,
+    let subject_enc = seal_string_cached(
+        crypto,
         "messages",
         &effective_id,
         "subject_enc",
         &msg.subject,
     )?;
-    let from_enc = seal_column(
-        vault_key,
+    let from_enc = seal_column_cached(
+        crypto,
         "messages",
         &effective_id,
         "from_enc",
         &serde_json::to_vec(&msg.from)?,
     )?;
-    let to_enc = seal_column(
-        vault_key,
+    let to_enc = seal_column_cached(
+        crypto,
         "messages",
         &effective_id,
         "to_enc",
         &serde_json::to_vec(&msg.to)?,
     )?;
-    let cc_enc = seal_column(
-        vault_key,
+    let cc_enc = seal_column_cached(
+        crypto,
         "messages",
         &effective_id,
         "cc_enc",
         &serde_json::to_vec(&msg.cc)?,
     )?;
-    let bcc_enc = seal_column(
-        vault_key,
+    let bcc_enc = seal_column_cached(
+        crypto,
         "messages",
         &effective_id,
         "bcc_enc",
         &serde_json::to_vec(&msg.bcc)?,
     )?;
-    let reply_to_enc = seal_column(
-        vault_key,
+    let reply_to_enc = seal_column_cached(
+        crypto,
         "messages",
         &effective_id,
         "reply_to_enc",
         &serde_json::to_vec(&msg.reply_to)?,
     )?;
-    let snippet_enc = seal_string(
-        vault_key,
+    let snippet_enc = seal_string_cached(
+        crypto,
         "messages",
         &effective_id,
         "snippet_enc",
         &msg.snippet,
     )?;
     let body_plain_enc = match &msg.body_plain {
-        Some(text) => Some(seal_string(
-            vault_key,
+        Some(text) => Some(seal_string_cached(
+            crypto,
             "messages",
             &effective_id,
             "body_plain_enc",
@@ -2586,8 +2914,8 @@ fn upsert_message_tx(
         None => None,
     };
     let body_html_enc = match &msg.body_html {
-        Some(html) => Some(seal_string(
-            vault_key,
+        Some(html) => Some(seal_string_cached(
+            crypto,
             "messages",
             &effective_id,
             "body_html_enc",
@@ -2597,7 +2925,7 @@ fn upsert_message_tx(
     };
     let references_json = serde_json::to_string(&msg.references)?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO messages
             (id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
              cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms, received_ms,
@@ -2613,63 +2941,67 @@ fn upsert_message_tx(
             flags = excluded.flags,
             stream_category = excluded.stream_category,
             sender_decision = excluded.sender_decision",
-        params![
-            &effective_id,
-            msg.account_id.as_str(),
-            msg.thread_id.as_str(),
-            &effective_canonical_msg_id,
-            subject_enc,
-            from_enc,
-            to_enc,
-            cc_enc,
-            bcc_enc,
-            reply_to_enc,
-            msg.in_reply_to.as_deref(),
-            references_json,
-            msg.date_ms,
-            msg.received_ms,
-            snippet_enc,
-            body_plain_enc,
-            body_html_enc,
-            msg.raw_blob_hash.as_ref().map(BlobHash::as_str),
-            i64::try_from(msg.size_bytes).unwrap_or(i64::MAX),
-            i64::from(msg.flags.bits()),
-            msg.stream_category.as_str(),
-            msg.sender_decision.as_str(),
-        ],
-    )?;
+    )?
+    .execute(params![
+        &effective_id,
+        msg.account_id.as_str(),
+        msg.thread_id.as_str(),
+        &effective_canonical_msg_id,
+        subject_enc,
+        from_enc,
+        to_enc,
+        cc_enc,
+        bcc_enc,
+        reply_to_enc,
+        msg.in_reply_to.as_deref(),
+        references_json,
+        msg.date_ms,
+        msg.received_ms,
+        snippet_enc,
+        body_plain_enc,
+        body_html_enc,
+        msg.raw_blob_hash.as_ref().map(BlobHash::as_str),
+        i64::try_from(msg.size_bytes).unwrap_or(i64::MAX),
+        i64::from(msg.flags.bits()),
+        msg.stream_category.as_str(),
+        msg.sender_decision.as_str(),
+    ])?;
 
-    for link in links {
-        tx.execute(
+    if !links.is_empty() {
+        let mut link_stmt = tx.prepare_cached(
             "INSERT INTO message_mailboxes (message_id, mailbox_id, remote_uid, mod_seq)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(message_id, mailbox_id) DO UPDATE SET
                 remote_uid = COALESCE(excluded.remote_uid, message_mailboxes.remote_uid),
                 mod_seq = COALESCE(excluded.mod_seq, message_mailboxes.mod_seq)",
-            params![
+        )?;
+        for link in links {
+            link_stmt.execute(params![
                 &effective_id,
                 link.mailbox_id.as_str(),
                 link.remote_uid.map(i64::from),
                 link.mod_seq.and_then(|v| i64::try_from(v).ok()),
-            ],
-        )?;
+            ])?;
+        }
     }
 
-    for att in &msg.attachments {
-        let filename_enc = seal_string(
-            vault_key,
-            "attachments",
-            att.id.as_str(),
-            "filename_enc",
-            &att.filename,
-        )?;
-        tx.execute(
+    if !msg.attachments.is_empty() {
+        let mut att_stmt = tx.prepare_cached(
             "INSERT INTO attachments
                 (id, message_id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                 blob_hash = COALESCE(excluded.blob_hash, attachments.blob_hash)",
-            params![
+        )?;
+        for att in &msg.attachments {
+            let filename_enc = seal_string_cached(
+                crypto,
+                "attachments",
+                att.id.as_str(),
+                "filename_enc",
+                &att.filename,
+            )?;
+            att_stmt.execute(params![
                 att.id.as_str(),
                 &effective_id,
                 filename_enc,
@@ -2678,8 +3010,8 @@ fn upsert_message_tx(
                 i64::try_from(att.size_bytes).unwrap_or(i64::MAX),
                 i64::from(att.is_inline),
                 att.blob_hash.as_ref().map(BlobHash::as_str),
-            ],
-        )?;
+            ])?;
+        }
     }
 
     Ok(MessageId::new(effective_id))
@@ -2687,12 +3019,12 @@ fn upsert_message_tx(
 
 fn refresh_thread_summary_tx(
     tx: &Transaction<'_>,
-    vault_key: &SecretKeyBytes,
+    crypto: &CachedDbCrypto,
     thread_id: &ThreadId,
 ) -> Result<(), StoreError> {
     let mut rows = Vec::new();
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT id, subject_enc, snippet_enc, from_enc, date_ms, flags, stream_category
              FROM messages
              WHERE thread_id = ?1
@@ -2730,8 +3062,10 @@ fn refresh_thread_summary_tx(
     let latest_id = latest.0.clone();
     let latest_ts = latest.4;
     let latest_stream = latest.6.clone();
-    let latest_subject = open_string(vault_key, "messages", &latest.0, "subject_enc", &latest.1)?;
-    let latest_snippet = open_string(vault_key, "messages", &latest.0, "snippet_enc", &latest.2)?;
+    let latest_subject =
+        open_string_cached(crypto, "messages", &latest.0, "subject_enc", &latest.1)?;
+    let latest_snippet =
+        open_string_cached(crypto, "messages", &latest.0, "snippet_enc", &latest.2)?;
 
     for (msg_id, _, _, from_enc, _, raw_flags, _) in &rows {
         let flags = MessageFlags::from_bits_truncate(u32::try_from(*raw_flags).unwrap_or(0));
@@ -2747,7 +3081,7 @@ fn refresh_thread_summary_tx(
         if flags.contains(MessageFlags::MUTED) {
             is_muted = 1;
         }
-        let from_bytes = open_column(vault_key, "messages", msg_id, "from_enc", from_enc)?;
+        let from_bytes = open_column_cached(crypto, "messages", msg_id, "from_enc", from_enc)?;
         let from_addr: EmailAddress = serde_json::from_slice(&from_bytes)?;
         let norm = from_addr.normalized_address();
         if seen_addrs.insert(norm) {
@@ -2755,29 +3089,29 @@ fn refresh_thread_summary_tx(
         }
     }
 
-    let subject_enc = seal_string(
-        vault_key,
+    let subject_enc = seal_string_cached(
+        crypto,
         "threads",
         thread_id.as_str(),
         "subject_enc",
         &latest_subject,
     )?;
-    let snippet_enc = seal_string(
-        vault_key,
+    let snippet_enc = seal_string_cached(
+        crypto,
         "threads",
         thread_id.as_str(),
         "snippet_enc",
         &latest_snippet,
     )?;
-    let participants_enc = seal_column(
-        vault_key,
+    let participants_enc = seal_column_cached(
+        crypto,
         "threads",
         thread_id.as_str(),
         "participants_enc",
         &serde_json::to_vec(&participants)?,
     )?;
 
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE threads
          SET subject_enc = ?1,
              snippet_enc = ?2,
@@ -2791,69 +3125,83 @@ fn refresh_thread_summary_tx(
              latest_timestamp_ms = ?10,
              latest_message_id = ?11
          WHERE id = ?12",
-        params![
-            subject_enc,
-            snippet_enc,
-            participants_enc,
-            message_count,
-            unread_count,
-            has_attachments,
-            is_flagged,
-            is_muted,
-            latest_stream,
-            latest_ts,
-            latest_id,
-            thread_id.as_str(),
-        ],
-    )?;
+    )?
+    .execute(params![
+        subject_enc,
+        snippet_enc,
+        participants_enc,
+        message_count,
+        unread_count,
+        has_attachments,
+        is_flagged,
+        is_muted,
+        latest_stream,
+        latest_ts,
+        latest_id,
+        thread_id.as_str(),
+    ])?;
 
     Ok(())
 }
 
-fn load_message_by_id(
-    conn: &Connection,
-    vault_key: &SecretKeyBytes,
-    message_id: &MessageId,
-) -> Result<Option<MessageRecord>, StoreError> {
-    let row = conn
-        .query_row(
-            "SELECT id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
-                    cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms,
-                    received_ms, snippet_enc, body_plain_enc, body_html_enc, raw_blob_hash,
-                    size_bytes, flags, stream_category, sender_decision
-             FROM messages
-             WHERE id = ?1",
-            params![message_id.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                    r.get::<_, Vec<u8>>(7)?,
-                    r.get::<_, Vec<u8>>(8)?,
-                    r.get::<_, Vec<u8>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, Vec<u8>>(14)?,
-                    r.get::<_, Option<Vec<u8>>>(15)?,
-                    r.get::<_, Option<Vec<u8>>>(16)?,
-                    r.get::<_, Option<String>>(17)?,
-                    r.get::<_, i64>(18)?,
-                    r.get::<_, i64>(19)?,
-                    r.get::<_, String>(20)?,
-                    r.get::<_, String>(21)?,
-                ))
-            },
-        )
-        .optional()?;
+struct RawMessageRow {
+    id: String,
+    account_id: String,
+    thread_id: String,
+    canonical_msg_id: String,
+    subject_enc: Vec<u8>,
+    from_enc: Vec<u8>,
+    to_enc: Vec<u8>,
+    cc_enc: Vec<u8>,
+    bcc_enc: Vec<u8>,
+    reply_to_enc: Vec<u8>,
+    in_reply_to: Option<String>,
+    references_json: String,
+    date_ms: i64,
+    received_ms: i64,
+    snippet_enc: Vec<u8>,
+    body_plain_enc: Option<Vec<u8>>,
+    body_html_enc: Option<Vec<u8>>,
+    raw_blob_hash: Option<String>,
+    size_bytes: i64,
+    raw_flags: i64,
+    stream_str: String,
+    decision_str: String,
+}
 
-    let Some((
+fn extract_raw_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessageRow> {
+    Ok(RawMessageRow {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        canonical_msg_id: r.get(3)?,
+        subject_enc: r.get(4)?,
+        from_enc: r.get(5)?,
+        to_enc: r.get(6)?,
+        cc_enc: r.get(7)?,
+        bcc_enc: r.get(8)?,
+        reply_to_enc: r.get(9)?,
+        in_reply_to: r.get(10)?,
+        references_json: r.get(11)?,
+        date_ms: r.get(12)?,
+        received_ms: r.get(13)?,
+        snippet_enc: r.get(14)?,
+        body_plain_enc: r.get(15)?,
+        body_html_enc: r.get(16)?,
+        raw_blob_hash: r.get(17)?,
+        size_bytes: r.get(18)?,
+        raw_flags: r.get(19)?,
+        stream_str: r.get(20)?,
+        decision_str: r.get(21)?,
+    })
+}
+
+fn decode_message_row(
+    crypto: &CachedDbCrypto,
+    row: RawMessageRow,
+    attachments: Vec<AttachmentMeta>,
+) -> Result<MessageRecord, StoreError> {
+    let RawMessageRow {
         id,
         account_id,
         thread_id,
@@ -2876,34 +3224,33 @@ fn load_message_by_id(
         raw_flags,
         stream_str,
         decision_str,
-    )) = row
-    else {
-        return Ok(None);
-    };
+    } = row;
 
-    let subject = open_string(vault_key, "messages", &id, "subject_enc", &subject_enc)?;
-    let from: EmailAddress = serde_json::from_slice(&open_column(
-        vault_key, "messages", &id, "from_enc", &from_enc,
+    let subject = open_string_cached(crypto, "messages", &id, "subject_enc", &subject_enc)?;
+    let from: EmailAddress = serde_json::from_slice(&open_column_cached(
+        crypto, "messages", &id, "from_enc", &from_enc,
     )?)?;
-    let to: Vec<EmailAddress> =
-        serde_json::from_slice(&open_column(vault_key, "messages", &id, "to_enc", &to_enc)?)?;
-    let cc: Vec<EmailAddress> =
-        serde_json::from_slice(&open_column(vault_key, "messages", &id, "cc_enc", &cc_enc)?)?;
-    let bcc: Vec<EmailAddress> = serde_json::from_slice(&open_column(
-        vault_key, "messages", &id, "bcc_enc", &bcc_enc,
+    let to: Vec<EmailAddress> = serde_json::from_slice(&open_column_cached(
+        crypto, "messages", &id, "to_enc", &to_enc,
     )?)?;
-    let reply_to: Vec<EmailAddress> = serde_json::from_slice(&open_column(
-        vault_key,
+    let cc: Vec<EmailAddress> = serde_json::from_slice(&open_column_cached(
+        crypto, "messages", &id, "cc_enc", &cc_enc,
+    )?)?;
+    let bcc: Vec<EmailAddress> = serde_json::from_slice(&open_column_cached(
+        crypto, "messages", &id, "bcc_enc", &bcc_enc,
+    )?)?;
+    let reply_to: Vec<EmailAddress> = serde_json::from_slice(&open_column_cached(
+        crypto,
         "messages",
         &id,
         "reply_to_enc",
         &reply_to_enc,
     )?)?;
     let references: Vec<String> = serde_json::from_str(&references_json)?;
-    let snippet = open_string(vault_key, "messages", &id, "snippet_enc", &snippet_enc)?;
+    let snippet = open_string_cached(crypto, "messages", &id, "snippet_enc", &snippet_enc)?;
     let body_plain = match body_plain_enc {
-        Some(blob) => Some(open_string(
-            vault_key,
+        Some(blob) => Some(open_string_cached(
+            crypto,
             "messages",
             &id,
             "body_plain_enc",
@@ -2912,8 +3259,8 @@ fn load_message_by_id(
         None => None,
     };
     let body_html = match body_html_enc {
-        Some(blob) => Some(open_string(
-            vault_key,
+        Some(blob) => Some(open_string_cached(
+            crypto,
             "messages",
             &id,
             "body_html_enc",
@@ -2926,40 +3273,7 @@ fn load_message_by_id(
     let sender_decision = SenderDecision::from_str(&decision_str)
         .map_err(|e| StoreError::Integrity(e.to_string()))?;
 
-    let mut att_stmt = conn.prepare(
-        "SELECT id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash
-         FROM attachments
-         WHERE message_id = ?1
-         ORDER BY id ASC",
-    )?;
-    let att_rows = att_stmt.query_map(params![&id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Vec<u8>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
-    })?;
-    let mut attachments = Vec::new();
-    for item in att_rows {
-        let (aid, fn_enc, content_type, content_id, sz, inline, bhash) = item?;
-        let filename = open_string(vault_key, "attachments", &aid, "filename_enc", &fn_enc)?;
-        attachments.push(AttachmentMeta {
-            id: AttachmentId::new(aid),
-            message_id: MessageId::new(id.clone()),
-            filename,
-            content_type,
-            content_id,
-            size_bytes: u64::try_from(sz).unwrap_or(0),
-            is_inline: inline != 0,
-            blob_hash: bhash.map(BlobHash::new),
-        });
-    }
-
-    Ok(Some(MessageRecord {
+    Ok(MessageRecord {
         id: MessageId::new(id),
         account_id: AccountId::new(account_id),
         thread_id: ThreadId::new(thread_id),
@@ -2983,7 +3297,64 @@ fn load_message_by_id(
         stream_category,
         sender_decision,
         attachments,
-    }))
+    })
+}
+
+fn load_message_by_id(
+    conn: &Connection,
+    crypto: &CachedDbCrypto,
+    message_id: &MessageId,
+) -> Result<Option<MessageRecord>, StoreError> {
+    let row = conn
+        .prepare_cached(
+            "SELECT id, account_id, thread_id, canonical_msg_id, subject_enc, from_enc, to_enc,
+                    cc_enc, bcc_enc, reply_to_enc, in_reply_to, references_json, date_ms,
+                    received_ms, snippet_enc, body_plain_enc, body_html_enc, raw_blob_hash,
+                    size_bytes, flags, stream_category, sender_decision
+             FROM messages
+             WHERE id = ?1",
+        )?
+        .query_row(params![message_id.as_str()], extract_raw_message_row)
+        .optional()?;
+
+    let Some(raw) = row else {
+        return Ok(None);
+    };
+
+    let mut att_stmt = conn.prepare_cached(
+        "SELECT id, filename_enc, content_type, content_id, size_bytes, is_inline, blob_hash
+         FROM attachments
+         WHERE message_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let att_rows = att_stmt.query_map(params![&raw.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut attachments = Vec::new();
+    for item in att_rows {
+        let (aid, fn_enc, content_type, content_id, sz, inline, bhash) = item?;
+        let filename = open_string_cached(crypto, "attachments", &aid, "filename_enc", &fn_enc)?;
+        attachments.push(AttachmentMeta {
+            id: AttachmentId::new(aid),
+            message_id: MessageId::new(raw.id.clone()),
+            filename,
+            content_type,
+            content_id,
+            size_bytes: u64::try_from(sz).unwrap_or(0),
+            is_inline: inline != 0,
+            blob_hash: bhash.map(BlobHash::new),
+        });
+    }
+
+    Ok(Some(decode_message_row(crypto, raw, attachments)?))
 }
 
 type RawDraftRow = (
@@ -2998,10 +3369,7 @@ type RawDraftRow = (
     i64,
 );
 
-fn decode_draft_row(
-    vault_key: &SecretKeyBytes,
-    row: RawDraftRow,
-) -> Result<DraftRecord, StoreError> {
+fn decode_draft_row(crypto: &CachedDbCrypto, row: RawDraftRow) -> Result<DraftRecord, StoreError> {
     let (
         id,
         account_id,
@@ -3013,18 +3381,18 @@ fn decode_draft_row(
         attachments_enc,
         updated_at_ms,
     ) = row;
-    let subject = open_string(vault_key, "drafts", &id, "subject_enc", &subject_enc)?;
-    let recipients: DraftRecipientsBundle = serde_json::from_slice(&open_column(
-        vault_key,
+    let subject = open_string_cached(crypto, "drafts", &id, "subject_enc", &subject_enc)?;
+    let recipients: DraftRecipientsBundle = serde_json::from_slice(&open_column_cached(
+        crypto,
         "drafts",
         &id,
         "recipients_enc",
         &recipients_enc,
     )?)?;
-    let body_plain = open_string(vault_key, "drafts", &id, "body_plain_enc", &body_plain_enc)?;
+    let body_plain = open_string_cached(crypto, "drafts", &id, "body_plain_enc", &body_plain_enc)?;
     let body_html = match body_html_enc {
-        Some(blob) => Some(open_string(
-            vault_key,
+        Some(blob) => Some(open_string_cached(
+            crypto,
             "drafts",
             &id,
             "body_html_enc",
@@ -3032,8 +3400,8 @@ fn decode_draft_row(
         )?),
         None => None,
     };
-    let attachment_refs: Vec<String> = serde_json::from_slice(&open_column(
-        vault_key,
+    let attachment_refs: Vec<String> = serde_json::from_slice(&open_column_cached(
+        crypto,
         "drafts",
         &id,
         "attachments_enc",

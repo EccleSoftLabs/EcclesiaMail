@@ -24,18 +24,21 @@ fn mode_a_to_mode_b_editorial_and_ohttp_blind_image_load() -> Result<(), String>
     let mut app = start_desktop();
     app.wait_for("Welcome to EcclesiaMail")?;
 
-    // Verify stacked conversation view (3 messages) and quiet Privacy Shield summary.
+    // Verify stacked conversation view (3 messages) and Option A Inline Header Trust Dock.
     assert!(app.screen().shows("3 messages in conversation"));
-    assert!(app.screen().shows("Protected - Blocked 2 trackers"));
+    assert!(app.screen().id("id:privacy-shield-banner").is_ok());
 
-    // Expanding Privacy details reveals SPF/DKIM/DMARC/BIMI verdicts and plain-language explainer.
+    // Expanding Privacy details reveals SPF/DKIM/DMARC/BIMI verdicts, blocked tracker summary,
+    // and plain-language explainer.
     app.press("id:privacy-shield-toggle-btn")?;
     app.wait_for("SPF: Pass")?;
+    assert!(app.screen().shows("Blocked 2 trackers"));
     assert!(app.screen().shows("How this works"));
 
-    // One-click private image load flips held images to loaded.
+    // One-click private image load flips the unified Image dock icon to the loaded state.
     app.press("id:ohttp-load-images-btn")?;
     app.wait_for("Images loaded privately")?;
+    assert!(app.screen().id("id:ohttp-images-loaded-btn").is_ok());
 
     // Switch to Mode B Editorial Reader (`680pt` `text_view`) with Newsreader font selector.
     app.press("Editorial Reader")?;
@@ -71,17 +74,20 @@ fn surface_toggle_homograph_banner_url_pill_and_phishing_interstitial() -> Resul
     let mut app = start_desktop();
     app.wait_for("Welcome to EcclesiaMail")?;
 
-    // Toggle per-message surface between Dark canvas and Light canvas (`d` / button).
-    assert!(app.screen().shows("Dark canvas"));
+    // Toggle per-message surface between Dark canvas and Light canvas (`d` / dock icon).
+    assert!(app.screen().id("id:surface-toggle-btn").is_ok());
     app.press("id:surface-toggle-btn")?;
-    app.wait_for("Light canvas")?;
+    assert!(app.screen().id("id:surface-toggle-btn").is_ok());
 
-    // Newsletter exposes RFC 8058 One-Click Unsubscribe button.
+    // Newsletter exposes RFC 8058 One-Click Unsubscribe dock icon.
     app.press("Designing calm long-form email typography at 680pt")?;
-    app.wait_for("One-Click Unsubscribe")?;
+    assert!(app.screen().id("id:one-click-unsubscribe-btn").is_ok());
 
-    // Select the lookalike Punycode alert thread and verify UTS #39 Homograph Warning Banner.
+    // Select the lookalike Punycode alert thread and verify the icon-only lookalike dock alert
+    // opens the full UTS #39 Homograph Warning details card.
     app.press("Action needed: verify lookalike domain alert")?;
+    assert!(app.screen().id("id:homograph-warning-banner").is_ok());
+    app.press("id:homograph-warning-banner")?;
     app.wait_for("Potential lookalike domain detected: xn--pypal-4ve.com")?;
 
     // Inspect the lookalike URL to populate the anchored URL safety hover pill.

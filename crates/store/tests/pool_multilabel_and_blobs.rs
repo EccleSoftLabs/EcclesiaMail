@@ -1,5 +1,6 @@
 //! Integration tests for dual-writer WAL VaultPool, multi-label deduplication, tombstones, BlobStore LRU, and ephemeral guards.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -977,4 +978,512 @@ fn blob_store_uses_keyed_hmac_filenames_and_skips_disk_writes_on_reads() {
         ledger_after_flush, ledger_after_clean_drop,
         "dropping a clean BlobStore must not rewrite blob_ledger.enc"
     );
+}
+
+#[test]
+fn cached_db_crypto_matches_free_functions_and_supports_legacy_emf1() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    use ecclesiamail_store::schema::{
+        CachedDbCrypto, keyed_lookup_token, keyed_lookup_token_cached, open_column,
+        open_column_cached, seal_column, seal_column_cached,
+    };
+
+    let key = SecretKeyBytes::generate();
+    let wrong_key = SecretKeyBytes::generate();
+    let crypto = CachedDbCrypto::new(&key).expect("derive cached db crypto");
+    let wrong_crypto = CachedDbCrypto::new(&wrong_key).expect("derive wrong cached db crypto");
+
+    // Debug output must never leak raw key hex bytes.
+    let debug_str = format!("{crypto:?}");
+    let key_hex = key.to_hex_zeroizing();
+    assert!(
+        !debug_str.contains(key_hex.as_str()),
+        "CachedDbCrypto Debug output must redact key material"
+    );
+
+    // Keyed lookup tokens must be byte-for-byte identical for short and >128-byte inputs.
+    let long_value = format!("  {}@Example.ORG  ", "VeryLongUserNameSegment".repeat(8));
+    for (domain, value) in [
+        ("accounts-email", "  Alice.Smith@Example.ORG "),
+        ("sender-gate:acct-1", "bob@partner.example"),
+        ("contacts:acct-9", long_value.as_str()),
+    ] {
+        let legacy_tok = keyed_lookup_token(&key, domain, value).expect("free lookup token");
+        let cached_tok =
+            keyed_lookup_token_cached(&crypto, domain, value).expect("cached lookup token");
+        assert_eq!(
+            legacy_tok, cached_tok,
+            "lookup token mismatch for domain={domain}"
+        );
+    }
+
+    // Cross-decrypt between free functions and cached functions for normal and >256-byte AADs.
+    let long_row_id = "r".repeat(300);
+    for (table, row_id, column, plaintext) in [
+        (
+            "messages",
+            "msg-1",
+            "subject_enc",
+            b"Quarterly Review".as_slice(),
+        ),
+        (
+            "threads",
+            long_row_id.as_str(),
+            "participants_enc",
+            b"[{\"address\":\"a@b.c\"}]".as_slice(),
+        ),
+    ] {
+        let ct_cached =
+            seal_column_cached(&crypto, table, row_id, column, plaintext).expect("seal cached");
+        assert_eq!(&ct_cached[..4], b"EMF2");
+        let pt_via_free =
+            open_column(&key, table, row_id, column, &ct_cached).expect("open via free");
+        assert_eq!(pt_via_free.as_slice(), plaintext);
+
+        let ct_free = seal_column(&key, table, row_id, column, plaintext).expect("seal free");
+        let pt_via_cached =
+            open_column_cached(&crypto, table, row_id, column, &ct_free).expect("open via cached");
+        assert_eq!(pt_via_cached.as_slice(), plaintext);
+
+        // Wrong AAD or wrong key must fail authentication.
+        assert!(matches!(
+            open_column_cached(&crypto, table, row_id, "other_col", &ct_cached),
+            Err(StoreError::InvalidVaultKey)
+        ));
+        assert!(matches!(
+            open_column_cached(&wrong_crypto, table, row_id, column, &ct_cached),
+            Err(StoreError::InvalidVaultKey)
+        ));
+    }
+
+    // Legacy EMF1 envelopes sealed directly with vault_key must decrypt cleanly via open_column_cached.
+    let legacy_cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes()).expect("legacy cipher");
+    let nonce = [0x5Au8; 24];
+    let legacy_pt = b"legacy v1 envelope payload";
+    let legacy_ct = legacy_cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: legacy_pt.as_slice(),
+                aad: b"rules:rule-1:rule_json_enc",
+            },
+        )
+        .expect("encrypt legacy EMF1");
+    let mut emf1 = Vec::with_capacity(4 + 24 + legacy_ct.len());
+    emf1.extend_from_slice(b"EMF1");
+    emf1.extend_from_slice(&nonce);
+    emf1.extend_from_slice(&legacy_ct);
+
+    let pt_free = open_column(&key, "rules", "rule-1", "rule_json_enc", &emf1).expect("free EMF1");
+    let pt_cached = open_column_cached(&crypto, "rules", "rule-1", "rule_json_enc", &emf1)
+        .expect("cached EMF1");
+    assert_eq!(pt_free.as_slice(), legacy_pt);
+    assert_eq!(pt_cached.as_slice(), legacy_pt);
+}
+
+#[test]
+fn blob_store_put_deferred_deduplicates_before_disk_io_and_upgrades_retention() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = SecretKeyBytes::generate();
+    // Each 1024-byte payload encrypts to 1068 bytes; cap 1500 holds 1 cacheable blob, while pinned stays.
+    let store = BlobStore::open(dir.path(), &key, 1024 * 1024).expect("open blob store");
+    let ledger_path = dir.path().join("blob_ledger.enc");
+
+    let payload_a = vec![0x11u8; 1024];
+    let payload_b = vec![0x22u8; 1024];
+
+    let hash_a = store
+        .put_deferred(&payload_a, BlobRetention::Cacheable)
+        .expect("put_deferred A");
+    let hash_b = store
+        .put_deferred(&payload_b, BlobRetention::Cacheable)
+        .expect("put_deferred B");
+
+    // put_deferred must not flush blob_ledger.enc per blob.
+    assert!(
+        !ledger_path.exists(),
+        "put_deferred must defer saving blob_ledger.enc until flush_ledger()"
+    );
+    assert!(store.contains(&hash_a));
+    assert!(store.contains(&hash_b));
+
+    store.flush_ledger().expect("flush deferred ledger");
+    assert!(ledger_path.exists(), "flush_ledger must persist ledger");
+    let ledger_after_first_flush = std::fs::read(&ledger_path).expect("read ledger");
+
+    // Locate the encrypted file for A before duplicate puts so we can prove zero rewrite/fsync.
+    let find_all_eblobs = |root: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(root).expect("read root") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                for sub in std::fs::read_dir(&p).expect("read shard") {
+                    let sp = sub.expect("sub").path();
+                    if sp
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("eblob"))
+                    {
+                        out.push((sp.clone(), std::fs::read(&sp).expect("read eblob")));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let eblobs_before = find_all_eblobs(dir.path());
+    assert_eq!(eblobs_before.len(), 2);
+
+    // Duplicate put_deferred (upgrading A to Pinned) and duplicate put must NOT rewrite any file.
+    let dup_a1 = store
+        .put_deferred(&payload_a, BlobRetention::Pinned)
+        .expect("dup put_deferred A");
+    let dup_a2 = store
+        .put(&payload_a, BlobRetention::Cacheable)
+        .expect("dup put A");
+    assert_eq!(dup_a1, hash_a);
+    assert_eq!(dup_a2, hash_a);
+
+    let eblobs_after = find_all_eblobs(dir.path());
+    assert_eq!(
+        eblobs_before, eblobs_after,
+        "duplicate puts must not rewrite encrypted blob files on disk"
+    );
+    let ledger_after_dups = std::fs::read(&ledger_path).expect("read ledger after dups");
+    assert_eq!(
+        ledger_after_first_flush, ledger_after_dups,
+        "duplicate puts must not fsync/rewrite blob_ledger.enc immediately"
+    );
+
+    store.flush_ledger().expect("flush upgraded retention");
+    drop(store);
+
+    // Reopen with tight cap (1500 bytes): cacheable B is evicted while Pinned A survives.
+    let tight = BlobStore::open(dir.path(), &key, 1500).expect("reopen with tight cap");
+    let stats = tight.evict_to_cap().expect("evict to cap");
+    assert_eq!(stats.blobs_evicted, 1);
+    assert!(
+        tight.contains(&hash_a),
+        "blob A upgraded to Pinned via dedup must survive eviction"
+    );
+    assert!(!tight.contains(&hash_b), "cacheable blob B must be evicted");
+    assert_eq!(
+        tight
+            .get(&hash_a)
+            .expect("get A")
+            .expect("A present")
+            .as_slice(),
+        payload_a.as_slice()
+    );
+}
+
+#[test]
+fn fast_mailbox_queries_batch_summaries_mark_thread_read_and_batched_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("vault.db");
+    let key = SecretKeyBytes::generate();
+    let pool = VaultPool::open(&db_path, &key).expect("open vault");
+
+    let acct = AccountId::new("acct-fast");
+    let mb_inbox = MailboxId::new("mb-inbox");
+    let mb_work = MailboxId::new("mb-work");
+
+    pool.upsert_account(&sample_account("acct-fast"), None)
+        .expect("account");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-inbox",
+        "acct-fast",
+        "INBOX",
+        MailboxRole::Inbox,
+    ))
+    .expect("inbox");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-work",
+        "acct-fast",
+        "Work",
+        MailboxRole::Custom,
+    ))
+    .expect("work");
+
+    // Empty input returns empty Vec immediately.
+    assert!(
+        pool.get_thread_summaries_by_ids(&[])
+            .expect("empty ids")
+            .is_empty()
+    );
+
+    // Thread 1: two unread messages with multiple attachments, spanning Inbox and Work.
+    let mut msg_1a = sample_message(
+        "msg-1a",
+        "acct-fast",
+        "thr-1",
+        "cmid-1a@example.org",
+        "Design Spec",
+        "First message in thread 1",
+        1_700_000_010_000,
+    );
+    msg_1a.flags = MessageFlags::HAS_ATTACHMENTS;
+    msg_1a.attachments = vec![
+        AttachmentMeta {
+            id: AttachmentId::new("att-1a-1"),
+            message_id: msg_1a.id.clone(),
+            filename: "spec.pdf".to_owned(),
+            content_type: "application/pdf".to_owned(),
+            content_id: None,
+            size_bytes: 2048,
+            is_inline: false,
+            blob_hash: None,
+        },
+        AttachmentMeta {
+            id: AttachmentId::new("att-1a-2"),
+            message_id: msg_1a.id.clone(),
+            filename: "diagram.png".to_owned(),
+            content_type: "image/png".to_owned(),
+            content_id: Some("cid:diag".to_owned()),
+            size_bytes: 1024,
+            is_inline: true,
+            blob_hash: None,
+        },
+    ];
+    let mut msg_1b = sample_message(
+        "msg-1b",
+        "acct-fast",
+        "thr-1",
+        "cmid-1b@example.org",
+        "Re: Design Spec",
+        "Second message in thread 1",
+        1_700_000_020_000,
+    );
+    msg_1b.flags = MessageFlags::HAS_ATTACHMENTS;
+    msg_1b.attachments = vec![AttachmentMeta {
+        id: AttachmentId::new("att-1b-1"),
+        message_id: msg_1b.id.clone(),
+        filename: "notes.txt".to_owned(),
+        content_type: "text/plain".to_owned(),
+        content_id: None,
+        size_bytes: 256,
+        is_inline: false,
+        blob_hash: None,
+    }];
+
+    // Thread 2: one already-read message in Inbox.
+    let mut msg_2a = sample_message(
+        "msg-2a",
+        "acct-fast",
+        "thr-2",
+        "cmid-2a@example.org",
+        "Already Read",
+        "Seen body",
+        1_700_000_030_000,
+    );
+    msg_2a.flags = MessageFlags::SEEN;
+
+    // Thread 3: one unread message in Work only.
+    let msg_3a = sample_message(
+        "msg-3a",
+        "acct-fast",
+        "thr-3",
+        "cmid-3a@example.org",
+        "Work Only Unread",
+        "Work body",
+        1_700_000_040_000,
+    );
+
+    pool.upsert_message_with_labels(
+        &msg_1a,
+        &[MailboxLink {
+            message_id: msg_1a.id.clone(),
+            mailbox_id: mb_inbox.clone(),
+            remote_uid: Some(10),
+            mod_seq: Some(100),
+        }],
+    )
+    .expect("upsert 1a");
+    pool.upsert_message_with_labels(
+        &msg_1b,
+        &[
+            MailboxLink {
+                message_id: msg_1b.id.clone(),
+                mailbox_id: mb_inbox.clone(),
+                remote_uid: Some(11),
+                mod_seq: Some(101),
+            },
+            MailboxLink {
+                message_id: msg_1b.id.clone(),
+                mailbox_id: mb_work.clone(),
+                remote_uid: Some(50),
+                mod_seq: Some(200),
+            },
+        ],
+    )
+    .expect("upsert 1b");
+    pool.upsert_message_with_labels(
+        &msg_2a,
+        &[MailboxLink {
+            message_id: msg_2a.id.clone(),
+            mailbox_id: mb_inbox.clone(),
+            remote_uid: Some(12),
+            mod_seq: Some(102),
+        }],
+    )
+    .expect("upsert 2a");
+    pool.upsert_message_with_labels(
+        &msg_3a,
+        &[MailboxLink {
+            message_id: msg_3a.id.clone(),
+            mailbox_id: mb_work.clone(),
+            remote_uid: Some(51),
+            mod_seq: Some(201),
+        }],
+    )
+    .expect("upsert 3a");
+
+    // 1. list_known_remote_uids_for_mailbox
+    let inbox_uids = pool
+        .list_known_remote_uids_for_mailbox(&mb_inbox)
+        .expect("inbox uids");
+    assert_eq!(inbox_uids, HashSet::from([10, 11, 12]));
+    let work_uids = pool
+        .list_known_remote_uids_for_mailbox(&mb_work)
+        .expect("work uids");
+    assert_eq!(work_uids, HashSet::from([50, 51]));
+
+    // 2. list_thread_ids_in_mailbox
+    let inbox_threads = pool
+        .list_thread_ids_in_mailbox(&acct, &mb_inbox)
+        .expect("inbox threads");
+    assert_eq!(
+        inbox_threads,
+        HashSet::from([ThreadId::new("thr-1"), ThreadId::new("thr-2")])
+    );
+    let work_threads = pool
+        .list_thread_ids_in_mailbox(&acct, &mb_work)
+        .expect("work threads");
+    assert_eq!(
+        work_threads,
+        HashSet::from([ThreadId::new("thr-1"), ThreadId::new("thr-3")])
+    );
+
+    // 3. list_unread_thread_ids_in_mailbox
+    let inbox_unread = pool
+        .list_unread_thread_ids_in_mailbox(&acct, &mb_inbox)
+        .expect("inbox unread");
+    assert_eq!(inbox_unread, vec![ThreadId::new("thr-1")]);
+    let work_unread: HashSet<ThreadId> = pool
+        .list_unread_thread_ids_in_mailbox(&acct, &mb_work)
+        .expect("work unread")
+        .into_iter()
+        .collect();
+    assert_eq!(
+        work_unread,
+        HashSet::from([ThreadId::new("thr-1"), ThreadId::new("thr-3")])
+    );
+
+    // 4. get_thread_summaries_by_ids preserves input order, skips missing, and batches mailboxes.
+    let requested = vec![
+        ThreadId::new("thr-3"),
+        ThreadId::new("thr-missing"),
+        ThreadId::new("thr-1"),
+        ThreadId::new("thr-3"),
+    ];
+    let summaries = pool
+        .get_thread_summaries_by_ids(&requested)
+        .expect("batch summaries");
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].thread_id, ThreadId::new("thr-3"));
+    assert_eq!(summaries[0].mailbox_ids, vec![mb_work.clone()]);
+    assert_eq!(summaries[1].thread_id, ThreadId::new("thr-1"));
+    assert_eq!(summaries[1].message_count, 2);
+    assert_eq!(summaries[1].unread_count, 2);
+    assert_eq!(
+        summaries[1].mailbox_ids,
+        vec![mb_inbox.clone(), mb_work.clone()]
+    );
+
+    // 5. Batched get_thread_messages returns chronological messages with grouped attachments.
+    let thr1_msgs = pool
+        .get_thread_messages(&ThreadId::new("thr-1"))
+        .expect("get thread 1 messages");
+    assert_eq!(thr1_msgs.len(), 2);
+    assert_eq!(thr1_msgs[0].id, MessageId::new("msg-1a"));
+    assert_eq!(thr1_msgs[0].attachments.len(), 2);
+    assert_eq!(thr1_msgs[0].attachments[0].filename, "spec.pdf");
+    assert_eq!(thr1_msgs[0].attachments[1].filename, "diagram.png");
+    assert_eq!(thr1_msgs[1].id, MessageId::new("msg-1b"));
+    assert_eq!(thr1_msgs[1].attachments.len(), 1);
+    assert_eq!(thr1_msgs[1].attachments[0].filename, "notes.txt");
+    assert!(
+        pool.get_thread_messages(&ThreadId::new("thr-nonexistent"))
+            .expect("empty thread messages")
+            .is_empty()
+    );
+
+    // 6. ui_mark_thread_read marks all unseen messages SEEN, records tombstones, and updates unread_count.
+    let now_ms = 1_700_000_500_000i64;
+    let marked = pool
+        .ui_mark_thread_read(&ThreadId::new("thr-1"), now_ms)
+        .expect("mark thread 1 read");
+    assert_eq!(marked, 2);
+    assert_eq!(
+        pool.ui_mark_thread_read(&ThreadId::new("thr-1"), now_ms + 1_000)
+            .expect("idempotent mark read"),
+        0
+    );
+
+    let thr1_after = pool
+        .get_thread_messages(&ThreadId::new("thr-1"))
+        .expect("thread 1 after mark read");
+    assert!(thr1_after.iter().all(|m| m.flags.is_seen()));
+    for cmid in ["cmid-1a@example.org", "cmid-1b@example.org"] {
+        assert!(
+            pool.has_active_tombstone(
+                &acct,
+                &CanonicalMessageId::new(cmid),
+                TombstoneKind::MarkedRead,
+                now_ms + 1_000
+            )
+            .expect("check MarkedRead tombstone")
+        );
+    }
+
+    assert!(
+        pool.list_unread_thread_ids_in_mailbox(&acct, &mb_inbox)
+            .expect("inbox unread after mark")
+            .is_empty()
+    );
+    assert_eq!(
+        pool.list_unread_thread_ids_in_mailbox(&acct, &mb_work)
+            .expect("work unread after mark"),
+        vec![ThreadId::new("thr-3")]
+    );
+    let thr1_summary = pool
+        .get_thread_summaries_by_ids(&[ThreadId::new("thr-1")])
+        .expect("summary after mark");
+    assert_eq!(thr1_summary[0].unread_count, 0);
+
+    // Verify new pragmas and partial unread index exist on the vault database.
+    drop(pool);
+    let conn = rusqlite::Connection::open(&db_path).expect("reopen sqlite");
+    apply_connection_pragmas(&conn, &key).expect("apply pragmas");
+    let cache_size: i64 = conn
+        .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+        .expect("cache_size");
+    assert_eq!(cache_size, -16384);
+    let wal_autocheckpoint: i64 = conn
+        .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+        .expect("wal_autocheckpoint");
+    assert_eq!(wal_autocheckpoint, 2000);
+    let journal_size_limit: i64 = conn
+        .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+        .expect("journal_size_limit");
+    assert_eq!(journal_size_limit, 67_108_864);
+    let idx_exists: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_threads_unread'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(idx_exists.as_deref(), Some("idx_threads_unread"));
 }

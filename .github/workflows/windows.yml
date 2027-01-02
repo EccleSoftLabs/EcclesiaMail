@@ -66,10 +66,11 @@ jobs:
       - run: cargo test --release --locked -p ecclesiamail-protocols --test proton_bridgeless
       - run: cargo test --release --locked -p ecclesiamail-store --lib
       - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --release --locked -p ecclesiamail-renderer --lib
       - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast
       - run: cargo test --release --locked -p ecclesiamail-platform --lib
-      - run: cargo test --release --locked -p ecclesiamail-app --lib -- updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
-      - run: cargo test --release --locked -p ecclesiamail-app --test persistence_and_audit
+      - run: cargo test --release --locked -p ecclesiamail-app --lib -- bimi::tests updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
+      - run: cargo test --release --locked -p ecclesiamail-app --test persistence_and_audit --test boot --test viewport --test triage_and_palette --test composer_and_settings
       - run: cargo xtask dist --release 0
       - run: cargo xtask test-msi
       - name: Package portable ZIP, checksums, and NSH latest.json

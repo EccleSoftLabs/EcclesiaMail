@@ -1257,6 +1257,116 @@ fn assemble_aster_rfc5322(item: &Value, envelope_json: &Value) -> Vec<u8> {
     out
 }
 
+/// Maximum message IDs stored in an Aster watermark cursor when timestamps are equal or absent.
+const ASTER_WATERMARK_MAX_IDS: usize = 64;
+
+/// Parsed high-water mark decoded from `SyncCursor::state_token` for Aster Direct delta sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AsterSyncWatermark {
+    latest_ts: Option<DateTime<Utc>>,
+    seen_ids: BTreeSet<String>,
+}
+
+fn parse_aster_sync_watermark(state_token: Option<&str>) -> AsterSyncWatermark {
+    let Some(trimmed) = state_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AsterSyncWatermark::default();
+    };
+    if let Some(rest) = trimmed.strip_prefix("wm:") {
+        let (ts_part, ids_part) = rest.split_once('|').unwrap_or((rest, ""));
+        let latest_ts = DateTime::parse_from_rfc3339(ts_part.trim())
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        let seen_ids = ids_part
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        return AsterSyncWatermark {
+            latest_ts,
+            seen_ids,
+        };
+    }
+    if let Ok(ts) = DateTime::parse_from_rfc3339(trimmed) {
+        return AsterSyncWatermark {
+            latest_ts: Some(ts.with_timezone(&Utc)),
+            seen_ids: BTreeSet::new(),
+        };
+    }
+    let mut seen_ids = BTreeSet::new();
+    seen_ids.insert(trimmed.to_owned());
+    AsterSyncWatermark {
+        latest_ts: None,
+        seen_ids,
+    }
+}
+
+fn aster_item_timestamp(item: &Value) -> Option<DateTime<Utc>> {
+    item["message_ts"]
+        .as_str()
+        .or_else(|| item["created_at"].as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn is_aster_item_at_or_before_watermark(
+    item_id: &str,
+    item_ts: Option<DateTime<Utc>>,
+    watermark: &AsterSyncWatermark,
+) -> bool {
+    if !item_id.is_empty() && watermark.seen_ids.contains(item_id) {
+        return true;
+    }
+    if let (Some(saved_ts), Some(ts)) = (watermark.latest_ts, item_ts) {
+        if watermark.seen_ids.is_empty() {
+            return ts <= saved_ts;
+        }
+        return ts < saved_ts;
+    }
+    false
+}
+
+fn advance_aster_sync_watermark(prev: &AsterSyncWatermark, items: &[Value]) -> Option<String> {
+    let mut latest_ts = prev.latest_ts;
+    let mut latest_ids = prev.seen_ids.clone();
+
+    for item in items {
+        let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match (latest_ts, aster_item_timestamp(item)) {
+            (None, Some(ts)) => {
+                latest_ts = Some(ts);
+                latest_ids.clear();
+                latest_ids.insert(id.to_owned());
+            }
+            (Some(cur), Some(ts)) if ts > cur => {
+                latest_ts = Some(ts);
+                latest_ids.clear();
+                latest_ids.insert(id.to_owned());
+            }
+            (Some(cur), Some(ts)) if ts == cur => {
+                if latest_ids.len() < ASTER_WATERMARK_MAX_IDS {
+                    latest_ids.insert(id.to_owned());
+                }
+            }
+            (None, None) => {
+                if latest_ids.len() < ASTER_WATERMARK_MAX_IDS {
+                    latest_ids.insert(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if latest_ts.is_none() && latest_ids.is_empty() {
+        return None;
+    }
+    let ts_part = latest_ts.map(|t| t.to_rfc3339()).unwrap_or_default();
+    let ids_part = latest_ids.into_iter().collect::<Vec<_>>().join(",");
+    Some(format!("wm:{ts_part}|{ids_part}"))
+}
+
 /// In-process bridgeless **Aster Mail Direct** [`EmailProvider`] adapter.
 ///
 /// Speaks directly to Aster Mail's cloud API (`https://app.astermail.org/api`) using device-bound
@@ -1266,7 +1376,7 @@ fn assemble_aster_rfc5322(item: &Value, envelope_json: &Value) -> Vec<u8> {
 pub struct AsterDirectAdapter {
     config: AsterDirectConfig,
     jmap: Option<JmapAdapter>,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
     runtime_session: Arc<Mutex<Option<AsterRuntimeSession>>>,
 }
 
@@ -1285,7 +1395,6 @@ impl AsterDirectAdapter {
     /// # Errors
     /// Returns [`ProtocolError::Transport`] if the underlying TLS 1.3 HTTP client fails to initialize.
     pub fn new(config: AsterDirectConfig) -> ProtocolResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
         let jmap = if !config.token.is_empty() && config.device_identity.is_none() {
             let session_url = config.effective_jmap_session_url();
             Some(JmapAdapter::new(JmapConfig {
@@ -1296,14 +1405,11 @@ impl AsterDirectAdapter {
         } else {
             None
         };
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtocolError::Transport(format!("aster direct http init: {err}")))?;
+        let http = crate::discovery::shared_http_client()?;
         Ok(Self {
             config,
             jmap,
-            http: Arc::new(http),
+            http,
             runtime_session: Arc::new(Mutex::new(None)),
         })
     }
@@ -1862,17 +1968,22 @@ impl EmailProvider for AsterDirectAdapter {
                 .or_else(|| root["messages"].as_array())
                 .cloned()
                 .unwrap_or_default();
+            let watermark = parse_aster_sync_watermark(cursor.state_token.as_deref());
             let mut upserted = Vec::with_capacity(items.len());
             for item in &items {
+                let item_id = item["id"].as_str().map(str::trim).unwrap_or_default();
+                let item_ts = aster_item_timestamp(item);
+                if is_aster_item_at_or_before_watermark(item_id, item_ts, &watermark) {
+                    continue;
+                }
                 if let Ok(env) = Self::parse_mail_item_envelope(item, &sess.vault) {
                     upserted.push(env);
                 }
             }
-            let next_token = root["next_cursor"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| Some(Utc::now().to_rfc3339()));
-            let has_more = root["has_more"].as_bool().unwrap_or(false);
+            let next_token = advance_aster_sync_watermark(&watermark, &items)
+                .or_else(|| root["next_cursor"].as_str().map(str::to_owned))
+                .or(cursor.state_token);
+            let has_more = !upserted.is_empty() && root["has_more"].as_bool().unwrap_or(false);
             Ok(SyncDelta {
                 upserted,
                 flag_changes: Vec::new(),
@@ -2359,5 +2470,76 @@ mod tests {
         let dec_pgp = decrypt_aster_envelope(&pgp_armored, None, &unlocked)
             .expect("decrypt OpenPGP envelope");
         assert_eq!(dec_pgp, env_json_str);
+    }
+
+    #[test]
+    fn aster_sync_watermark_skips_seen_items_and_advances_cleanly() {
+        let items_initial = vec![
+            json!({ "id": "m2", "message_ts": "2026-12-22T11:00:00Z" }),
+            json!({ "id": "m1", "message_ts": "2026-12-22T10:00:00Z" }),
+        ];
+
+        // Initial sync: empty watermark keeps both items and advances to m2 @ 11:00Z.
+        let wm0 = parse_aster_sync_watermark(None);
+        assert!(!is_aster_item_at_or_before_watermark(
+            "m2",
+            aster_item_timestamp(&items_initial[0]),
+            &wm0
+        ));
+        let tok1 = advance_aster_sync_watermark(&wm0, &items_initial).expect("watermark token");
+        let wm1 = parse_aster_sync_watermark(Some(&tok1));
+
+        // Repeat sync: both m1 (older) and m2 (same ts, seen id) are skipped.
+        assert!(is_aster_item_at_or_before_watermark(
+            "m1",
+            aster_item_timestamp(&items_initial[1]),
+            &wm1
+        ));
+        assert!(is_aster_item_at_or_before_watermark(
+            "m2",
+            aster_item_timestamp(&items_initial[0]),
+            &wm1
+        ));
+
+        // New message m3 arriving at the exact same second (11:00Z) is NOT skipped.
+        let item_same_sec = json!({ "id": "m3", "message_ts": "2026-12-22T11:00:00Z" });
+        assert!(!is_aster_item_at_or_before_watermark(
+            "m3",
+            aster_item_timestamp(&item_same_sec),
+            &wm1
+        ));
+
+        // Advancing with m3 preserves both m2 and m3 at 11:00Z.
+        let tok2 = advance_aster_sync_watermark(&wm1, &[item_same_sec]).expect("watermark 2");
+        let wm2 = parse_aster_sync_watermark(Some(&tok2));
+        assert!(wm2.seen_ids.contains("m2"));
+        assert!(wm2.seen_ids.contains("m3"));
+
+        // Newer message m4 at 12:00Z is kept and advances the watermark timestamp.
+        let item_newer = json!({ "id": "m4", "message_ts": "2026-12-22T12:00:00Z" });
+        assert!(!is_aster_item_at_or_before_watermark(
+            "m4",
+            aster_item_timestamp(&item_newer),
+            &wm2
+        ));
+        let tok3 = advance_aster_sync_watermark(&wm2, &[item_newer]).expect("watermark 3");
+        let wm3 = parse_aster_sync_watermark(Some(&tok3));
+        assert_eq!(wm3.seen_ids.len(), 1);
+        assert!(wm3.seen_ids.contains("m4"));
+
+        // Legacy plain RFC 3339 cursor skips messages at or before the saved timestamp.
+        let legacy_wm = parse_aster_sync_watermark(Some("2026-12-22T11:00:00Z"));
+        assert!(is_aster_item_at_or_before_watermark(
+            "m2",
+            aster_item_timestamp(&items_initial[0]),
+            &legacy_wm
+        ));
+        assert!(!is_aster_item_at_or_before_watermark(
+            "m4",
+            DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
+                .ok()
+                .map(|d| d.with_timezone(&Utc)),
+            &legacy_wm
+        ));
     }
 }

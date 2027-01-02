@@ -12,19 +12,26 @@
 //!    `<image>`, `<animate>`, `<style>`, `<a>`, etc.), inline event handlers (`on*=`), and external
 //!    URL references (`http:`, `https:`, `javascript:`, `data:`, `file:`).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ecclesiamail_renderer::{
-    AuthVerdict, AuthenticationBadges, TranscodedImage, sanitize_image_bytes,
+    AuthVerdict, AuthenticationBadges, TranscodedImage, filter_untrusted_auth_results,
+    parse_rfc5322, sanitize_image_bytes,
 };
+use nsh_core::element::SharedString;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 /// Maximum permitted BIMI SVG Tiny PS document size (32 KiB per the BIMI specification).
 pub const MAX_BIMI_SVG_BYTES: usize = 32 * 1024;
+
+/// Maximum raw RFC 5322 header prefix scanned by [`extract_raw_header_slice`] (32 KiB).
+pub const MAX_BIMI_HEADER_SCAN_BYTES: usize = 32 * 1024;
 
 /// Errors returned while decoding or sanitizing BIMI headers and SVG Tiny PS indicators.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,12 +118,69 @@ pub struct ResolvedBimiBadge {
 }
 
 impl ResolvedBimiBadge {
-    /// Encodes the sanitized SVG markup as a self-contained `data:image/svg+xml;base64,...` URI.
+    fn cached_known_brand_data_uri(&self) -> Option<SharedString> {
+        if self.source != BimiBadgeSource::VerifiedKnownSender {
+            return None;
+        }
+        known_brand_data_uris()
+            .get(self.brand_label.as_str())
+            .filter(|entry| entry.0 == self.sanitized_svg.as_str())
+            .map(|entry| entry.1.clone())
+    }
+
+    /// Returns the sanitized SVG markup as a self-contained `data:image/svg+xml;base64,...`
+    /// [`SharedString`], reusing the `OnceLock`-cached Base64 URI for built-in known-sender
+    /// brand marks without re-encoding.
+    #[must_use]
+    pub fn to_data_uri_shared(&self) -> SharedString {
+        if let Some(cached) = self.cached_known_brand_data_uri() {
+            return cached;
+        }
+        let encoded = BASE64_STANDARD.encode(self.sanitized_svg.as_bytes());
+        SharedString::from(format!("data:image/svg+xml;base64,{encoded}"))
+    }
+
+    /// Encodes the sanitized SVG markup as a self-contained `data:image/svg+xml;base64,...` URI,
+    /// reusing the `OnceLock`-cached Base64 URI for built-in known-sender brand marks.
     #[must_use]
     pub fn to_data_uri(&self) -> String {
+        if let Some(cached) = self.cached_known_brand_data_uri() {
+            return cached.as_str().to_owned();
+        }
         let encoded = BASE64_STANDARD.encode(self.sanitized_svg.as_bytes());
         format!("data:image/svg+xml;base64,{encoded}")
     }
+}
+
+/// Scans `raw` (capped at [`MAX_BIMI_HEADER_SCAN_BYTES`]) for the first `\r\n\r\n` or `\n\n`
+/// header terminator and returns only the RFC 5322 header slice without decoding the body.
+#[must_use]
+pub fn extract_raw_header_slice(raw: &[u8]) -> &[u8] {
+    let capped = &raw[..raw.len().min(MAX_BIMI_HEADER_SCAN_BYTES)];
+    let end = find_header_end(capped).unwrap_or(capped.len());
+    &capped[..end]
+}
+
+/// Resolves a verified BIMI or known-sender SVG brand badge by parsing only the RFC 5322 header
+/// prefix of `raw` (via [`extract_raw_header_slice`]), skipping HTML sanitization, CSS scrubbing,
+/// OKLab dark-mode adaptation, Grid AST lowering, and Editorial Reader compilation.
+#[must_use]
+pub fn resolve_bimi_from_raw_headers(
+    raw: &[u8],
+    trusted_authserv_domains: &[String],
+) -> Option<ResolvedBimiBadge> {
+    let header_slice = extract_raw_header_slice(raw);
+    if header_slice.is_empty() {
+        return None;
+    }
+    let mut parsed = parse_rfc5322(header_slice).ok()?;
+    filter_untrusted_auth_results(&mut parsed.auth_badges, trusted_authserv_domains);
+    let sender = parsed.from.first().map_or("", |a| a.address.as_str());
+    if sender.is_empty() {
+        return None;
+    }
+    let bimi_headers = parse_bimi_headers_from_rfc5322(header_slice);
+    resolve_sender_bimi_badge(sender, &parsed.auth_badges, Some(&bimi_headers), None)
 }
 
 /// Extracts `BIMI-Location` (`l=` SVG logo URL, `a=` VMC authority URL) and `BIMI-Indicator`
@@ -532,6 +596,25 @@ const KNOWN_SENDER_BRANDS: &[KnownSenderBrand] = &[
     },
 ];
 
+fn known_brand_data_uris() -> &'static HashMap<&'static str, (&'static str, SharedString)> {
+    static CACHE: OnceLock<HashMap<&'static str, (&'static str, SharedString)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        KNOWN_SENDER_BRANDS
+            .iter()
+            .map(|brand| {
+                let encoded = BASE64_STANDARD.encode(brand.svg.as_bytes());
+                (
+                    brand.label,
+                    (
+                        brand.svg,
+                        SharedString::from(format!("data:image/svg+xml;base64,{encoded}")),
+                    ),
+                )
+            })
+            .collect()
+    })
+}
+
 fn known_brand_for_domain(domain: &str) -> Option<&'static KnownSenderBrand> {
     let norm = domain.trim().trim_matches('.').to_ascii_lowercase();
     KNOWN_SENDER_BRANDS.iter().find(|brand| {
@@ -846,6 +929,103 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{} SVG failed rasterization: {e}", brand.label));
             assert_eq!(img.width, 24, "{}", brand.label);
             assert_eq!(img.height, 24, "{}", brand.label);
+
+            let badge = ResolvedBimiBadge {
+                sender_domain: brand.domains[0].to_owned(),
+                brand_label: brand.label.to_owned(),
+                source: BimiBadgeSource::VerifiedKnownSender,
+                sanitized_svg: brand.svg.to_owned(),
+                vmc_verified: false,
+                pending_ohttp_logo_url: None,
+            };
+            let expected = format!(
+                "data:image/svg+xml;base64,{}",
+                BASE64_STANDARD.encode(brand.svg.as_bytes())
+            );
+            let shared_first = badge.to_data_uri_shared();
+            let shared_second = badge.to_data_uri_shared();
+            assert_eq!(shared_first.as_str(), expected, "{}", brand.label);
+            assert_eq!(shared_second.as_str(), expected, "{}", brand.label);
+            assert_eq!(badge.to_data_uri(), expected, "{}", brand.label);
         }
+    }
+
+    #[test]
+    fn extract_raw_header_slice_splits_terminators_and_caps_at_limit() {
+        let crlf_msg = b"From: a@example.com\r\nSubject: Hi\r\n\r\n<html>body</html>";
+        assert_eq!(
+            extract_raw_header_slice(crlf_msg),
+            b"From: a@example.com\r\nSubject: Hi".as_slice()
+        );
+
+        let lf_msg = b"From: a@example.com\nSubject: Hi\n\nplain body";
+        assert_eq!(
+            extract_raw_header_slice(lf_msg),
+            b"From: a@example.com\nSubject: Hi".as_slice()
+        );
+
+        let oversized_without_break = vec![b'X'; MAX_BIMI_HEADER_SCAN_BYTES + 2048];
+        assert_eq!(
+            extract_raw_header_slice(&oversized_without_break).len(),
+            MAX_BIMI_HEADER_SCAN_BYTES
+        );
+    }
+
+    #[test]
+    fn resolve_bimi_from_raw_headers_matches_full_pipeline_and_rejects_spoofed_authserv() {
+        let trusted = vec!["google.com".to_owned(), "mx.ecclesiamail.local".to_owned()];
+        let verified_raw = concat!(
+            "From: GitHub <noreply@notifications.github.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Pull request merged\r\n",
+            "Authentication-Results: mx.google.com;\r\n",
+            " spf=pass smtp.mailfrom=notifications.github.com;\r\n",
+            " dkim=pass header.d=github.com;\r\n",
+            " dmarc=pass (p=REJECT)\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<html><body><table><tr><td>Large HTML newsletter body</td></tr></table></body></html>"
+        );
+
+        let header_only = resolve_bimi_from_raw_headers(verified_raw.as_bytes(), &trusted)
+            .expect("verified known sender resolves from raw headers");
+        assert_eq!(header_only.source, BimiBadgeSource::VerifiedKnownSender);
+        assert_eq!(header_only.brand_label, "GitHub");
+        assert_eq!(header_only.sender_domain, "notifications.github.com");
+
+        let mut rendered = ecclesiamail_renderer::render_raw_email(
+            verified_raw.as_bytes(),
+            &ecclesiamail_renderer::RenderOptions::default(),
+        )
+        .expect("full render succeeds");
+        filter_untrusted_auth_results(&mut rendered.mime.auth_badges, &trusted);
+        let full_sender = rendered
+            .mime
+            .from
+            .first()
+            .map_or("", |a| a.address.as_str());
+        let full_headers = parse_bimi_headers_from_rfc5322(verified_raw.as_bytes());
+        let full_badge = resolve_sender_bimi_badge(
+            full_sender,
+            &rendered.mime.auth_badges,
+            Some(&full_headers),
+            None,
+        )
+        .expect("full pipeline resolves identical known-sender badge");
+        assert_eq!(header_only, full_badge);
+
+        // Spoofed Authentication-Results from an untrusted authserv-id must be rejected.
+        let spoofed_raw = concat!(
+            "From: GitHub <noreply@notifications.github.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Spoofed alert\r\n",
+            "Authentication-Results: evil.attacker.example; spf=pass dkim=pass dmarc=pass\r\n",
+            "\r\n",
+            "Phishing body"
+        );
+        assert!(
+            resolve_bimi_from_raw_headers(spoofed_raw.as_bytes(), &trusted).is_none(),
+            "untrusted authserv-id header must never produce a verified BIMI badge"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! POP3 (RFC 1939) protocol codec and real async TCP + TLS (`ImplicitTls` 995 & `STLS` 110)
 //! adapter with persistent `UIDL` tracking, `RETR`/`TOP`/`DELE`, and leave-on-server policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -454,6 +454,7 @@ impl Pop3Adapter {
                 ))
             })?
             .map_err(|err| ProtocolError::Transport(format!("pop3 connect {addr}: {err}")))?;
+        let _ = tcp.set_nodelay(true);
 
         let tls_cfg = match &self.tls_config {
             Some(cfg) => Arc::clone(cfg),
@@ -536,7 +537,7 @@ impl Pop3Adapter {
 
         let (read_half, write_half) = tokio::io::split(tls_stream);
         let mut session = Pop3WireSession {
-            reader: BufReader::new(read_half),
+            reader: BufReader::with_capacity(64 * 1024, read_half),
             writer: write_half,
             io_timeout: self.io_timeout,
         };
@@ -770,6 +771,108 @@ impl EmailProvider for Pop3Adapter {
                 envelope,
                 raw_rfc5322,
             })
+        })
+    }
+
+    fn fetch_messages_batch<'a>(
+        &'a self,
+        _mailbox_id: &'a str,
+        remote_ids: &'a [String],
+    ) -> BoxFuture<'a, ProtocolResult<Vec<(String, ProtocolResult<RawMessage>)>>> {
+        Box::pin(async move {
+            if remote_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            for id in remote_ids {
+                validate_no_control_chars(id, "pop3 remote_id")?;
+            }
+
+            let mut session = self.connect_authenticated().await?;
+            let entries = match session.uidl_list().await {
+                Ok(entries) => entries,
+                Err(err) => {
+                    session.quit().await;
+                    return Err(err);
+                }
+            };
+
+            let mut by_uidl: HashMap<&str, &Pop3UidlEntry> = HashMap::with_capacity(entries.len());
+            let mut by_num: HashMap<u64, &Pop3UidlEntry> = HashMap::with_capacity(entries.len());
+            for entry in &entries {
+                by_uidl.insert(entry.uidl.as_str(), entry);
+                by_num.insert(entry.msg_num, entry);
+            }
+
+            let mut results = Vec::with_capacity(remote_ids.len());
+            let mut downloaded_uidls: Vec<String> = Vec::new();
+            let mut to_delete: BTreeSet<u64> = BTreeSet::new();
+
+            for remote_id in remote_ids {
+                let matched = by_uidl.get(remote_id.as_str()).copied().or_else(|| {
+                    remote_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|num| by_num.get(&num).copied())
+                });
+
+                let Some(entry) = matched else {
+                    results.push((
+                        remote_id.clone(),
+                        Err(ProtocolError::NotFound(format!(
+                            "POP3 message `{remote_id}` not found in UIDL listing"
+                        ))),
+                    ));
+                    continue;
+                };
+
+                match session.retr(entry.msg_num).await {
+                    Ok(raw_rfc5322) => {
+                        let envelope = parse_rfc5322_headers_to_envelope(
+                            &raw_rfc5322,
+                            entry.uidl.clone(),
+                            Some(entry.msg_num),
+                            "INBOX",
+                            FlagSet::new(),
+                            None,
+                            raw_rfc5322.len() as u64,
+                        );
+                        downloaded_uidls.push(entry.uidl.clone());
+                        if self.config.leave_policy == LeaveOnServerPolicy::DeleteImmediately {
+                            to_delete.insert(entry.msg_num);
+                        }
+                        results.push((
+                            remote_id.clone(),
+                            Ok(RawMessage {
+                                envelope,
+                                raw_rfc5322,
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        results.push((remote_id.clone(), Err(err)));
+                    }
+                }
+            }
+
+            if !downloaded_uidls.is_empty() {
+                let now = Utc::now();
+                let mut ledger = self.ledger.lock().map_err(|_| {
+                    ProtocolError::Transport("pop3 ledger lock poisoned".to_owned())
+                })?;
+                for uidl in downloaded_uidls {
+                    ledger.record_downloaded(uidl, now);
+                }
+            }
+
+            for msg_num in to_delete {
+                if let Err(err) = session.dele(msg_num).await {
+                    session.quit().await;
+                    return Err(err);
+                }
+            }
+
+            session.quit().await;
+            Ok(results)
         })
     }
 

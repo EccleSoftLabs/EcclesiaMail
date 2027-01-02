@@ -17,8 +17,9 @@ use crate::oklab::{
     parse_css_color,
 };
 use crate::sanitize::{
-    DomNode, DomNodeKind, DomTree, NodeId, PhishingAlert, ShieldReport, analyze_url_phishing,
-    collapse_whitespace, parse_css_px_dimension, sanitize_html, strip_tracking_query_params,
+    DomNode, DomNodeKind, DomTree, NodeId, PhishingAlert, SanitizedHtml, ShieldReport,
+    analyze_url_phishing, collapse_whitespace, parse_css_px_dimension, sanitize_html,
+    strip_tracking_query_params,
 };
 
 /// Maximum recursion depth when lowering DOM nodes to [`NshEmailNode`].
@@ -397,8 +398,16 @@ impl<'a> CompileContext<'a> {
 /// OKLab when `options.surface_mode == SurfaceMode::Dark`, and computes [`SurfaceHint`].
 #[must_use]
 pub fn compile_html_to_nsh_tree(html: &str, options: &CompileOptions) -> NativeEmailDoc {
-    let sanitized = sanitize_html(html);
+    compile_sanitized_html_to_nsh_tree(sanitize_html(html), options)
+}
 
+/// Compiles an already-sanitized [`SanitizedHtml`] tree into a pure-Rust [`NativeEmailDoc`]
+/// without repeating Layer 1 HTML/CSS sanitization.
+#[must_use]
+pub fn compile_sanitized_html_to_nsh_tree(
+    sanitized: SanitizedHtml,
+    options: &CompileOptions,
+) -> NativeEmailDoc {
     let inline_data_treatments: HashMap<String, ImageTreatment> = sanitized
         .inline_data_images
         .iter()

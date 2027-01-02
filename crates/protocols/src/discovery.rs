@@ -11,7 +11,7 @@
 //! 5. Concurrent TLS 1.3 port probing (`993`, `465`, `587`, `995`) with BYO [`OAuthClientOverride`]
 //!    PKCE S256 support.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -2355,8 +2355,9 @@ pub async fn probe_local_bridge_ports() -> DetectedLocalBridge {
     }
 }
 
-/// Builds a shared `rustls::ClientConfig` preferring TLS 1.3 while permitting TLS 1.2
-/// interoperability with enterprise mail servers, backed by WebPKI root certificates.
+/// Builds or returns the process-wide cached `rustls::ClientConfig` preferring TLS 1.3 while
+/// permitting TLS 1.2 interoperability with enterprise mail servers, backed by WebPKI root
+/// certificates and rustls's thread-safe session resumption cache.
 ///
 /// # Errors
 /// Returns [`ProtocolError::Transport`] if TLS protocol configuration fails.
@@ -2365,6 +2366,10 @@ pub async fn probe_local_bridge_ports() -> DetectedLocalBridge {
     reason = "workspace uses ring TLS provider to avoid aws-lc-rs CMake/NASM build dependency"
 )]
 pub fn build_tls13_client_config() -> ProtocolResult<Arc<rustls::ClientConfig>> {
+    static SHARED_TLS13_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cached) = SHARED_TLS13_CONFIG.get() {
+        return Ok(Arc::clone(cached));
+    }
     ensure_rustls_ring_provider();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2374,7 +2379,35 @@ pub fn build_tls13_client_config() -> ProtocolResult<Arc<rustls::ClientConfig>> 
         .map_err(|err| ProtocolError::Transport(format!("tls client config failed: {err}")))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    Ok(Arc::new(config))
+    let built = Arc::new(config);
+    let _ = SHARED_TLS13_CONFIG.set(Arc::clone(&built));
+    Ok(SHARED_TLS13_CONFIG.get().map_or(built, Arc::clone))
+}
+
+/// Returns a process-wide pooled HTTP/2 [`reqwest::Client`] backed by the ring rustls
+/// provider, sharing TCP connections, HTTP/2 streams, and TLS session resumption state
+/// across all public HTTPS protocol adapters.
+///
+/// Loopback bridge adapters that accept local self-signed certificates MUST construct
+/// their own dedicated clients instead of reusing this shared public client.
+///
+/// # Errors
+/// Returns [`ProtocolError::Transport`] if the underlying HTTP client fails to initialize.
+pub fn shared_http_client() -> ProtocolResult<reqwest::Client> {
+    static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(cached) = SHARED_HTTP_CLIENT.get() {
+        return Ok(cached.clone());
+    }
+    ensure_rustls_ring_provider();
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|err| ProtocolError::Transport(format!("shared http client init: {err}")))?;
+    let _ = SHARED_HTTP_CLIENT.set(built.clone());
+    Ok(SHARED_HTTP_CLIENT.get().map_or(built, Clone::clone))
 }
 
 /// Probes a candidate host/port over TLS (for implicit TLS ports) or verifies the protocol
@@ -2494,9 +2527,8 @@ pub async fn probe_microsoft_autodiscover(
     base_url_override: Option<&str>,
     budget: Duration,
 ) -> Option<AutodiscoverResult> {
-    ensure_rustls_ring_provider();
     let encoded_email = percent_encode_path_segment(email).ok()?;
-    let http = reqwest::Client::builder().timeout(budget).build().ok()?;
+    let http = shared_http_client().ok()?;
 
     let candidate_bases: Vec<String> = match base_url_override {
         Some(base) => vec![base.trim_end_matches('/').to_owned()],

@@ -3,13 +3,14 @@
 //! Supports `Mailbox/get`, `Email/changes`, `Email/get`, `Email/set`, `EmailSubmission/set`,
 //! result back-references (`#ref`), multi-mailbox deduplication, and shared/delegated JMAP accounts.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -25,6 +26,33 @@ pub const JMAP_CAP_CORE: &str = "urn:ietf:params:jmap:core";
 pub const JMAP_CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 /// JMAP Submission capability URN (RFC 8621).
 pub const JMAP_CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+
+/// Maximum concurrent JMAP blob downloads issued per wave in `fetch_messages_batch`.
+const JMAP_BLOB_CONCURRENCY: usize = 8;
+
+/// Upper bound on cached JMAP sessions retained process-wide before resetting.
+const JMAP_SESSION_CACHE_MAX_ENTRIES: usize = 128;
+
+fn jmap_session_cache() -> &'static Mutex<HashMap<String, JmapSession>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, JmapSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn jmap_session_cache_key(session_url: &str, bearer_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(session_url.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(bearer_token.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(session_url.len() + 1 + 64);
+    key.push_str(session_url);
+    key.push('|');
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
 
 /// Connection configuration for [`JmapAdapter`].
 #[derive(Clone)]
@@ -584,7 +612,7 @@ fn check_jmap_status(status: u16, context: &str) -> ProtocolResult<()> {
 #[derive(Clone)]
 pub struct JmapAdapter {
     config: JmapConfig,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
 }
 
 impl std::fmt::Debug for JmapAdapter {
@@ -601,15 +629,8 @@ impl JmapAdapter {
     /// # Errors
     /// Returns [`ProtocolError::Transport`] if the HTTP client cannot be initialized.
     pub fn new(config: JmapConfig) -> ProtocolResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtocolError::Transport(format!("jmap http client init: {err}")))?;
-        Ok(Self {
-            config,
-            http: Arc::new(http),
-        })
+        let http = crate::discovery::shared_http_client()?;
+        Ok(Self { config, http })
     }
 
     /// Creates a [`JmapAdapter`] strictly for a localhost desktop bridge (`127.0.0.1`, `::1`, or
@@ -629,17 +650,74 @@ impl JmapAdapter {
         }
         crate::discovery::ensure_rustls_ring_provider();
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(|err| ProtocolError::Transport(format!("jmap bridge http init: {err}")))?;
-        Ok(Self {
-            config,
-            http: Arc::new(http),
-        })
+        Ok(Self { config, http })
     }
 
-    /// Fetches and parses the JMAP session document from `session_url`.
+    fn session_cache_key(&self) -> String {
+        jmap_session_cache_key(&self.config.session_url, self.config.bearer_token.as_str())
+    }
+
+    fn invalidate_cached_session(&self) {
+        let key = self.session_cache_key();
+        if let Ok(mut guard) = jmap_session_cache().lock() {
+            guard.remove(&key);
+        }
+    }
+
+    async fn cached_session(&self) -> ProtocolResult<JmapSession> {
+        let key = self.session_cache_key();
+        if let Ok(guard) = jmap_session_cache().lock()
+            && let Some(session) = guard.get(&key)
+        {
+            return Ok(session.clone());
+        }
+        self.fetch_session().await
+    }
+
+    async fn download_blob(
+        &self,
+        session: &JmapSession,
+        account_id: &str,
+        blob_id: &str,
+    ) -> ProtocolResult<Vec<u8>> {
+        let enc_acct = percent_encode_path_segment(account_id)?;
+        let enc_blob = percent_encode_path_segment(blob_id)?;
+        let download_url = session
+            .download_url
+            .replace("{accountId}", &enc_acct)
+            .replace("{blobId}", &enc_blob)
+            .replace("{name}", "message.eml")
+            .replace("{type}", "message%2Frfc822");
+        validate_same_origin_url(&download_url, &self.config.session_url)?;
+        let resp = self
+            .http
+            .get(&download_url)
+            .bearer_auth(self.config.bearer_token.as_str())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("jmap blob download: {err}")))?;
+        if let Err(err) = check_jmap_status(resp.status().as_u16(), "jmap blob download") {
+            if matches!(err, ProtocolError::AuthenticationFailed(_)) {
+                self.invalidate_cached_session();
+            }
+            return Err(err);
+        }
+        let raw_bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("jmap blob bytes: {err}")))?
+            .to_vec();
+        Ok(raw_bytes)
+    }
+
+    /// Fetches and parses the JMAP session document from `session_url`, refreshing the
+    /// process-wide session cache on success.
     ///
     /// # Errors
     /// Returns [`ProtocolError::AuthenticationFailed`], [`ProtocolError::Transport`], or [`ProtocolError::Parse`].
@@ -651,13 +729,25 @@ impl JmapAdapter {
             .send()
             .await
             .map_err(|err| ProtocolError::Transport(format!("jmap session GET: {err}")))?;
-        check_jmap_status(resp.status().as_u16(), "jmap session GET")?;
+        if let Err(err) = check_jmap_status(resp.status().as_u16(), "jmap session GET") {
+            if matches!(err, ProtocolError::AuthenticationFailed(_)) {
+                self.invalidate_cached_session();
+            }
+            return Err(err);
+        }
         let body = resp
             .text()
             .await
             .map_err(|err| ProtocolError::Transport(format!("jmap session body: {err}")))?;
         let session = parse_jmap_session(&body)?;
         validate_same_origin_url(&session.api_url, &self.config.session_url)?;
+        let key = self.session_cache_key();
+        if let Ok(mut guard) = jmap_session_cache().lock() {
+            if guard.len() >= JMAP_SESSION_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, session.clone());
+        }
         Ok(session)
     }
 
@@ -679,7 +769,12 @@ impl JmapAdapter {
             .send()
             .await
             .map_err(|err| ProtocolError::Transport(format!("jmap batch POST: {err}")))?;
-        check_jmap_status(resp.status().as_u16(), "jmap batch POST")?;
+        if let Err(err) = check_jmap_status(resp.status().as_u16(), "jmap batch POST") {
+            if matches!(err, ProtocolError::AuthenticationFailed(_)) {
+                self.invalidate_cached_session();
+            }
+            return Err(err);
+        }
         let payload: Value = resp
             .json()
             .await
@@ -729,7 +824,7 @@ impl EmailProvider for JmapAdapter {
 
     fn list_mailboxes(&self) -> BoxFuture<'_, ProtocolResult<Vec<Mailbox>>> {
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -754,7 +849,7 @@ impl EmailProvider for JmapAdapter {
     fn sync_delta(&self, cursor: &SyncCursor) -> BoxFuture<'_, ProtocolResult<SyncDelta>> {
         let cursor = cursor.clone();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -812,7 +907,7 @@ impl EmailProvider for JmapAdapter {
     ) -> BoxFuture<'_, ProtocolResult<RawMessage>> {
         let remote_id = remote_id.to_owned();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -842,33 +937,98 @@ impl EmailProvider for JmapAdapter {
                 .next()
                 .ok_or_else(|| ProtocolError::NotFound(format!("JMAP email {remote_id}")))?;
 
-            let enc_acct = percent_encode_path_segment(account_id)?;
-            let enc_blob = percent_encode_path_segment(&blob_id)?;
-            let download_url = session
-                .download_url
-                .replace("{accountId}", &enc_acct)
-                .replace("{blobId}", &enc_blob)
-                .replace("{name}", "message.eml")
-                .replace("{type}", "message%2Frfc822");
-            validate_same_origin_url(&download_url, &self.config.session_url)?;
-            let resp = self
-                .http
-                .get(&download_url)
-                .bearer_auth(self.config.bearer_token.as_str())
-                .send()
-                .await
-                .map_err(|err| ProtocolError::Transport(format!("jmap blob download: {err}")))?;
-            check_jmap_status(resp.status().as_u16(), "jmap blob download")?;
-            let raw_bytes = resp
-                .bytes()
-                .await
-                .map_err(|err| ProtocolError::Transport(format!("jmap blob bytes: {err}")))?
-                .to_vec();
+            let raw_bytes = self.download_blob(&session, account_id, &blob_id).await?;
 
             Ok(RawMessage {
                 envelope,
                 raw_rfc5322: raw_bytes,
             })
+        })
+    }
+
+    fn fetch_messages_batch<'a>(
+        &'a self,
+        _mailbox_id: &'a str,
+        remote_ids: &'a [String],
+    ) -> BoxFuture<'a, ProtocolResult<Vec<(String, ProtocolResult<RawMessage>)>>> {
+        Box::pin(async move {
+            if remote_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let session = self.cached_session().await?;
+            let account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id);
+
+            let mut batch = JmapBatchRequest::new_mail_batch();
+            batch.calls.push(JmapMethodCall {
+                name: "Email/get".to_owned(),
+                args: json!({
+                    "accountId": account_id,
+                    "ids": remote_ids
+                }),
+                call_id: "g0".to_owned(),
+            });
+            let responses = self.execute_batch(&session.api_url, &batch).await?;
+            let (_, args, _) = responses
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProtocolError::Parse("empty Email/get batch response".to_owned()))?;
+
+            let mut blob_ids: HashMap<String, String> = HashMap::new();
+            if let Some(list) = args["list"].as_array() {
+                for item in list {
+                    if let (Some(id), Some(blob_id)) =
+                        (item["id"].as_str(), item["blobId"].as_str())
+                    {
+                        blob_ids.insert(id.to_owned(), blob_id.to_owned());
+                    }
+                }
+            }
+
+            let envelopes = parse_jmap_email_get(&args)?;
+            let mut meta_by_id: HashMap<String, (MessageEnvelope, String)> =
+                HashMap::with_capacity(envelopes.len());
+            for env in envelopes {
+                if let Some(blob_id) = blob_ids.remove(&env.remote_id) {
+                    meta_by_id.insert(env.remote_id.clone(), (env, blob_id));
+                }
+            }
+
+            let mut results = Vec::with_capacity(remote_ids.len());
+            for chunk in remote_ids.chunks(JMAP_BLOB_CONCURRENCY) {
+                let futs: Vec<BoxFuture<'_, (String, ProtocolResult<RawMessage>)>> = chunk
+                    .iter()
+                    .map(
+                        |id| -> BoxFuture<'_, (String, ProtocolResult<RawMessage>)> {
+                            let id_owned = id.clone();
+                            let entry = meta_by_id.get(id).cloned();
+                            let session_ref = &session;
+                            Box::pin(async move {
+                                let Some((envelope, blob_id)) = entry else {
+                                    let err =
+                                        ProtocolError::NotFound(format!("JMAP email {id_owned}"));
+                                    return (id_owned, Err(err));
+                                };
+                                let res = self
+                                    .download_blob(session_ref, account_id, &blob_id)
+                                    .await
+                                    .map(|raw_rfc5322| RawMessage {
+                                        envelope,
+                                        raw_rfc5322,
+                                    });
+                                (id_owned, res)
+                            })
+                        },
+                    )
+                    .collect();
+                results.extend(crate::join_all_futures(futs).await);
+            }
+
+            Ok(results)
         })
     }
 
@@ -881,7 +1041,7 @@ impl EmailProvider for JmapAdapter {
         let ids = remote_ids.to_vec();
         let mutation = mutation.clone();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -903,7 +1063,7 @@ impl EmailProvider for JmapAdapter {
         let target = target_mailbox_id.to_owned();
         let ids = remote_ids.to_vec();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -937,7 +1097,7 @@ impl EmailProvider for JmapAdapter {
         let raw = raw_rfc5322.to_vec();
         let flags = flags.clone();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -955,7 +1115,12 @@ impl EmailProvider for JmapAdapter {
                 .send()
                 .await
                 .map_err(|err| ProtocolError::Transport(format!("jmap upload: {err}")))?;
-            check_jmap_status(resp.status().as_u16(), "jmap upload")?;
+            if let Err(err) = check_jmap_status(resp.status().as_u16(), "jmap upload") {
+                if matches!(err, ProtocolError::AuthenticationFailed(_)) {
+                    self.invalidate_cached_session();
+                }
+                return Err(err);
+            }
             let up_resp: Value = resp
                 .json()
                 .await
@@ -1006,7 +1171,7 @@ impl EmailProvider for JmapAdapter {
     ) -> BoxFuture<'_, ProtocolResult<SendReceipt>> {
         let message = message.clone();
         Box::pin(async move {
-            let session = self.fetch_session().await?;
+            let session = self.cached_session().await?;
             let account_id = self
                 .config
                 .account_id
@@ -1062,5 +1227,66 @@ impl EmailProvider for JmapAdapter {
             tokio::time::sleep(watch_timeout).await;
             Ok(IdleEvent::Timeout)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jmap_session_cache_key_fingerprints_credentials_without_leaking_token() {
+        let k1 = jmap_session_cache_key("https://api.fastmail.com/jmap/session", "secret-token-a");
+        let k2 = jmap_session_cache_key("https://api.fastmail.com/jmap/session", "secret-token-b");
+        let k3 = jmap_session_cache_key("https://mail.example/jmap/session", "secret-token-a");
+
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(!k1.contains("secret-token-a"));
+        assert!(k1.starts_with("https://api.fastmail.com/jmap/session|"));
+        assert_eq!(
+            k1,
+            jmap_session_cache_key("https://api.fastmail.com/jmap/session", "secret-token-a")
+        );
+    }
+
+    #[test]
+    fn jmap_session_cache_stores_and_invalidates_entries() {
+        let adapter = JmapAdapter::new(JmapConfig {
+            session_url: "https://cache-unit-test.invalid/jmap/session".to_owned(),
+            bearer_token: Zeroizing::new("unit-test-token".to_owned()),
+            account_id: None,
+        })
+        .expect("jmap adapter");
+        let key = adapter.session_cache_key();
+        let sample = JmapSession {
+            username: "ada@example.org".to_owned(),
+            api_url: "https://cache-unit-test.invalid/jmap/api".to_owned(),
+            download_url: "https://cache-unit-test.invalid/jmap/dl/{accountId}/{blobId}".to_owned(),
+            upload_url: "https://cache-unit-test.invalid/jmap/up/{accountId}".to_owned(),
+            event_source_url: "https://cache-unit-test.invalid/jmap/es".to_owned(),
+            primary_mail_account_id: "u1".to_owned(),
+            accounts: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
+        };
+
+        jmap_session_cache()
+            .lock()
+            .expect("cache lock")
+            .insert(key.clone(), sample);
+        assert!(
+            jmap_session_cache()
+                .lock()
+                .expect("cache lock")
+                .contains_key(&key)
+        );
+
+        adapter.invalidate_cached_session();
+        assert!(
+            !jmap_session_cache()
+                .lock()
+                .expect("cache lock")
+                .contains_key(&key)
+        );
     }
 }

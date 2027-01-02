@@ -119,6 +119,36 @@ impl PersistedSyncCursors {
             .get(&Self::ref_key(account_id, canonical_msg_id))
     }
 
+    /// Builds an O(1) reverse lookup map `(lowercase_remote_mailbox_id, remote_id) -> canonical_msg_id`
+    /// plus a mailbox-agnostic fallback `remote_id -> canonical_msg_id` for `account_id`, turning
+    /// bulk flag/vanished delta reconciliation from O(changes * refs) into O(refs + changes).
+    #[must_use]
+    pub fn build_reverse_remote_index(
+        &self,
+        account_id: &AccountId,
+    ) -> (
+        std::collections::HashMap<(String, String), String>,
+        std::collections::HashMap<String, String>,
+    ) {
+        let prefix = format!("{}::", account_id.as_str());
+        let mut by_mb = std::collections::HashMap::new();
+        let mut by_id = std::collections::HashMap::new();
+        for (k, v) in &self.remote_refs {
+            if let Some(canonical) = k.strip_prefix(&prefix) {
+                let canonical_owned = canonical.to_owned();
+                by_mb.insert(
+                    (
+                        v.remote_mailbox_id.to_ascii_lowercase(),
+                        v.remote_id.clone(),
+                    ),
+                    canonical_owned.clone(),
+                );
+                by_id.entry(v.remote_id.clone()).or_insert(canonical_owned);
+            }
+        }
+        (by_mb, by_id)
+    }
+
     /// Reverse-looks up the local canonical `Message-ID` matching `(account_id, remote_mailbox_id,
     /// remote_id)` so inbound server flag changes and `VANISHED` removals reconcile cleanly.
     #[must_use]

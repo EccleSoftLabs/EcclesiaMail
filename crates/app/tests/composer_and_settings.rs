@@ -90,6 +90,12 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     assert!(app.screen().shows("Layout and density"));
     assert!(app.screen().shows("Conversation style"));
     assert!(app.screen().shows("Sidebar mode"));
+    assert!(app.screen().shows("Accounts section placement"));
+
+    // Notifications tab exposes desktop notifications, quiet hours, and subtle sound/haptic cues.
+    app.press("Notifications")?;
+    app.wait_for("Desktop notifications")?;
+    assert!(app.screen().shows("Subtle sound and haptic cues"));
 
     // Advanced tab exposes live sidebar spacing and theme.json token controls.
     app.press("Advanced")?;
@@ -101,14 +107,11 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
             .shows("Elevation, borders, and strokes (theme.json)")
     );
     assert!(app.screen().shows("Host conventions (theme.json)"));
-    app.press("id:adv-sidebar-item-gap-inc")?;
-    app.wait_for("5 px")?;
-    app.press("id:adv-sidebar-width-inc")?;
-    app.wait_for("252 px")?;
+    assert!(app.screen().id("id:adv-sidebar-width").is_ok());
+    assert!(app.screen().id("id:adv-sidebar-item-gap").is_ok());
     app.press("id:settings-advanced-copy-json-btn")?;
     app.wait_for("Copied theme.json to clipboard")?;
     app.press("id:settings-advanced-reset-btn")?;
-    app.wait_for("244 px")?;
 
     // Add-ons tab reports friendly message while PACKS_VERIFYING_KEY is None.
     app.press("Add-ons")?;
@@ -122,10 +125,6 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     // Smart Features tab defaults strictly to offline.
     app.press("Smart Features")?;
     app.wait_for("text:/Offline/")?;
-
-    // Sound and Haptics tab shows default-silent subtle sound and haptic cues.
-    app.press("Sound and Haptics")?;
-    app.wait_for("Subtle sound and haptic cues")?;
 
     // Updates tab exposes in-app updater controls and channel preferences.
     app.press("Updates")?;

@@ -14,7 +14,8 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use ecclesiamail_core::{AccountId, MessageId, MessageRecord, ThreadId};
 use tantivy::collector::TopDocs;
 use tantivy::query::{
-    AllQuery, BooleanQuery, Occur, PhrasePrefixQuery, Query, QueryParser, RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, Query, QueryParser,
+    RangeQuery, TermQuery,
 };
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT, TantivyDocument, Value,
@@ -557,10 +558,40 @@ impl DualTierSearch {
             )
         };
 
+        let mut merged =
+            self.run_tiers_search(&parsed, limit, &live_overrides, &live_deletions, false)?;
+
+        // Zero-hit typo recovery: when exact/prefix lookup finds nothing and the query carries
+        // at least one >= 4 char token, automatically retry with Damerau-Levenshtein edit
+        // distance 1 (`FuzzyTermQuery::new_prefix`) while preserving all structured filters.
+        if merged.is_empty() && has_fuzzy_candidate(&parsed) {
+            merged =
+                self.run_tiers_search(&parsed, limit, &live_overrides, &live_deletions, true)?;
+        }
+
+        let mut results: Vec<SearchHit> = merged.into_values().collect();
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.date_ms.cmp(&a.date_ms))
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    fn run_tiers_search(
+        &self,
+        parsed: &ParsedSearchQuery,
+        limit: usize,
+        live_overrides: &HashSet<MessageId>,
+        live_deletions: &HashSet<MessageId>,
+        fuzzy: bool,
+    ) -> Result<HashMap<MessageId, SearchHit>, StoreError> {
         let mut merged: HashMap<MessageId, SearchHit> = HashMap::new();
 
         // 1. Query encrypted vault tier first.
-        let vault_query = build_tantivy_query(&self.vault_index, self.fields, &parsed)?;
+        let vault_query = build_tantivy_query(&self.vault_index, self.fields, parsed, fuzzy)?;
         let vault_searcher = self.vault_reader.searcher();
         let vault_limit = limit
             .saturating_add(live_overrides.len() + live_deletions.len())
@@ -580,30 +611,24 @@ impl DualTierSearch {
             }
         }
 
-        // 2. Query live RAM tier and overlay onto merged results.
-        let live_query = build_tantivy_query(&self.live_index, self.fields, &parsed)?;
-        let live_searcher = self.live_reader.searcher();
-        let live_hits =
-            live_searcher.search(&*live_query, &TopDocs::with_limit(limit).order_by_score())?;
+        // 2. Query live RAM tier and overlay onto merged results only when pending docs exist.
+        if !live_overrides.is_empty() {
+            let live_query = build_tantivy_query(&self.live_index, self.fields, parsed, fuzzy)?;
+            let live_searcher = self.live_reader.searcher();
+            let live_hits =
+                live_searcher.search(&*live_query, &TopDocs::with_limit(limit).order_by_score())?;
 
-        for (score, addr) in live_hits {
-            let doc: TantivyDocument = live_searcher.doc(addr)?;
-            if let Some(hit) = extract_hit(self.fields, &doc, score)
-                && !live_deletions.contains(&hit.message_id)
-            {
-                merged.insert(hit.message_id.clone(), hit);
+            for (score, addr) in live_hits {
+                let doc: TantivyDocument = live_searcher.doc(addr)?;
+                if let Some(hit) = extract_hit(self.fields, &doc, score)
+                    && !live_deletions.contains(&hit.message_id)
+                {
+                    merged.insert(hit.message_id.clone(), hit);
+                }
             }
         }
 
-        let mut results: Vec<SearchHit> = merged.into_values().collect();
-        results.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.date_ms.cmp(&a.date_ms))
-                .then_with(|| a.message_id.cmp(&b.message_id))
-        });
-        results.truncate(limit);
-        Ok(results)
+        Ok(merged)
     }
 
     /// Returns the Tantivy [`Schema`] used by both tiers.
@@ -683,10 +708,30 @@ fn extract_hit(fields: SearchFields, doc: &TantivyDocument, score: f32) -> Optio
     })
 }
 
+fn has_fuzzy_candidate(parsed: &ParsedSearchQuery) -> bool {
+    parsed
+        .free_terms
+        .iter()
+        .chain(&parsed.from_terms)
+        .chain(&parsed.to_terms)
+        .chain(&parsed.subject_terms)
+        .any(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.starts_with('"')
+                && trimmed.len() >= 4
+                && trimmed
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .count()
+                    == 1
+        })
+}
+
 fn build_field_term_or_prefix_query(
     index: &Index,
     fields: &[Field],
     raw_term: &str,
+    fuzzy: bool,
 ) -> Box<dyn Query> {
     let trimmed = raw_term.trim();
     let is_plain_word = trimmed.len() >= 2
@@ -702,14 +747,24 @@ fn build_field_term_or_prefix_query(
             .collect();
         if sub_tokens.len() == 1 {
             let tok = sub_tokens[0];
-            let mut disjuncts: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields.len() * 2);
-            for &field in fields {
+            let use_fuzzy = fuzzy && tok.len() >= 4;
+            let use_prefix = tok.len() >= 3;
+            let build_one = |field: Field| -> Box<dyn Query> {
                 let term = Term::from_field_text(field, tok);
-                disjuncts.push((
-                    Occur::Should,
-                    Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)),
-                ));
-                disjuncts.push((Occur::Should, Box::new(PhrasePrefixQuery::new(vec![term]))));
+                if use_fuzzy {
+                    Box::new(FuzzyTermQuery::new_prefix(term, 1, true))
+                } else if use_prefix {
+                    Box::new(PhrasePrefixQuery::new(vec![term]))
+                } else {
+                    Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
+                }
+            };
+            if fields.len() == 1 {
+                return build_one(fields[0]);
+            }
+            let mut disjuncts: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields.len());
+            for &field in fields {
+                disjuncts.push((Occur::Should, build_one(field)));
             }
             return Box::new(BooleanQuery::new(disjuncts));
         }
@@ -724,27 +779,28 @@ fn build_tantivy_query(
     index: &Index,
     fields: SearchFields,
     parsed: &ParsedSearchQuery,
+    fuzzy: bool,
 ) -> Result<Box<dyn Query>, StoreError> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
     for term in &parsed.from_terms {
         clauses.push((
             Occur::Must,
-            build_field_term_or_prefix_query(index, &[fields.from], term),
+            build_field_term_or_prefix_query(index, &[fields.from], term, fuzzy),
         ));
     }
 
     for term in &parsed.to_terms {
         clauses.push((
             Occur::Must,
-            build_field_term_or_prefix_query(index, &[fields.to], term),
+            build_field_term_or_prefix_query(index, &[fields.to], term, fuzzy),
         ));
     }
 
     for term in &parsed.subject_terms {
         clauses.push((
             Occur::Must,
-            build_field_term_or_prefix_query(index, &[fields.subject], term),
+            build_field_term_or_prefix_query(index, &[fields.subject], term, fuzzy),
         ));
     }
 
@@ -789,7 +845,7 @@ fn build_tantivy_query(
         for term in &parsed.free_terms {
             clauses.push((
                 Occur::Must,
-                build_field_term_or_prefix_query(index, &search_fields, term),
+                build_field_term_or_prefix_query(index, &search_fields, term, fuzzy),
             ));
         }
     }
@@ -893,5 +949,37 @@ mod tests {
         let hits_subj = search.search("invoi", 10).expect("subject prefix");
         assert_eq!(hits_subj.len(), 1);
         assert_eq!(hits_subj[0].thread_id, ThreadId::new("t-2"));
+
+        // Short (< 3 char) terms use exact TermQuery matching, while >= 3 char terms match exact + prefix.
+        let hits_exact_long = search.search("invoice", 10).expect("exact long search");
+        assert_eq!(hits_exact_long.len(), 1);
+        assert_eq!(hits_exact_long[0].thread_id, ThreadId::new("t-2"));
+
+        let hits_short_exact = search.search("of", 10).expect("short exact term");
+        assert_eq!(hits_short_exact.len(), 1);
+        assert_eq!(hits_short_exact[0].thread_id, ThreadId::new("t-1"));
+
+        let hits_short_no_prefix = search.search("ro", 10).expect("short term no prefix");
+        assert!(hits_short_no_prefix.is_empty());
+
+        // Flushing live tier empties pending_docs; subsequent search skips live tier and hits vault tier.
+        let flushed = search.flush_live_to_vault().expect("flush live to vault");
+        assert_eq!(flushed, 2);
+        let vault_hits = search
+            .search("rosem", 10)
+            .expect("vault search after flush");
+        assert_eq!(vault_hits.len(), 1);
+        assert_eq!(vault_hits[0].thread_id, ThreadId::new("t-1"));
+
+        // Automatic Damerau-Levenshtein fuzzy typo fallback recovers transposed letters while
+        // keeping genuinely nonexistent queries empty.
+        let typo_hits = search.search("reciept", 10).expect("fuzzy typo search");
+        assert_eq!(typo_hits.len(), 1);
+        assert_eq!(typo_hits[0].thread_id, ThreadId::new("t-2"));
+
+        let missing_hits = search
+            .search("nonexistent-needle-xyz", 10)
+            .expect("nonexistent query");
+        assert!(missing_hits.is_empty());
     }
 }

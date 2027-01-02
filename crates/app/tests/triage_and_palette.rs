@@ -94,9 +94,20 @@ fn bulk_multi_select_archives_and_search_empty_state_offers_clear() -> Result<()
     let mut app = start_desktop();
     app.wait_for("Welcome to EcclesiaMail")?;
 
-    // Toggle multi-select on the active thread to surface the contextual bulk-action toolbar.
+    // Verify single-line merged triage toolbar shows concise "Attachment" filter pill and
+    // title-bar Notifications toggle operates cleanly.
+    assert!(app.screen().shows("Unread"));
+    assert!(app.screen().shows("Attachment"));
+    app.press("id:titlebar-notifications-btn")?;
+    app.wait_for("Notifications turned off.")?;
+    app.press("id:titlebar-notifications-btn")?;
+    app.wait_for("Notifications turned on.")?;
+
+    // Toggle multi-select on the active thread to surface the contextual bulk-action toolbar
+    // and the inline multi-select checkbox to the left of the date.
     app.press("id:toolbar-select-btn")?;
     app.wait_for("1 selected")?;
+    assert!(app.screen().id("id:row-multi-selected-badge").is_ok());
     app.press("id:bulk-archive-btn")?;
     app.wait_for_gone("Welcome to EcclesiaMail", Duration::from_secs(2))?;
     app.press("id:toolbar-undo-btn")?;

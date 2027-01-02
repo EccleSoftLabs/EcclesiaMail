@@ -2,7 +2,6 @@
 //! Exchange Web Services (EWS) SOAP XML builder/parser, and Exchange ActiveSync (EAS) WBXML 1.3 codec.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -814,7 +813,7 @@ fn decode_wbxml_elem(
 #[derive(Clone)]
 pub struct GraphEwsEasAdapter {
     config: GraphEwsEasConfig,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
 }
 
 impl std::fmt::Debug for GraphEwsEasAdapter {
@@ -831,15 +830,8 @@ impl GraphEwsEasAdapter {
     /// # Errors
     /// Returns [`ProtocolError::Transport`] if the HTTP client fails to initialize.
     pub fn new(config: GraphEwsEasConfig) -> ProtocolResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtocolError::Transport(format!("graph http init: {err}")))?;
-        Ok(Self {
-            config,
-            http: Arc::new(http),
-        })
+        let http = crate::discovery::shared_http_client()?;
+        Ok(Self { config, http })
     }
 
     /// Computes the Graph mailbox prefix (`/me` or `/users/{shared_mailbox}`), percent-encoding

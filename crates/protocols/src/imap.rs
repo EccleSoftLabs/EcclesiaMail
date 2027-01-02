@@ -47,6 +47,39 @@ const INITIAL_IMAP_HEADER_WINDOW: u64 = 250;
 /// authenticated session.
 const IMAP_FETCH_BATCH_SIZE: usize = 20;
 
+/// Read buffer capacity for authenticated IMAP streams (64 KiB reduces syscall overhead on large fetches).
+const IMAP_READ_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Returns `true` for IMAP hosts that require an RFC 2971 `ID` command before `SELECT`
+/// (NetEase 163/126/yeah/netease servers). Other providers skip `ID` to avoid an unnecessary RTT.
+fn host_requires_imap_id(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const ID_REQUIRED_DOMAINS: &[&str] = &["163.com", "126.com", "yeah.net", "netease.com"];
+    ID_REQUIRED_DOMAINS.iter().any(|domain| {
+        normalized == *domain
+            || normalized
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Returns `true` when `SELECT` metadata proves no mailbox changes occurred since `cursor`,
+/// allowing `sync_delta` to short-circuit without a `UID FETCH` round-trip.
+fn should_short_circuit_delta(cursor: &SyncCursor, selected: &SelectedMailboxState) -> bool {
+    let Some(sel_uv) = selected.uid_validity else {
+        return false;
+    };
+    if cursor.uid_validity != Some(sel_uv) {
+        return false;
+    }
+    if let Some(sel_ms) = selected.highest_mod_seq {
+        return cursor.highest_mod_seq == Some(sel_ms);
+    }
+    cursor
+        .highest_uid
+        .is_some_and(|last| selected.uid_next == Some(last.saturating_add(1)))
+}
+
 /// IMAP authentication credential.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -1407,6 +1440,9 @@ where
         if let Some(uv) = parse_bracket_u64(&resp.tagged_line, "UIDVALIDITY") {
             state.uid_validity = Some(uv);
         }
+        if let Some(un) = parse_bracket_u64(&resp.tagged_line, "UIDNEXT") {
+            state.uid_next = Some(un);
+        }
         if let Some(ms) = parse_bracket_u64(&resp.tagged_line, "HIGHESTMODSEQ") {
             state.highest_mod_seq = Some(ms);
         }
@@ -1525,6 +1561,389 @@ fn check_imap_tagged_ok(tag: &str, tagged_line: &str) -> ProtocolResult<()> {
     }
 }
 
+type TlsImapWireSession = ImapWireSession<
+    tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+>;
+
+/// Persistent authenticated IMAP session that reuses a single TCP + TLS connection across
+/// `LIST`, multiple mailbox delta syncs, and batched `UID FETCH` message downloads.
+pub struct ImapSyncSession {
+    wire: TlsImapWireSession,
+    selected_mailbox: Option<String>,
+}
+
+impl std::fmt::Debug for ImapSyncSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapSyncSession")
+            .field("caps", &self.wire.caps)
+            .field("selected_mailbox", &self.selected_mailbox)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImapSyncSession {
+    /// Returns the negotiated [`ImapCapabilities`] for this live session.
+    #[must_use]
+    pub fn capabilities(&self) -> &ImapCapabilities {
+        &self.wire.caps
+    }
+
+    /// Lists all accessible mailboxes on this authenticated session.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Transport`] or [`ProtocolError::Parse`] if `LIST` fails.
+    pub async fn list_mailboxes(&mut self) -> ProtocolResult<Vec<Mailbox>> {
+        let resp = self.wire.run_command("LIST \"\" \"*\"").await?;
+        let mut mailboxes = Vec::new();
+        for item in &resp.untagged {
+            if let Some(mb) =
+                parse_imap_list_line(&item.line, item.literals.first().map(Vec::as_slice))
+            {
+                mailboxes.push(mb);
+            }
+        }
+        Ok(mailboxes)
+    }
+
+    /// Selects `mailbox_id` and performs an incremental delta sync from `cursor` on this session.
+    ///
+    /// Short-circuits immediately without issuing `UID FETCH` whenever `HIGHESTMODSEQ`
+    /// (CONDSTORE) or `UIDNEXT` (non-CONDSTORE) confirms zero remote changes since `cursor`.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidInput`], [`ProtocolError::UidValidityRollover`],
+    /// [`ProtocolError::Transport`], or [`ProtocolError::Parse`] on failure.
+    pub async fn sync_delta(
+        &mut self,
+        mailbox_id: &str,
+        cursor: &SyncCursor,
+    ) -> ProtocolResult<SyncDelta> {
+        let effective_mailbox = if !mailbox_id.is_empty() {
+            mailbox_id.to_owned()
+        } else if !cursor.mailbox_id.is_empty() {
+            cursor.mailbox_id.clone()
+        } else {
+            "INBOX".to_owned()
+        };
+        validate_no_control_chars(&effective_mailbox, "sync_delta mailbox_id")?;
+
+        let select_mode = match (
+            self.wire.caps.qresync,
+            self.wire.caps.condstore,
+            cursor.uid_validity,
+            cursor.highest_mod_seq,
+        ) {
+            (true, _, Some(uv), Some(ms)) => ImapSelectMode::Qresync {
+                uid_validity: uv,
+                highest_mod_seq: ms,
+                known_uids: None,
+            },
+            (_, true, _, _) => ImapSelectMode::Condstore,
+            _ => ImapSelectMode::Plain,
+        };
+
+        self.selected_mailbox = None;
+        let selected = self
+            .wire
+            .select_mailbox(&effective_mailbox, select_mode)
+            .await?;
+        self.selected_mailbox = Some(effective_mailbox.clone());
+
+        if let (Some(prev), Some(curr)) = (cursor.uid_validity, selected.uid_validity)
+            && prev != curr
+        {
+            return Err(ProtocolError::UidValidityRollover {
+                mailbox: effective_mailbox,
+                previous: prev,
+                current: curr,
+            });
+        }
+
+        let mut vanished_ids: Vec<String> =
+            selected.vanished_uids.iter().map(u64::to_string).collect();
+
+        if should_short_circuit_delta(cursor, &selected) {
+            return Ok(SyncDelta {
+                upserted: Vec::new(),
+                flag_changes: Vec::new(),
+                vanished_ids,
+                next_cursor: SyncCursor {
+                    mailbox_id: effective_mailbox,
+                    uid_validity: selected.uid_validity.or(cursor.uid_validity),
+                    highest_uid: cursor.highest_uid,
+                    highest_mod_seq: selected.highest_mod_seq.or(cursor.highest_mod_seq),
+                    state_token: cursor.state_token.clone(),
+                },
+                has_more: false,
+            });
+        }
+
+        let mut upserted = Vec::new();
+        let mut flag_changes = Vec::new();
+        let mut max_uid = cursor.highest_uid;
+        let mut max_mod_seq = selected.highest_mod_seq.or(cursor.highest_mod_seq);
+
+        if selected.exists > 0 {
+            let modseq_item = if self.wire.caps.condstore {
+                " MODSEQ"
+            } else {
+                ""
+            };
+            let gm_item = if self.wire.caps.gmail_ext {
+                " X-GM-MSGID X-GM-THRID X-GM-LABELS"
+            } else {
+                ""
+            };
+            let fetch_items = format!(
+                "(UID FLAGS{modseq_item} RFC822.SIZE{gm_item} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE IN-REPLY-TO REFERENCES)])"
+            );
+
+            let cmd = if let (Some(ms), true) = (cursor.highest_mod_seq, self.wire.caps.condstore) {
+                let vanished_mod = if self.wire.caps.qresync {
+                    " VANISHED"
+                } else {
+                    ""
+                };
+                format!("UID FETCH 1:* {fetch_items} (CHANGEDSINCE {ms}{vanished_mod})")
+            } else if let Some(last_uid) = cursor.highest_uid {
+                let start = last_uid.saturating_add(1);
+                format!("UID FETCH {start}:* {fetch_items}")
+            } else if selected.exists > INITIAL_IMAP_HEADER_WINDOW {
+                let start_seq = selected
+                    .exists
+                    .saturating_sub(INITIAL_IMAP_HEADER_WINDOW - 1)
+                    .max(1);
+                format!("FETCH {start_seq}:* {fetch_items}")
+            } else {
+                format!("UID FETCH 1:* {fetch_items}")
+            };
+
+            let fetch_resp = self.wire.run_command(&cmd).await?;
+            for item in &fetch_resp.untagged {
+                let trimmed = item.line.trim();
+                if trimmed.to_ascii_uppercase().starts_with("* VANISHED")
+                    && let Ok((_, uids)) = parse_vanished_response(trimmed)
+                {
+                    vanished_ids.extend(uids.into_iter().map(|u| u.to_string()));
+                    continue;
+                }
+                parse_fetch_item_into_delta(
+                    item,
+                    &effective_mailbox,
+                    cursor.highest_uid,
+                    &mut upserted,
+                    &mut flag_changes,
+                    &mut max_uid,
+                    &mut max_mod_seq,
+                );
+            }
+        }
+
+        Ok(SyncDelta {
+            upserted,
+            flag_changes,
+            vanished_ids,
+            next_cursor: SyncCursor {
+                mailbox_id: effective_mailbox,
+                uid_validity: selected.uid_validity.or(cursor.uid_validity),
+                highest_uid: max_uid,
+                highest_mod_seq: max_mod_seq,
+                state_token: cursor.state_token.clone(),
+            },
+            has_more: false,
+        })
+    }
+
+    /// Fetches a batch of complete RFC 5322 messages for `remote_ids` in `mailbox_id`, skipping
+    /// `SELECT` when `mailbox_id` is already the currently selected mailbox on this session.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidInput`] or [`ProtocolError::Transport`] if mailbox
+    /// validation or selection fails; individual message errors are returned inside each tuple.
+    pub async fn fetch_messages_batch(
+        &mut self,
+        mailbox_id: &str,
+        remote_ids: &[String],
+    ) -> ProtocolResult<Vec<(String, ProtocolResult<RawMessage>)>> {
+        validate_no_control_chars(mailbox_id, "fetch_messages_batch mailbox_id")?;
+        if remote_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut parsed_ids: Vec<(String, Option<u64>)> = Vec::with_capacity(remote_ids.len());
+        let mut valid_uids: Vec<u64> = Vec::with_capacity(remote_ids.len());
+        for raw_id in remote_ids {
+            match raw_id.trim().parse::<u64>() {
+                Ok(uid) if uid > 0 => {
+                    parsed_ids.push((raw_id.clone(), Some(uid)));
+                    valid_uids.push(uid);
+                }
+                _ => parsed_ids.push((raw_id.clone(), None)),
+            }
+        }
+
+        if valid_uids.is_empty() {
+            return Ok(parsed_ids
+                .into_iter()
+                .map(|(id, _)| {
+                    let err = ProtocolError::InvalidInput(format!(
+                        "IMAP remote_id must be a positive UID: `{id}`"
+                    ));
+                    (id, Err(err))
+                })
+                .collect());
+        }
+
+        if self.selected_mailbox.as_deref() != Some(mailbox_id) {
+            self.selected_mailbox = None;
+            let _ = self
+                .wire
+                .select_mailbox(mailbox_id, ImapSelectMode::Plain)
+                .await?;
+            self.selected_mailbox = Some(mailbox_id.to_owned());
+        }
+
+        let modseq_tok = if self.wire.caps.condstore {
+            " MODSEQ"
+        } else {
+            ""
+        };
+
+        let mut fetched_by_uid: std::collections::BTreeMap<u64, RawMessage> =
+            std::collections::BTreeMap::new();
+        let mut errors_by_uid: std::collections::BTreeMap<u64, ProtocolError> =
+            std::collections::BTreeMap::new();
+
+        for chunk in valid_uids.chunks(IMAP_FETCH_BATCH_SIZE) {
+            let uid_set = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let cmd =
+                format!("UID FETCH {uid_set} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])");
+            let batch_ok = match self.wire.run_command(&cmd).await {
+                Ok(resp) => {
+                    for item in resp.untagged {
+                        if let Some(raw_bytes) = item.literals.into_iter().next() {
+                            let item_uid = extract_numeric_field(&item.line, "UID")
+                                .or_else(|| (chunk.len() == 1).then_some(chunk[0]));
+                            if let Some(uid) = item_uid {
+                                let flags = extract_parenthesized_field(&item.line, "FLAGS")
+                                    .map(parse_imap_flags)
+                                    .unwrap_or_default();
+                                let mod_seq = extract_parenthesized_field(&item.line, "MODSEQ")
+                                    .and_then(|s| s.trim().parse::<u64>().ok());
+                                let size_bytes = extract_numeric_field(&item.line, "RFC822.SIZE")
+                                    .unwrap_or(raw_bytes.len() as u64);
+                                let envelope = parse_rfc5322_headers_to_envelope(
+                                    &raw_bytes,
+                                    uid.to_string(),
+                                    Some(uid),
+                                    mailbox_id,
+                                    flags,
+                                    mod_seq,
+                                    size_bytes,
+                                );
+                                fetched_by_uid.insert(
+                                    uid,
+                                    RawMessage {
+                                        envelope,
+                                        raw_rfc5322: raw_bytes,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    true
+                }
+                Err(_) => false,
+            };
+
+            // Fallback on the SAME authenticated session for any UID missing from the batch.
+            for &uid in chunk {
+                if fetched_by_uid.contains_key(&uid) {
+                    continue;
+                }
+                if !batch_ok || chunk.len() > 1 {
+                    let single_cmd =
+                        format!("UID FETCH {uid} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])");
+                    match self.wire.run_command(&single_cmd).await {
+                        Ok(resp) => {
+                            if let Some((line, raw_bytes)) = resp
+                                .untagged
+                                .into_iter()
+                                .find_map(|i| i.literals.into_iter().next().map(|b| (i.line, b)))
+                            {
+                                let flags = extract_parenthesized_field(&line, "FLAGS")
+                                    .map(parse_imap_flags)
+                                    .unwrap_or_default();
+                                let mod_seq = extract_parenthesized_field(&line, "MODSEQ")
+                                    .and_then(|s| s.trim().parse::<u64>().ok());
+                                let size_bytes = extract_numeric_field(&line, "RFC822.SIZE")
+                                    .unwrap_or(raw_bytes.len() as u64);
+                                let envelope = parse_rfc5322_headers_to_envelope(
+                                    &raw_bytes,
+                                    uid.to_string(),
+                                    Some(uid),
+                                    mailbox_id,
+                                    flags,
+                                    mod_seq,
+                                    size_bytes,
+                                );
+                                fetched_by_uid.insert(
+                                    uid,
+                                    RawMessage {
+                                        envelope,
+                                        raw_rfc5322: raw_bytes,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            errors_by_uid.insert(uid, err);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(parsed_ids.len());
+        for (raw_id, uid_opt) in parsed_ids {
+            match uid_opt {
+                Some(uid) => {
+                    if let Some(msg) = fetched_by_uid.remove(&uid) {
+                        out.push((raw_id, Ok(msg)));
+                    } else if let Some(err) = errors_by_uid.remove(&uid) {
+                        out.push((raw_id, Err(err)));
+                    } else {
+                        out.push((
+                            raw_id,
+                            Err(ProtocolError::NotFound(format!(
+                                "IMAP UID {uid} not found in mailbox `{mailbox_id}`"
+                            ))),
+                        ));
+                    }
+                }
+                None => out.push((
+                    raw_id.clone(),
+                    Err(ProtocolError::InvalidInput(format!(
+                        "IMAP remote_id must be a positive UID: `{raw_id}`"
+                    ))),
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sends a best-effort IMAP `LOGOUT` command once at the end of a sync pass.
+    pub async fn logout(mut self) {
+        self.selected_mailbox = None;
+        self.wire.logout().await;
+    }
+}
+
 /// IMAP4rev2 (RFC 9051) provider adapter supporting implicit TLS, explicit `STARTTLS`,
 /// `IDLE`, `CONDSTORE`/`QRESYNC`, `COMPRESS=DEFLATE`, Modified UTF-7, Gmail `X-GM-*`
 /// extensions, and RFC 4314 delegated ACLs.
@@ -1605,14 +2024,7 @@ impl ImapAdapter {
         &self.caps
     }
 
-    async fn connect_authenticated(
-        &self,
-    ) -> ProtocolResult<
-        ImapWireSession<
-            tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-            tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-        >,
-    > {
+    async fn connect_authenticated(&self) -> ProtocolResult<TlsImapWireSession> {
         validate_no_control_chars(&self.config.host, "imap host")?;
         if self.config.host.trim().is_empty() {
             return Err(ProtocolError::InvalidInput(
@@ -1630,6 +2042,7 @@ impl ImapAdapter {
                 ))
             })?
             .map_err(|err| ProtocolError::Transport(format!("imap connect {addr}: {err}")))?;
+        let _ = tcp.set_nodelay(true);
 
         let tls_cfg = match &self.tls_config {
             Some(cfg) => Arc::clone(cfg),
@@ -1724,7 +2137,7 @@ impl ImapAdapter {
 
         let (read_half, write_half) = tokio::io::split(tls_stream);
         let mut session = ImapWireSession {
-            reader: BufReader::new(read_half),
+            reader: BufReader::with_capacity(IMAP_READ_BUF_CAPACITY, read_half),
             writer: write_half,
             io_timeout: self.io_timeout,
             tag_seq: 0,
@@ -1844,8 +2257,8 @@ impl ImapAdapter {
             }
         }
 
-        // Send RFC 2971 client ID when advertised (required by NetEase 163/126 before SELECT).
-        if session.caps.id {
+        // Send RFC 2971 client ID only for hosts that require it before SELECT (NetEase 163/126/yeah/netease).
+        if session.caps.id && host_requires_imap_id(&self.config.host) {
             let _ = session
                 .run_command(
                     r#"ID ("name" "EcclesiaMail" "version" "0.10" "vendor" "EccleSoftLabs")"#,
@@ -1854,6 +2267,20 @@ impl ImapAdapter {
         }
 
         Ok(session)
+    }
+
+    /// Opens a reusable authenticated [`ImapSyncSession`] over a single TCP + TLS connection
+    /// for multi-mailbox `LIST`, `SELECT`/`UID FETCH` delta syncs, and batched downloads.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidInput`], [`ProtocolError::Transport`], or
+    /// [`ProtocolError::AuthenticationFailed`] if connection, TLS handshake, or login fails.
+    pub async fn open_sync_session(&self) -> ProtocolResult<ImapSyncSession> {
+        let wire = self.connect_authenticated().await?;
+        Ok(ImapSyncSession {
+            wire,
+            selected_mailbox: None,
+        })
     }
 
     /// Opens an authenticated TLS (`ImplicitTls` or `STARTTLS`) IMAP session and returns
@@ -1973,18 +2400,10 @@ impl EmailProvider for ImapAdapter {
 
     fn list_mailboxes(&self) -> BoxFuture<'_, ProtocolResult<Vec<Mailbox>>> {
         Box::pin(async move {
-            let mut session = self.connect_authenticated().await?;
-            let resp = session.run_command("LIST \"\" \"*\"").await?;
-            let mut mailboxes = Vec::new();
-            for item in &resp.untagged {
-                if let Some(mb) =
-                    parse_imap_list_line(&item.line, item.literals.first().map(Vec::as_slice))
-                {
-                    mailboxes.push(mb);
-                }
-            }
+            let mut session = self.open_sync_session().await?;
+            let result = session.list_mailboxes().await;
             session.logout().await;
-            Ok(mailboxes)
+            result
         })
     }
 
@@ -1998,113 +2417,10 @@ impl EmailProvider for ImapAdapter {
             };
             validate_no_control_chars(&mailbox_id, "sync_delta mailbox_id")?;
 
-            let mut session = self.connect_authenticated().await?;
-            let select_mode = match (
-                session.caps.qresync,
-                session.caps.condstore,
-                cursor.uid_validity,
-                cursor.highest_mod_seq,
-            ) {
-                (true, _, Some(uv), Some(ms)) => ImapSelectMode::Qresync {
-                    uid_validity: uv,
-                    highest_mod_seq: ms,
-                    known_uids: None,
-                },
-                (_, true, _, _) => ImapSelectMode::Condstore,
-                _ => ImapSelectMode::Plain,
-            };
-
-            let selected = session.select_mailbox(&mailbox_id, select_mode).await?;
-
-            if let (Some(prev), Some(curr)) = (cursor.uid_validity, selected.uid_validity)
-                && prev != curr
-            {
-                session.logout().await;
-                return Err(ProtocolError::UidValidityRollover {
-                    mailbox: mailbox_id,
-                    previous: prev,
-                    current: curr,
-                });
-            }
-
-            let mut upserted = Vec::new();
-            let mut flag_changes = Vec::new();
-            let mut vanished_ids: Vec<String> =
-                selected.vanished_uids.iter().map(u64::to_string).collect();
-            let mut max_uid = cursor.highest_uid;
-            let mut max_mod_seq = selected.highest_mod_seq.or(cursor.highest_mod_seq);
-
-            if selected.exists > 0 {
-                let modseq_item = if session.caps.condstore {
-                    " MODSEQ"
-                } else {
-                    ""
-                };
-                let gm_item = if session.caps.gmail_ext {
-                    " X-GM-MSGID X-GM-THRID X-GM-LABELS"
-                } else {
-                    ""
-                };
-                let fetch_items = format!(
-                    "(UID FLAGS{modseq_item} RFC822.SIZE{gm_item} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE IN-REPLY-TO REFERENCES)])"
-                );
-
-                let cmd = if let (Some(ms), true) = (cursor.highest_mod_seq, session.caps.condstore)
-                {
-                    let vanished_mod = if session.caps.qresync {
-                        " VANISHED"
-                    } else {
-                        ""
-                    };
-                    format!("UID FETCH 1:* {fetch_items} (CHANGEDSINCE {ms}{vanished_mod})")
-                } else if let Some(last_uid) = cursor.highest_uid {
-                    let start = last_uid.saturating_add(1);
-                    format!("UID FETCH {start}:* {fetch_items}")
-                } else if selected.exists > INITIAL_IMAP_HEADER_WINDOW {
-                    let start_seq = selected
-                        .exists
-                        .saturating_sub(INITIAL_IMAP_HEADER_WINDOW - 1)
-                        .max(1);
-                    format!("FETCH {start_seq}:* {fetch_items}")
-                } else {
-                    format!("UID FETCH 1:* {fetch_items}")
-                };
-
-                let fetch_resp = session.run_command(&cmd).await?;
-                for item in &fetch_resp.untagged {
-                    let trimmed = item.line.trim();
-                    if trimmed.to_ascii_uppercase().starts_with("* VANISHED")
-                        && let Ok((_, uids)) = parse_vanished_response(trimmed)
-                    {
-                        vanished_ids.extend(uids.into_iter().map(|u| u.to_string()));
-                        continue;
-                    }
-                    parse_fetch_item_into_delta(
-                        item,
-                        &mailbox_id,
-                        cursor.highest_uid,
-                        &mut upserted,
-                        &mut flag_changes,
-                        &mut max_uid,
-                        &mut max_mod_seq,
-                    );
-                }
-            }
-
+            let mut session = self.open_sync_session().await?;
+            let result = session.sync_delta(&mailbox_id, &cursor).await;
             session.logout().await;
-            Ok(SyncDelta {
-                upserted,
-                flag_changes,
-                vanished_ids,
-                next_cursor: SyncCursor {
-                    mailbox_id,
-                    uid_validity: selected.uid_validity.or(cursor.uid_validity),
-                    highest_uid: max_uid,
-                    highest_mod_seq: max_mod_seq,
-                    state_token: cursor.state_token,
-                },
-                has_more: false,
-            })
+            result
         })
     }
 
@@ -2184,169 +2500,25 @@ impl EmailProvider for ImapAdapter {
                 return Ok(Vec::new());
             }
 
-            let mut parsed_ids: Vec<(String, Option<u64>)> = Vec::with_capacity(remote_ids.len());
-            let mut valid_uids: Vec<u64> = Vec::with_capacity(remote_ids.len());
-            for raw_id in remote_ids {
-                match raw_id.trim().parse::<u64>() {
-                    Ok(uid) if uid > 0 => {
-                        parsed_ids.push((raw_id.clone(), Some(uid)));
-                        valid_uids.push(uid);
-                    }
-                    _ => parsed_ids.push((raw_id.clone(), None)),
-                }
-            }
-
-            if valid_uids.is_empty() {
-                return Ok(parsed_ids
-                    .into_iter()
-                    .map(|(id, _)| {
+            let has_valid_uid = remote_ids
+                .iter()
+                .any(|raw_id| raw_id.trim().parse::<u64>().is_ok_and(|uid| uid > 0));
+            if !has_valid_uid {
+                return Ok(remote_ids
+                    .iter()
+                    .map(|id| {
                         let err = ProtocolError::InvalidInput(format!(
                             "IMAP remote_id must be a positive UID: `{id}`"
                         ));
-                        (id, Err(err))
+                        (id.clone(), Err(err))
                     })
                     .collect());
             }
 
-            let mut session = self.connect_authenticated().await?;
-            let _ = session
-                .select_mailbox(mailbox_id, ImapSelectMode::Plain)
-                .await?;
-            let modseq_tok = if session.caps.condstore {
-                " MODSEQ"
-            } else {
-                ""
-            };
-
-            let mut fetched_by_uid: std::collections::BTreeMap<u64, RawMessage> =
-                std::collections::BTreeMap::new();
-            let mut errors_by_uid: std::collections::BTreeMap<u64, ProtocolError> =
-                std::collections::BTreeMap::new();
-
-            for chunk in valid_uids.chunks(IMAP_FETCH_BATCH_SIZE) {
-                let uid_set = chunk
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let cmd =
-                    format!("UID FETCH {uid_set} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])");
-                let batch_ok = match session.run_command(&cmd).await {
-                    Ok(resp) => {
-                        for item in resp.untagged {
-                            if let Some(raw_bytes) = item.literals.into_iter().next() {
-                                let item_uid = extract_numeric_field(&item.line, "UID")
-                                    .or_else(|| (chunk.len() == 1).then_some(chunk[0]));
-                                if let Some(uid) = item_uid {
-                                    let flags = extract_parenthesized_field(&item.line, "FLAGS")
-                                        .map(parse_imap_flags)
-                                        .unwrap_or_default();
-                                    let mod_seq = extract_parenthesized_field(&item.line, "MODSEQ")
-                                        .and_then(|s| s.trim().parse::<u64>().ok());
-                                    let size_bytes =
-                                        extract_numeric_field(&item.line, "RFC822.SIZE")
-                                            .unwrap_or(raw_bytes.len() as u64);
-                                    let envelope = parse_rfc5322_headers_to_envelope(
-                                        &raw_bytes,
-                                        uid.to_string(),
-                                        Some(uid),
-                                        mailbox_id,
-                                        flags,
-                                        mod_seq,
-                                        size_bytes,
-                                    );
-                                    fetched_by_uid.insert(
-                                        uid,
-                                        RawMessage {
-                                            envelope,
-                                            raw_rfc5322: raw_bytes,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        true
-                    }
-                    Err(_) => false,
-                };
-
-                // Fallback on the SAME authenticated session for any UID missing from the batch.
-                for &uid in chunk {
-                    if fetched_by_uid.contains_key(&uid) {
-                        continue;
-                    }
-                    if !batch_ok || chunk.len() > 1 {
-                        let single_cmd = format!(
-                            "UID FETCH {uid} (UID FLAGS{modseq_tok} RFC822.SIZE BODY.PEEK[])"
-                        );
-                        match session.run_command(&single_cmd).await {
-                            Ok(resp) => {
-                                if let Some((line, raw_bytes)) =
-                                    resp.untagged.into_iter().find_map(|i| {
-                                        i.literals.into_iter().next().map(|b| (i.line, b))
-                                    })
-                                {
-                                    let flags = extract_parenthesized_field(&line, "FLAGS")
-                                        .map(parse_imap_flags)
-                                        .unwrap_or_default();
-                                    let mod_seq = extract_parenthesized_field(&line, "MODSEQ")
-                                        .and_then(|s| s.trim().parse::<u64>().ok());
-                                    let size_bytes = extract_numeric_field(&line, "RFC822.SIZE")
-                                        .unwrap_or(raw_bytes.len() as u64);
-                                    let envelope = parse_rfc5322_headers_to_envelope(
-                                        &raw_bytes,
-                                        uid.to_string(),
-                                        Some(uid),
-                                        mailbox_id,
-                                        flags,
-                                        mod_seq,
-                                        size_bytes,
-                                    );
-                                    fetched_by_uid.insert(
-                                        uid,
-                                        RawMessage {
-                                            envelope,
-                                            raw_rfc5322: raw_bytes,
-                                        },
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                errors_by_uid.insert(uid, err);
-                            }
-                        }
-                    }
-                }
-            }
-
+            let mut session = self.open_sync_session().await?;
+            let result = session.fetch_messages_batch(mailbox_id, remote_ids).await;
             session.logout().await;
-
-            let mut out = Vec::with_capacity(parsed_ids.len());
-            for (raw_id, uid_opt) in parsed_ids {
-                match uid_opt {
-                    Some(uid) => {
-                        if let Some(msg) = fetched_by_uid.remove(&uid) {
-                            out.push((raw_id, Ok(msg)));
-                        } else if let Some(err) = errors_by_uid.remove(&uid) {
-                            out.push((raw_id, Err(err)));
-                        } else {
-                            out.push((
-                                raw_id,
-                                Err(ProtocolError::NotFound(format!(
-                                    "IMAP UID {uid} not found in mailbox `{mailbox_id}`"
-                                ))),
-                            ));
-                        }
-                    }
-                    None => out.push((
-                        raw_id.clone(),
-                        Err(ProtocolError::InvalidInput(format!(
-                            "IMAP remote_id must be a positive UID: `{raw_id}`"
-                        ))),
-                    )),
-                }
-            }
-            Ok(out)
+            result
         })
     }
 
@@ -2690,5 +2862,98 @@ mod tests {
 
         assert!(encode_plain_authenticate("A001", "user\r\n", "pass").is_err());
         assert!(encode_plain_authenticate("A001", "user", "pass\0bad").is_err());
+    }
+
+    #[test]
+    fn host_requires_imap_id_matches_only_netease_domains() {
+        assert!(host_requires_imap_id("imap.163.com"));
+        assert!(host_requires_imap_id("163.com"));
+        assert!(host_requires_imap_id("IMAP.126.COM."));
+        assert!(host_requires_imap_id("imap.yeah.net"));
+        assert!(host_requires_imap_id("imap.qiye.netease.com"));
+
+        assert!(!host_requires_imap_id("imap.gmail.com"));
+        assert!(!host_requires_imap_id("imap.fastmail.com"));
+        assert!(!host_requires_imap_id("imap.mail.me.com"));
+        assert!(!host_requires_imap_id("imap.mail.yahoo.com"));
+        assert!(!host_requires_imap_id("evil163.com"));
+        assert!(!host_requires_imap_id("127.0.0.1"));
+    }
+
+    #[test]
+    fn should_short_circuit_delta_handles_highestmodseq_and_uidnext() {
+        let base_cursor = SyncCursor {
+            mailbox_id: "INBOX".to_owned(),
+            uid_validity: Some(4242),
+            highest_uid: Some(101),
+            highest_mod_seq: Some(77),
+            state_token: None,
+        };
+
+        // 1. CONDSTORE unchanged: UIDVALIDITY and HIGHESTMODSEQ both match.
+        let condstore_same = SelectedMailboxState {
+            mailbox: "INBOX".to_owned(),
+            exists: 50,
+            uid_validity: Some(4242),
+            uid_next: Some(102),
+            highest_mod_seq: Some(77),
+            vanished_uids: Vec::new(),
+        };
+        assert!(should_short_circuit_delta(&base_cursor, &condstore_same));
+
+        // CONDSTORE changed (e.g., flag mutation bumped HIGHESTMODSEQ even with same UIDNEXT).
+        let condstore_changed = SelectedMailboxState {
+            highest_mod_seq: Some(78),
+            ..condstore_same.clone()
+        };
+        assert!(!should_short_circuit_delta(
+            &base_cursor,
+            &condstore_changed
+        ));
+
+        // UIDVALIDITY mismatch must never short-circuit.
+        let uv_rollover = SelectedMailboxState {
+            uid_validity: Some(9999),
+            ..condstore_same.clone()
+        };
+        assert!(!should_short_circuit_delta(&base_cursor, &uv_rollover));
+
+        // Fresh cursor without UIDVALIDITY must never short-circuit.
+        let fresh_cursor = SyncCursor {
+            mailbox_id: "INBOX".to_owned(),
+            ..Default::default()
+        };
+        assert!(!should_short_circuit_delta(&fresh_cursor, &condstore_same));
+
+        // 2. Non-CONDSTORE unchanged: HIGHESTMODSEQ is None and UIDNEXT == highest_uid + 1.
+        let non_condstore_cursor = SyncCursor {
+            mailbox_id: "INBOX".to_owned(),
+            uid_validity: Some(4242),
+            highest_uid: Some(101),
+            highest_mod_seq: None,
+            state_token: None,
+        };
+        let non_condstore_same = SelectedMailboxState {
+            mailbox: "INBOX".to_owned(),
+            exists: 50,
+            uid_validity: Some(4242),
+            uid_next: Some(102),
+            highest_mod_seq: None,
+            vanished_uids: Vec::new(),
+        };
+        assert!(should_short_circuit_delta(
+            &non_condstore_cursor,
+            &non_condstore_same
+        ));
+
+        // Non-CONDSTORE with new message (UIDNEXT advanced to 103) must fetch.
+        let non_condstore_new = SelectedMailboxState {
+            uid_next: Some(103),
+            ..non_condstore_same
+        };
+        assert!(!should_short_circuit_delta(
+            &non_condstore_cursor,
+            &non_condstore_new
+        ));
     }
 }

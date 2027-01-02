@@ -100,11 +100,22 @@ pub fn extract_editorial_blocks(
     fallback_byline: Option<&str>,
 ) -> EditorialDoc {
     let sanitized = sanitize_html(html);
+    extract_editorial_blocks_from_dom(&sanitized.dom, fallback_title, fallback_byline)
+}
+
+/// Extracts a clean Mode B [`EditorialDoc`] from an already-sanitized [`DomTree`], allowing
+/// end-to-end rendering to parse and sanitize HTML once instead of twice.
+#[must_use]
+pub fn extract_editorial_blocks_from_dom(
+    dom: &DomTree,
+    fallback_title: Option<&str>,
+    fallback_byline: Option<&str>,
+) -> EditorialDoc {
     let mut blocks = Vec::new();
     let mut detected_title: Option<String> = None;
 
-    let start = find_body(&sanitized.dom).unwrap_or_else(|| sanitized.dom.root());
-    walk_editorial(&sanitized.dom, start, 0, &mut detected_title, &mut blocks);
+    let start = find_body(dom).unwrap_or_else(|| dom.root());
+    walk_editorial(dom, start, 0, &mut detected_title, &mut blocks);
 
     let title = detected_title.or_else(|| {
         fallback_title

@@ -7,6 +7,8 @@ pub mod keymap;
 pub mod palette;
 pub mod thread_list;
 
+use std::time::Duration;
+
 use ecclesiamail_core::{
     FocusedTab, GmailCategory, InboxViewMode, MailboxRole, SenderDecision, StreamCategory,
 };
@@ -202,13 +204,46 @@ const STREAMS: [(StreamCategory, &str); 6] = [
     (StreamCategory::Team, "stream.team"),
 ];
 
+/// Keystroke debounce interval for desktop vault search queries before re-querying SQLite/Tantivy.
+const SEARCH_DEBOUNCE_MS: u64 = 120;
+
 /// Renders the middle triage pane containing the encrypted search box, Stream Tabs strip with
 /// overflow menu, merged compact filter + count + action toolbar row, conditional recent-search
 /// chips and contextual bulk action bar, and 120Hz virtualized thread list.
 pub fn triage_column(store: AppStore, search_ref: ComponentRef<nsh_ui::Input>) -> impl IntoElement {
+    let debounced_query = signal(store.search_query.get_untracked());
+    let debounce_gen = stored(0u64);
+    let debounce_initial_mount = stored(true);
+    effect(move || {
+        let query = store.search_query.get();
+        let generation = debounce_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        if debounce_initial_mount.with(|first| {
+            let was = *first;
+            *first = false;
+            was
+        }) {
+            return;
+        }
+        // Clear search immediately (0 ms) and bypass debouncing in ephemeral headless tests
+        // (`data_dir().is_none()`) so deterministic UI assertions observe instant results.
+        if query.trim().is_empty() || data_dir().is_none() {
+            debounced_query.set(query);
+            return;
+        }
+        spawn(async move {
+            timer(Duration::from_millis(SEARCH_DEBOUNCE_MS)).await;
+            if debounce_gen.with(|g| *g == generation) {
+                debounced_query.set(query);
+            }
+        });
+    });
+
     let initial_mount = stored(true);
     effect(move || {
-        let _ = store.search_query.get();
+        let _ = debounced_query.get();
         let _ = store.active_stream.get();
         let _ = store.active_mailbox.get();
         let _ = store.active_account_id.get();

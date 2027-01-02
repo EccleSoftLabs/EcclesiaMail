@@ -2,7 +2,6 @@
 //! multi-label deduplication, `messages.send`, and delegated mailbox support.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -22,6 +21,12 @@ use crate::{
 
 /// Default Gmail REST API v1 base URL.
 pub const DEFAULT_GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
+
+/// Concurrent HTTP/2 metadata and minimal message fetches per wave.
+const GMAIL_FETCH_CONCURRENCY: usize = 8;
+
+/// Maximum message IDs accepted per Gmail `users.messages.batchModify` request.
+const GMAIL_BATCH_MODIFY_CHUNK_SIZE: usize = 1_000;
 
 /// Configuration for [`GmailRestAdapter`].
 #[derive(Clone)]
@@ -365,6 +370,16 @@ pub fn build_gmail_modify_payload(mutation: &FlagMutation) -> Value {
     })
 }
 
+/// Builds a Gmail `users.messages.batchModify` JSON payload combining `ids` with
+/// `addLabelIds` and `removeLabelIds` from a single-message modify payload.
+fn build_gmail_batch_modify_payload(ids: &[String], modify_payload: &Value) -> Value {
+    json!({
+        "ids": ids,
+        "addLabelIds": modify_payload["addLabelIds"],
+        "removeLabelIds": modify_payload["removeLabelIds"]
+    })
+}
+
 /// Decodes a Gmail `SyncCursor::state_token` into `(start_history_id, optional_page_token)`.
 #[must_use]
 pub fn decode_gmail_history_cursor(state_token: Option<&str>) -> (String, Option<String>) {
@@ -456,7 +471,7 @@ pub fn gmail_history_flag_changes(delta: &GmailHistoryDelta) -> Vec<FlagChange> 
 #[derive(Clone)]
 pub struct GmailRestAdapter {
     config: GmailConfig,
-    http: Arc<reqwest::Client>,
+    http: reqwest::Client,
 }
 
 impl std::fmt::Debug for GmailRestAdapter {
@@ -473,15 +488,8 @@ impl GmailRestAdapter {
     /// # Errors
     /// Returns [`ProtocolError::Transport`] if the HTTP client fails to initialize.
     pub fn new(config: GmailConfig) -> ProtocolResult<Self> {
-        crate::discovery::ensure_rustls_ring_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| ProtocolError::Transport(format!("gmail http init: {err}")))?;
-        Ok(Self {
-            config,
-            http: Arc::new(http),
-        })
+        let http = crate::discovery::shared_http_client()?;
+        Ok(Self { config, http })
     }
 
     fn user_url(&self, path: &str) -> ProtocolResult<String> {
@@ -572,24 +580,7 @@ impl GmailRestAdapter {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut upserted = Vec::with_capacity(ids.len());
-        for id in ids {
-            let enc_id = percent_encode_path_segment(&id)?;
-            let msg_url = self.user_url(&format!("messages/{enc_id}?format=metadata"))?;
-            let mresp = self
-                .http
-                .get(&msg_url)
-                .bearer_auth(self.config.access_token.as_str())
-                .send()
-                .await
-                .map_err(|err| ProtocolError::Transport(format!("gmail msg metadata: {err}")))?;
-            if mresp.status().is_success() {
-                let mtext = mresp.text().await.map_err(|err| {
-                    ProtocolError::Transport(format!("gmail msg metadata body: {err}"))
-                })?;
-                upserted.push(parse_gmail_message_envelope(&mtext)?);
-            }
-        }
+        let upserted = self.fetch_messages_metadata_batch(&ids).await?;
 
         let next_token = match next_page.as_deref() {
             Some(pt) => format!("full:{history_id}|page:{pt}"),
@@ -609,6 +600,77 @@ impl GmailRestAdapter {
             },
             has_more: next_page.is_some(),
         })
+    }
+
+    async fn fetch_message_metadata(&self, id: &str) -> ProtocolResult<Option<MessageEnvelope>> {
+        let enc_id = percent_encode_path_segment(id)?;
+        let msg_url = self.user_url(&format!("messages/{enc_id}?format=metadata"))?;
+        let mresp = self
+            .http
+            .get(&msg_url)
+            .bearer_auth(self.config.access_token.as_str())
+            .send()
+            .await
+            .map_err(|err| ProtocolError::Transport(format!("gmail msg metadata: {err}")))?;
+        if mresp.status().is_success() {
+            let mtext = mresp.text().await.map_err(|err| {
+                ProtocolError::Transport(format!("gmail msg metadata body: {err}"))
+            })?;
+            Ok(Some(parse_gmail_message_envelope(&mtext)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn fetch_messages_metadata_batch(
+        &self,
+        ids: &[String],
+    ) -> ProtocolResult<Vec<MessageEnvelope>> {
+        let mut upserted = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(GMAIL_FETCH_CONCURRENCY) {
+            let futs: Vec<BoxFuture<'_, ProtocolResult<Option<MessageEnvelope>>>> = chunk
+                .iter()
+                .map(
+                    |id| -> BoxFuture<'_, ProtocolResult<Option<MessageEnvelope>>> {
+                        Box::pin(self.fetch_message_metadata(id))
+                    },
+                )
+                .collect();
+            for res in crate::join_all_futures(futs).await {
+                if let Some(env) = res? {
+                    upserted.push(env);
+                }
+            }
+        }
+        Ok(upserted)
+    }
+
+    async fn resolve_flag_change_minimal(
+        &self,
+        fallback: FlagChange,
+    ) -> ProtocolResult<FlagChange> {
+        let enc_id = percent_encode_path_segment(&fallback.remote_id)?;
+        let msg_url = self.user_url(&format!("messages/{enc_id}?format=minimal"))?;
+        let fetched = self
+            .http
+            .get(&msg_url)
+            .bearer_auth(self.config.access_token.as_str())
+            .send()
+            .await;
+        if let Ok(mresp) = fetched
+            && mresp.status().is_success()
+            && let Ok(mtext) = mresp.text().await
+            && let Ok(env) = parse_gmail_message_envelope(&mtext)
+        {
+            Ok(FlagChange {
+                remote_id: env.remote_id,
+                remote_uid: None,
+                flags: env.flags,
+                mod_seq: env.mod_seq.or(fallback.mod_seq),
+            })
+        } else {
+            Ok(fallback)
+        }
     }
 
     /// Lists delegated mailbox grants via `users.settings.delegates.list`.
@@ -749,51 +811,25 @@ impl EmailProvider for GmailRestAdapter {
                 .map_err(|err| ProtocolError::Transport(format!("gmail history body: {err}")))?;
             let hdelta = parse_gmail_history(&text)?;
 
-            let mut upserted = Vec::with_capacity(hdelta.added_message_labels.len());
-            for id in hdelta.added_message_labels.keys() {
-                let enc_id = percent_encode_path_segment(id)?;
-                let msg_url = self.user_url(&format!("messages/{enc_id}?format=metadata"))?;
-                let mresp = self
-                    .http
-                    .get(&msg_url)
-                    .bearer_auth(self.config.access_token.as_str())
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        ProtocolError::Transport(format!("gmail msg metadata: {err}"))
-                    })?;
-                if mresp.status().is_success() {
-                    let mtext = mresp.text().await.map_err(|err| {
-                        ProtocolError::Transport(format!("gmail msg metadata body: {err}"))
-                    })?;
-                    upserted.push(parse_gmail_message_envelope(&mtext)?);
-                }
-            }
+            let added_ids: Vec<String> = hdelta.added_message_labels.keys().cloned().collect();
+            let upserted = self.fetch_messages_metadata_batch(&added_ids).await?;
 
-            let mut flag_changes = Vec::new();
             let fallback_changes = gmail_history_flag_changes(&hdelta);
-            for fallback in fallback_changes {
-                let enc_id = percent_encode_path_segment(&fallback.remote_id)?;
-                let msg_url = self.user_url(&format!("messages/{enc_id}?format=minimal"))?;
-                let fetched = self
-                    .http
-                    .get(&msg_url)
-                    .bearer_auth(self.config.access_token.as_str())
-                    .send()
-                    .await;
-                if let Ok(mresp) = fetched
-                    && mresp.status().is_success()
-                    && let Ok(mtext) = mresp.text().await
-                    && let Ok(env) = parse_gmail_message_envelope(&mtext)
-                {
-                    flag_changes.push(FlagChange {
-                        remote_id: env.remote_id,
-                        remote_uid: None,
-                        flags: env.flags,
-                        mod_seq: env.mod_seq.or(fallback.mod_seq),
-                    });
-                } else {
-                    flag_changes.push(fallback);
+            let mut flag_changes = Vec::with_capacity(fallback_changes.len());
+            let mut iter = fallback_changes.into_iter();
+            loop {
+                let futs: Vec<BoxFuture<'_, ProtocolResult<FlagChange>>> = iter
+                    .by_ref()
+                    .take(GMAIL_FETCH_CONCURRENCY)
+                    .map(|fallback| -> BoxFuture<'_, ProtocolResult<FlagChange>> {
+                        Box::pin(self.resolve_flag_change_minimal(fallback))
+                    })
+                    .collect();
+                if futs.is_empty() {
+                    break;
+                }
+                for res in crate::join_all_futures(futs).await {
+                    flag_changes.push(res?);
                 }
             }
 
@@ -864,19 +900,42 @@ impl EmailProvider for GmailRestAdapter {
         let ids = remote_ids.to_vec();
         let body = build_gmail_modify_payload(mutation);
         Box::pin(async move {
-            for id in ids {
-                let enc_id = percent_encode_path_segment(&id)?;
-                let url = self.user_url(&format!("messages/{enc_id}/modify"))?;
-                let resp = self
-                    .http
-                    .post(&url)
-                    .bearer_auth(self.config.access_token.as_str())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|err| ProtocolError::Transport(format!("gmail modify POST: {err}")))?;
-                check_gmail_status(resp.status().as_u16())?;
+            if ids.is_empty() {
+                return Ok(());
             }
+            if ids.len() > 1 {
+                let url = self.user_url("messages/batchModify")?;
+                for chunk in ids.chunks(GMAIL_BATCH_MODIFY_CHUNK_SIZE) {
+                    for id in chunk {
+                        crate::validate_no_control_chars(id, "gmail message id")?;
+                    }
+                    let batch_body = build_gmail_batch_modify_payload(chunk, &body);
+                    let resp = self
+                        .http
+                        .post(&url)
+                        .bearer_auth(self.config.access_token.as_str())
+                        .json(&batch_body)
+                        .send()
+                        .await
+                        .map_err(|err| {
+                            ProtocolError::Transport(format!("gmail batchModify POST: {err}"))
+                        })?;
+                    check_gmail_status(resp.status().as_u16())?;
+                }
+                return Ok(());
+            }
+
+            let enc_id = percent_encode_path_segment(&ids[0])?;
+            let url = self.user_url(&format!("messages/{enc_id}/modify"))?;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(self.config.access_token.as_str())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("gmail modify POST: {err}")))?;
+            check_gmail_status(resp.status().as_u16())?;
             Ok(())
         })
     }
@@ -891,23 +950,46 @@ impl EmailProvider for GmailRestAdapter {
         let dst = target_mailbox_id.to_owned();
         let ids = remote_ids.to_vec();
         Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(());
+            }
             let body = json!({
                 "addLabelIds": [dst],
                 "removeLabelIds": [src]
             });
-            for id in ids {
-                let enc_id = percent_encode_path_segment(&id)?;
-                let url = self.user_url(&format!("messages/{enc_id}/modify"))?;
-                let resp = self
-                    .http
-                    .post(&url)
-                    .bearer_auth(self.config.access_token.as_str())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|err| ProtocolError::Transport(format!("gmail move POST: {err}")))?;
-                check_gmail_status(resp.status().as_u16())?;
+            if ids.len() > 1 {
+                let url = self.user_url("messages/batchModify")?;
+                for chunk in ids.chunks(GMAIL_BATCH_MODIFY_CHUNK_SIZE) {
+                    for id in chunk {
+                        crate::validate_no_control_chars(id, "gmail message id")?;
+                    }
+                    let batch_body = build_gmail_batch_modify_payload(chunk, &body);
+                    let resp = self
+                        .http
+                        .post(&url)
+                        .bearer_auth(self.config.access_token.as_str())
+                        .json(&batch_body)
+                        .send()
+                        .await
+                        .map_err(|err| {
+                            ProtocolError::Transport(format!("gmail batchModify move POST: {err}"))
+                        })?;
+                    check_gmail_status(resp.status().as_u16())?;
+                }
+                return Ok(());
             }
+
+            let enc_id = percent_encode_path_segment(&ids[0])?;
+            let url = self.user_url(&format!("messages/{enc_id}/modify"))?;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(self.config.access_token.as_str())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| ProtocolError::Transport(format!("gmail move POST: {err}")))?;
+            check_gmail_status(resp.status().as_u16())?;
             Ok(())
         })
     }
@@ -983,5 +1065,26 @@ impl EmailProvider for GmailRestAdapter {
             tokio::time::sleep(watch_timeout).await;
             Ok(IdleEvent::Timeout)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_gmail_batch_modify_payload_preserving_ids_and_labels() {
+        let modify = build_gmail_modify_payload(&FlagMutation {
+            add: FlagSet::new()
+                .with_flag(MessageFlag::Seen)
+                .with_flag(MessageFlag::Flagged),
+            remove: FlagSet::new(),
+            unchanged_since_mod_seq: None,
+        });
+        let ids = vec!["m1".to_owned(), "m2".to_owned(), "m3".to_owned()];
+        let batch = build_gmail_batch_modify_payload(&ids, &modify);
+        assert_eq!(batch["ids"], json!(["m1", "m2", "m3"]));
+        assert_eq!(batch["addLabelIds"], json!(["STARRED"]));
+        assert_eq!(batch["removeLabelIds"], json!(["UNREAD"]));
     }
 }

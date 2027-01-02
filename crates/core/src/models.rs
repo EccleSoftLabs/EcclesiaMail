@@ -1917,12 +1917,12 @@ impl AdvancedThemeOverrides {
             && self.toast_placement.is_none()
     }
 
-    /// Effective expanded sidebar width in logical points (`180.0..=320.0`, default `256.0`).
+    /// Effective expanded sidebar width in logical points (`160.0..=380.0`, default `256.0`).
     #[must_use]
     pub fn effective_sidebar_width(&self) -> f32 {
         self.sidebar_width_px
             .map_or(256.0, DecimalNumber::as_f32)
-            .clamp(180.0, 320.0)
+            .clamp(160.0, 380.0)
     }
 
     /// Effective vertical gap between sidebar navigation rows (`0.0..=16.0`, default `4.0`).

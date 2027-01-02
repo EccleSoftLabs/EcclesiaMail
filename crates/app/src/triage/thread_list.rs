@@ -74,6 +74,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                     })
                 })
             });
+            let is_select_mode = computed(move || !store.multi_selected.with(|set| set.is_empty()));
             let is_unread =
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.unread)));
             let is_flagged =
@@ -83,6 +84,15 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
             let is_important =
                 computed(move || row.with(|r| r.as_ref().is_some_and(|item| item.is_important)));
             let is_any_selected = computed(move || is_selected.get() || is_multi.get());
+            let avatar_key = computed(move || {
+                (
+                    is_compact.get(),
+                    row.with(|r| {
+                        r.as_ref()
+                            .map(|item| (item.thread_id.clone(), item.avatar_seed))
+                    }),
+                )
+            });
 
             let select_this_row = move || {
                 if let Some(item) = row.get_untracked() {
@@ -91,9 +101,12 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
             };
 
             let row_surface = view()
-                .w_full()
+                .mx(px(6.0))
+                .my(px(2.0))
                 .min_w(px(0.0))
                 .relative()
+                .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
                 .drag_value(move || {
                     let tid = row
                         .with(|r| r.as_ref().map(|item| item.thread_id.clone()))
@@ -103,25 +116,19 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .with(|s| s.iter().cloned().collect());
                     DragValue::new(DraggedThreadsPayload::from_selection(tid, &multi))
                 })
-                .border_b_1()
-                .border_color(move || theme().border.opacity(0.45))
+                .border_1()
+                .border_color(move || theme().border.opacity(0.35))
+                .bg(move || theme().card)
                 .hover(|s| s.bg(move || theme().accent.opacity(0.45)))
-                .style_when(is_pinned, |s| {
-                    s.bg(move || theme().primary.opacity(0.06))
-                        .border_s(px(3.0))
-                        .border_s_color(move || theme().primary)
-                })
+                .style_when(is_pinned, |s| s.bg(move || theme().primary.opacity(0.06)))
                 .style_when(is_selected, |s| {
-                    s.bg(move || theme().primary.opacity(0.14))
-                        .border_s(px(3.0))
-                        .border_s_color(move || theme().primary)
-                        .border_b_color(move || theme().primary.opacity(0.28))
+                    s.bg(move || theme().primary.opacity(0.12))
+                        .border_color(move || theme().primary.opacity(0.55))
                 })
                 .style_when(is_multi, |s| {
-                    s.bg(move || theme().primary.opacity(0.22))
-                        .border_s(px(3.5))
-                        .border_s_color(move || theme().primary)
-                        .border_b_color(move || theme().primary.opacity(0.45))
+                    s.bg(move || theme().primary.opacity(0.20))
+                        .border(px(1.5))
+                        .border_color(move || theme().primary)
                 })
                 .on_mouse_enter(move |_: &MouseEvent| {
                     if let Some(item) = row.get_untracked() {
@@ -147,8 +154,15 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                     .unwrap_or_default()
                             })
                         })
-                        .on_press(move || {
+                        .on_press(move |ev: &PressEvent| {
                             if let Some(item) = row.get_untracked() {
+                                if ev.modifiers.ctrl
+                                    || ev.modifiers.cmd
+                                    || !store.multi_selected.with_untracked(|s| s.is_empty())
+                                {
+                                    store.toggle_multi_select(item.thread_id);
+                                    return;
+                                }
                                 if item.mailbox == MailboxRole::Drafts
                                     || store.active_mailbox.get_untracked() == MailboxRole::Drafts
                                 {
@@ -191,18 +205,16 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                         .h(move || px(if is_compact.get() { 34.0 } else { 40.0 }))
                                         .flex_shrink(0.0)
                                         .child(dynamic(move || {
-                                            let avatar_sz =
-                                                if is_compact.get() { 34.0 } else { 40.0 };
-                                            let radius = if is_compact.get() { 8.5 } else { 10.0 };
-                                            if let Some(badge) = row.with(|r| {
-                                                r.as_ref().and_then(|item| {
-                                                    store.bimi_badge_for_thread(&item.thread_id)
-                                                })
-                                            }) {
-                                                let uri = badge.to_data_uri();
-                                                return image(ImageSrc::from(SharedString::from(
-                                                    uri,
-                                                )))
+                                            let (compact, key_opt) = avatar_key.get();
+                                            let avatar_sz = if compact { 34.0 } else { 40.0 };
+                                            let radius = if compact { 8.5 } else { 10.0 };
+                                            if let Some((ref tid, _)) = key_opt
+                                                && let Some(badge) =
+                                                    store.bimi_badge_for_thread(tid)
+                                            {
+                                                return image(ImageSrc::from(
+                                                    badge.to_data_uri_shared(),
+                                                ))
                                                 .w(px(avatar_sz))
                                                 .h(px(avatar_sz))
                                                 .rounded(px(radius))
@@ -232,26 +244,6 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                                 radius,
                                             )
                                             .into_element()
-                                        }))
-                                        // Top-right multi-select checkmark badge over avatar.
-                                        .child(when(is_multi, move || {
-                                            view()
-                                                .test_id("row-multi-selected-badge")
-                                                .absolute()
-                                                .top(px(-3.0))
-                                                .end(px(-3.0))
-                                                .w(px(16.0))
-                                                .h(px(16.0))
-                                                .rounded_full()
-                                                .bg(move || theme().primary)
-                                                .border(px(1.5))
-                                                .border_color(move || theme().card)
-                                                .items_center()
-                                                .justify_center()
-                                                .accessibility_elements_hidden(true)
-                                                .child(icon(UiIcon::Check, 10.0, move || {
-                                                    theme().primary_foreground
-                                                }))
                                         }))
                                         // Top-left unread dot inset cleanly over the sender avatar.
                                         .child(when(is_unread, move || {
@@ -339,6 +331,8 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                         .child(thread_row_line1(
                                             row,
                                             is_any_selected,
+                                            is_multi,
+                                            is_select_mode,
                                             is_unread,
                                             is_compact,
                                             show_quick_actions,
@@ -786,6 +780,8 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
 fn thread_row_line1(
     row: Memo<Option<ThreadRow>>,
     is_selected: Memo<bool>,
+    is_multi: Memo<bool>,
+    is_select_mode: Memo<bool>,
     is_unread: Memo<bool>,
     is_compact: Memo<bool>,
     show_quick_actions: Memo<bool>,
@@ -857,27 +853,65 @@ fn thread_row_line1(
                         .tabular_nums()
                         .text_color(move || theme().muted_foreground)
                     },
-                ))
-                .child(when(
-                    move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
-                    move || icon(UiIcon::Paperclip, 16.0, move || theme().muted_foreground),
                 )),
         )
         .child(when(
             move || !(is_compact.get() && show_quick_actions.get()),
             move || {
-                text(move || {
-                    row.with(|r| {
-                        r.as_ref()
-                            .map(|item| item.timestamp_label.clone())
-                            .unwrap_or_default()
-                    })
-                })
-                .flex_shrink(0.0)
-                .whitespace_nowrap()
-                .text_xs()
-                .tabular_nums()
-                .text_color(move || theme().muted_foreground)
+                view()
+                    .flex_row()
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(when(
+                        move || row.with(|r| r.as_ref().is_some_and(|item| item.has_attachments)),
+                        move || icon(UiIcon::Paperclip, 15.0, move || theme().muted_foreground),
+                    ))
+                    .child(when(
+                        move || is_multi.get() || is_select_mode.get(),
+                        move || {
+                            view()
+                                .test_id("row-multi-selected-badge")
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.5))
+                                .border_1()
+                                .border_color(move || {
+                                    if is_multi.get() {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(move || {
+                                    if is_multi.get() {
+                                        theme().primary
+                                    } else {
+                                        theme().card
+                                    }
+                                })
+                                .items_center()
+                                .justify_center()
+                                .accessibility_elements_hidden(true)
+                                .child(when(is_multi, move || {
+                                    icon(UiIcon::Check, 11.0, move || theme().primary_foreground)
+                                }))
+                        },
+                    ))
+                    .child(
+                        text(move || {
+                            row.with(|r| {
+                                r.as_ref()
+                                    .map(|item| item.timestamp_label.clone())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .flex_shrink(0.0)
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                    )
             },
         ))
 }

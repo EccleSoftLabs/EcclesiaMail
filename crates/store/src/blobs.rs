@@ -2,7 +2,7 @@
 //! filenames, deterministic LRU eviction without read-path `fsync`, crash-safe atomic writes,
 //! and [`.noindex`][EphemeralFileGuard] zero-overwriting ephemeral attachment guards.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,13 @@ struct BlobLedger {
 struct LedgerState {
     ledger: BlobLedger,
     dirty: bool,
+    created_shards: HashSet<[u8; 2]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LedgerFlush {
+    Immediate,
+    Deferred,
 }
 
 struct BlobSubkeys {
@@ -163,6 +170,7 @@ impl BlobStore {
             state: Mutex::new(LedgerState {
                 ledger,
                 dirty: false,
+                created_shards: HashSet::new(),
             }),
         })
     }
@@ -183,14 +191,62 @@ impl BlobStore {
     /// persists it under an HMAC-SHA256-keyed opaque filename via crash-safe atomic replace,
     /// and triggers deterministic LRU eviction if total size exceeds [`BlobStore::max_bytes`].
     ///
+    /// If an identical blob is already tracked and present on disk, updates its LRU recency
+    /// (and upgrades retention when [`BlobRetention::Pinned`] is requested) in memory without
+    /// rewriting or fsyncing any file.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on encryption or filesystem failure.
     pub fn put(&self, plaintext: &[u8], retention: BlobRetention) -> Result<BlobHash, StoreError> {
+        self.put_inner(plaintext, retention, LedgerFlush::Immediate)
+    }
+
+    /// Stores a blob like [`BlobStore::put`], deduplicating in memory before disk I/O and
+    /// deferring `blob_ledger.enc` persistence so bulk callers can call [`BlobStore::flush_ledger`]
+    /// once at the end of a batch.
+    ///
+    /// Any remaining dirty ledger state is also flushed automatically on [`Drop`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on encryption or filesystem failure.
+    pub fn put_deferred(
+        &self,
+        plaintext: &[u8],
+        retention: BlobRetention,
+    ) -> Result<BlobHash, StoreError> {
+        self.put_inner(plaintext, retention, LedgerFlush::Deferred)
+    }
+
+    fn put_inner(
+        &self,
+        plaintext: &[u8],
+        retention: BlobRetention,
+        flush: LedgerFlush,
+    ) -> Result<BlobHash, StoreError> {
         let hash = sha256_hex(plaintext);
-        let blob_path = self.keyed_blob_path(&hash)?;
+        let (blob_path, shard) = self.keyed_blob_path_and_shard(&hash)?;
+
+        // Fast-path deduplication: avoid encryption, file writes, and fsyncs for existing blobs.
+        {
+            let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+            if guard.ledger.entries.contains_key(&hash) && blob_path.exists() {
+                guard.ledger.next_seq = guard.ledger.next_seq.saturating_add(1);
+                let seq = guard.ledger.next_seq;
+                if let Some(existing) = guard.ledger.entries.get_mut(&hash) {
+                    existing.access_seq = seq;
+                    if retention == BlobRetention::Pinned {
+                        existing.retention = BlobRetention::Pinned;
+                    }
+                }
+                guard.dirty = true;
+                return Ok(BlobHash::new(hash));
+            }
+        }
+
         if let Some(parent) = blob_path.parent() {
-            fs::create_dir_all(parent)?;
+            self.ensure_shard_dir(parent, shard)?;
         }
 
         let cipher = XChaCha20Poly1305::new_from_slice(self.keys.blob_aead_key.as_bytes())
@@ -241,15 +297,35 @@ impl BlobStore {
                 &mut guard.ledger,
                 self.max_bytes,
             )?;
-            save_ledger(
-                &self.root_dir.join(LEDGER_FILENAME),
-                &self.keys.ledger_aead_key,
-                &guard.ledger,
-            )?;
-            guard.dirty = false;
+            match flush {
+                LedgerFlush::Immediate => {
+                    save_ledger(
+                        &self.root_dir.join(LEDGER_FILENAME),
+                        &self.keys.ledger_aead_key,
+                        &guard.ledger,
+                    )?;
+                    guard.dirty = false;
+                }
+                LedgerFlush::Deferred => {
+                    guard.dirty = true;
+                }
+            }
         }
 
         Ok(BlobHash::new(hash))
+    }
+
+    fn ensure_shard_dir(&self, parent: &Path, shard: [u8; 2]) -> Result<(), StoreError> {
+        {
+            let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+            if guard.created_shards.contains(&shard) {
+                return Ok(());
+            }
+        }
+        fs::create_dir_all(parent)?;
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        guard.created_shards.insert(shard);
+        Ok(())
     }
 
     /// Reads, authenticates, decrypts, and SHA-256-verifies a blob, updating its LRU recency in
@@ -404,7 +480,11 @@ impl BlobStore {
     }
 
     fn keyed_blob_path(&self, hash: &str) -> Result<PathBuf, StoreError> {
-        keyed_blob_path_for(&self.root_dir, &self.keys.filename_hmac_key, hash)
+        Ok(self.keyed_blob_path_and_shard(hash)?.0)
+    }
+
+    fn keyed_blob_path_and_shard(&self, hash: &str) -> Result<(PathBuf, [u8; 2]), StoreError> {
+        keyed_blob_path_and_shard_for(&self.root_dir, &self.keys.filename_hmac_key, hash)
     }
 
     fn resolve_existing_blob_path(&self, hash: &str) -> Result<Option<PathBuf>, StoreError> {
@@ -626,13 +706,28 @@ fn keyed_blob_path_for(
     filename_hmac_key: &SecretKeyBytes,
     plaintext_hash: &str,
 ) -> Result<PathBuf, StoreError> {
+    Ok(keyed_blob_path_and_shard_for(root_dir, filename_hmac_key, plaintext_hash)?.0)
+}
+
+fn keyed_blob_path_and_shard_for(
+    root_dir: &Path,
+    filename_hmac_key: &SecretKeyBytes,
+    plaintext_hash: &str,
+) -> Result<(PathBuf, [u8; 2]), StoreError> {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(filename_hmac_key.as_bytes())
         .map_err(|e| StoreError::Crypto(e.to_string()))?;
     mac.update(b"ecclesiamail:blob-path:v2\0");
     mac.update(plaintext_hash.as_bytes());
     let disk_id = hex_lower(mac.finalize().into_bytes().as_slice());
     let prefix = disk_id.get(..2).unwrap_or("00");
-    Ok(root_dir.join(prefix).join(format!("{disk_id}.eblob")))
+    let shard = match prefix.as_bytes() {
+        [a, b] => [*a, *b],
+        _ => [b'0', b'0'],
+    };
+    Ok((
+        root_dir.join(prefix).join(format!("{disk_id}.eblob")),
+        shard,
+    ))
 }
 
 fn legacy_blob_path_for(root_dir: &Path, hash: &str) -> PathBuf {

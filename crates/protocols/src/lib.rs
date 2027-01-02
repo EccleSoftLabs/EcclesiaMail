@@ -16,6 +16,8 @@ pub mod jmap;
 pub mod pop3;
 pub mod proton;
 
+pub use imap::ImapSyncSession;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -427,7 +429,7 @@ pub trait EmailProvider: Send + Sync {
     ///
     /// Adapters with pipelined session batching (such as IMAP `UID FETCH u1,u2,...`) override
     /// this to download entire chunks over a single authenticated connection; REST/JMAP adapters
-    /// inherit bounded concurrent fetching (up to 6 parallel requests per wave).
+    /// inherit bounded concurrent fetching (up to 8 parallel requests per wave).
     fn fetch_messages_batch<'a>(
         &'a self,
         mailbox_id: &'a str,
@@ -435,7 +437,7 @@ pub trait EmailProvider: Send + Sync {
     ) -> BoxFuture<'a, ProtocolResult<Vec<(String, ProtocolResult<RawMessage>)>>> {
         Box::pin(async move {
             let mut results = Vec::with_capacity(remote_ids.len());
-            for chunk in remote_ids.chunks(6) {
+            for chunk in remote_ids.chunks(8) {
                 let futs: Vec<BoxFuture<'_, ProtocolResult<RawMessage>>> = chunk
                     .iter()
                     .map(|id| self.fetch_message(mailbox_id, id))
@@ -485,7 +487,7 @@ pub trait EmailProvider: Send + Sync {
     ) -> BoxFuture<'_, ProtocolResult<IdleEvent>>;
 }
 
-async fn join_all_futures<T>(mut futs: Vec<BoxFuture<'_, T>>) -> Vec<T> {
+pub(crate) async fn join_all_futures<T>(mut futs: Vec<BoxFuture<'_, T>>) -> Vec<T> {
     let mut slots: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
     let mut remaining = futs.len();
     std::future::poll_fn(|cx| {
