@@ -543,10 +543,23 @@ fn onboarding_body(
         )
     };
 
+    let init_login_username = existing_data
+        .as_ref()
+        .and_then(|(acct, prof)| {
+            prof.username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case(acct.email.trim()))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
     let account_name_input = signal(init_name);
     let email_input = signal(init_email);
+    let login_username_input = signal(init_login_username);
     let email_error = signal(None::<String>);
     let credential_input = signal(String::new());
+    let mailbox_password_input = signal(String::new());
     let otp_code_input = signal(String::new());
     let otp_mode = signal(OtpDeliveryMode::Auto);
     let otp_open = signal(false);
@@ -583,6 +596,7 @@ fn onboarding_body(
     let proton_hv_url = signal(None::<String>);
     let proton_hv_token_type = signal(None::<String>);
     let proton_hv_token_input = signal(String::new());
+    let proton_hv_email = signal(String::new());
     let import_completed = signal(false);
 
     let provider_items = provider_dropdown_items();
@@ -1027,6 +1041,8 @@ fn onboarding_body(
         };
 
         let overrides = ManualServerOverrides {
+            username: Some(login_username_input.get_untracked()),
+            mailbox_password: Some(mailbox_password_input.get_untracked()),
             inbound_host: Some(inbound_host_input.get_untracked()),
             inbound_port: inbound_port_input
                 .get_untracked()
@@ -1062,7 +1078,10 @@ fn onboarding_body(
             &overrides,
         );
         let hv_tok = proton_hv_token_input.get_untracked();
-        if !hv_tok.trim().is_empty() {
+        let hv_for_email = proton_hv_email.get_untracked();
+        if !hv_tok.trim().is_empty()
+            && (hv_for_email.is_empty() || hv_for_email.eq_ignore_ascii_case(&email))
+        {
             profile.proton_hv_token = Some(hv_tok.trim().to_owned());
             profile.proton_hv_token_type = proton_hv_token_type
                 .get_untracked()
@@ -1339,6 +1358,7 @@ fn onboarding_body(
                         proton_hv_url.set(None);
                         proton_hv_token_type.set(None);
                         proton_hv_token_input.set(String::new());
+                        proton_hv_email.set(String::new());
                         proton_handoff_shown.set(false);
                         if let Some(sess) = updated_proton_session {
                             profile.proton_session = Some(sess);
@@ -1361,6 +1381,7 @@ fn onboarding_body(
                         token_type,
                         verification_token,
                     } => {
+                        proton_hv_email.set(email.clone());
                         proton_hv_url.set(Some(verification_url.clone()));
                         proton_hv_token_type.set(Some(token_type));
                         proton_hv_token_input.set(verification_token);
@@ -1374,6 +1395,13 @@ fn onboarding_body(
                         }
                     }
                     ConnectionTestResult::Failed(reason) => {
+                        if reason.contains("Human verification expired") {
+                            proton_hv_url.set(None);
+                            proton_hv_token_type.set(None);
+                            proton_hv_token_input.set(String::new());
+                            proton_hv_email.set(String::new());
+                            proton_handoff_shown.set(false);
+                        }
                         verify_error.set(Some(SharedString::from(reason)));
                     }
                 }
@@ -1454,6 +1482,30 @@ fn onboarding_body(
                 "onboarding.oauth_client_id_required"
             ))));
         }
+    };
+
+    let is_proton_context = move || -> bool {
+        if preview.with(|p| p.as_ref().is_some_and(|x| x.is_proton))
+            || selected_brand.get() == Some(ProviderBrand::Proton)
+            || selected_protocol.get() == "proton_direct"
+        {
+            return true;
+        }
+        let em = email_input.get();
+        let dom = extract_domain(em.trim()).unwrap_or("");
+        matches!(
+            dom,
+            "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me"
+        )
+    };
+
+    let is_ethermail_alias = move || -> bool {
+        let em = email_input.get();
+        let trimmed = em.trim();
+        let dom = extract_domain(trimmed).unwrap_or("");
+        let is_eth =
+            selected_brand.get() == Some(ProviderBrand::EtherMail) || dom == "ethermail.io";
+        is_eth && !trimmed.starts_with("0x") && !trimmed.starts_with("0X")
     };
 
     let clear_chevron_style =
@@ -1549,7 +1601,7 @@ fn onboarding_body(
                 view()
                     .w_full()
                     .px(px(DIALOG_BODY_PAD_X))
-                    .pt(px(2.0))
+                    .pt(px(8.0))
                     .pb(px(14.0))
                     .gap_3p5()
                     // 1. Searchable Email Provider Dropdown (34px two-line spanning brand logos)
@@ -1789,6 +1841,36 @@ fn onboarding_body(
                                     .collect::<nsh_ui::FieldErrors>()
                             })),
                     )
+                    // 2a. EtherMail Wallet Login Username (auto-surfaced when using a custom @ethermail.io alias)
+                    .child(when(is_ethermail_alias, move || {
+                        nsh_ui::field()
+                            .child(nsh_ui::field_label().child(text(move || {
+                                SharedString::from(t!("onboarding.ethermail_login_label"))
+                            })))
+                            .child(
+                                ui_input(
+                                    login_username_input,
+                                    move || {
+                                        SharedString::from(t!(
+                                            "onboarding.ethermail_login_placeholder"
+                                        ))
+                                    },
+                                    ControlSize::Md,
+                                )
+                                .auto_correct(Some(false))
+                                .auto_capitalize(Some(AutoCapitalize::None))
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!(
+                                        "onboarding.ethermail_login_label"
+                                    )))
+                                })
+                                .test_id("onboarding-ethermail-login-input")
+                                .w_full(),
+                            )
+                            .child(nsh_ui::field_description().child(text(move || {
+                                SharedString::from(t!("onboarding.ethermail_login_help"))
+                            })))
+                    }))
                     // 2b. Optional custom Account Name (shown on Line 1 in the sidebar above email)
                     .child(
                         nsh_ui::field()
@@ -2259,9 +2341,8 @@ fn onboarding_body(
                     )
                     // 4. Discovered Account Card (Proton Direct/Bridge, Aster Direct/Bridge, PKCE)
                     .child(when(
-                        move || preview.with(Option::is_some),
+                        move || preview.with(Option::is_some) || is_proton_context(),
                         move || {
-                            let p_for_proton = preview;
                             ui_card()
                                 .child(
                                     view()
@@ -2278,10 +2359,13 @@ fn onboarding_body(
                                                 .min_w(px(0.0))
                                                 .child(dynamic(move || {
                                                     let b = preview.with(|p| {
-                                                        p.as_ref().map_or(
-                                                            ProviderBrand::CustomImap,
-                                                            |x| x.brand,
-                                                        )
+                                                        p.as_ref().map(|x| x.brand)
+                                                    }).unwrap_or_else(|| {
+                                                        if is_proton_context() {
+                                                            ProviderBrand::Proton
+                                                        } else {
+                                                            ProviderBrand::CustomImap
+                                                        }
                                                     });
                                                     provider_logo(b, 26.0).into_element()
                                                 }))
@@ -2297,7 +2381,13 @@ fn onboarding_body(
                                                                     tier = p.tier_label.as_ref()
                                                                 )
                                                             })
-                                                            .unwrap_or_default()
+                                                            .unwrap_or_else(|| {
+                                                                t!(
+                                                                    "onboarding.tier_result",
+                                                                    provider = "Proton Mail",
+                                                                    tier = "Direct or Bridge"
+                                                                )
+                                                            })
                                                     })
                                                     .flex_1()
                                                     .min_w(px(0.0))
@@ -2329,10 +2419,7 @@ fn onboarding_body(
                                         )),
                                 )
                                 .child(when(
-                                    move || {
-                                        p_for_proton
-                                            .with(|p| p.as_ref().is_some_and(|x| x.is_proton))
-                                    },
+                                    is_proton_context,
                                     move || {
                                         view()
                                             .gap_2()
@@ -2455,72 +2542,63 @@ fn onboarding_body(
                                                                 theme().muted_foreground
                                                             }),
                                                         )
-                                                        .child(ui_button(
-                                                            move || {
-                                                                SharedString::from(t!(
-                                                                    "onboarding.proton_verify_button"
-                                                                ))
-                                                            },
-                                                            ButtonVariant::Outline,
-                                                            ControlSize::Md,
-                                                            Some(UiIcon::ExternalLink),
-                                                            move || {
-                                                                proton_handoff_shown.set(true);
-                                                                let target_url = proton_hv_url
-                                                                    .get_untracked()
-                                                                    .unwrap_or_else(|| {
-                                                                        "https://verify.proton.me/"
-                                                                            .to_owned()
-                                                                    });
-                                                                if data_dir().is_some()
-                                                                    && ecclesiamail_platform::open_external_url(&target_url).is_err()
-                                                                {
-                                                                    spawn(async move {
-                                                                        let _ = open_url(target_url).await;
-                                                                    });
-                                                                }
-                                                            },
-                                                        ))
-                                                        .child(when(
-                                                            move || {
-                                                                proton_hv_url.with(Option::is_some)
-                                                            },
-                                                            move || {
-                                                                view()
-                                                                    .gap_1p5()
-                                                                    .child(ui_input(
-                                                                        proton_hv_token_input,
+                                                        .child(
+                                                            view()
+                                                                .gap_1()
+                                                                .child(
+                                                                    text(move || {
+                                                                        t!("onboarding.proton_mailbox_password_label")
+                                                                    })
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    ui_input(
+                                                                        mailbox_password_input,
                                                                         move || {
-                                                                            SharedString::from(
-                                                                                t!("onboarding.proton_hv_token_placeholder"),
-                                                                            )
+                                                                            SharedString::from(t!(
+                                                                                "onboarding.proton_mailbox_password_placeholder"
+                                                                            ))
                                                                         },
                                                                         ControlSize::Md,
+                                                                    )
+                                                                    .masked(true)
+                                                                    .auto_correct(Some(false))
+                                                                    .auto_capitalize(Some(
+                                                                        AutoCapitalize::None,
                                                                     ))
-                                                                    .child(ui_button(
-                                                                        move || {
-                                                                            SharedString::from(
-                                                                                t!("onboarding.proton_hv_continue_btn"),
-                                                                            )
-                                                                        },
-                                                                        ButtonVariant::Primary,
-                                                                        ControlSize::Md,
-                                                                        Some(UiIcon::Check),
-                                                                        submit_connect,
-                                                                    ))
-                                                            },
-                                                        ))
+                                                                    .test_id(
+                                                                        "onboarding-proton-mailbox-password-input",
+                                                                    )
+                                                                    .w_full(),
+                                                                ),
+                                                        )
                                                         .child(when(
-                                                            proton_handoff_shown,
+                                                            move || proton_hv_url.with(Option::is_none),
                                                             move || {
-                                                                ui_badge(
+                                                                ui_button(
                                                                     move || {
                                                                         SharedString::from(t!(
-                                                                            "onboarding.proton_handoff_active"
+                                                                            "onboarding.proton_verify_button"
                                                                         ))
                                                                     },
-                                                                    BadgeTone::Warning,
-                                                                    Some(UiIcon::ShieldAlert),
+                                                                    ButtonVariant::Outline,
+                                                                    ControlSize::Md,
+                                                                    Some(UiIcon::ExternalLink),
+                                                                    move || {
+                                                                        proton_handoff_shown.set(true);
+                                                                        let target_url = "https://verify.proton.me/".to_owned();
+                                                                        if data_dir().is_some()
+                                                                            && ecclesiamail_platform::open_external_url(&target_url).is_err()
+                                                                        {
+                                                                            spawn(async move {
+                                                                                let _ = open_url(target_url).await;
+                                                                            });
+                                                                        }
+                                                                    },
                                                                 )
                                                             },
                                                         ))
@@ -3217,6 +3295,41 @@ fn onboarding_body(
                                                     )
                                                     .child(
                                                         view()
+                                                            .gap_1()
+                                                            .child(
+                                                                text(move || {
+                                                                    t!(
+                                                                        "onboarding.login_username_label"
+                                                                    )
+                                                                })
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                ui_input(
+                                                                    login_username_input,
+                                                                    move || {
+                                                                        SharedString::from(t!(
+                                                                            "onboarding.login_username_placeholder"
+                                                                        ))
+                                                                    },
+                                                                    ControlSize::Md,
+                                                                )
+                                                                .auto_correct(Some(false))
+                                                                .auto_capitalize(Some(
+                                                                    AutoCapitalize::None,
+                                                                ))
+                                                                .test_id(
+                                                                    "onboarding-login-username-input",
+                                                                )
+                                                                .w_full(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        view()
                                                             .flex_row()
                                                             .gap_2()
                                                             .child(
@@ -3279,7 +3392,117 @@ fn onboarding_body(
                                     ),
                             ),
                     )
-                    // 6. Optional Step 3 MBOX / EML Import Row
+                    // 6. Proton Human Verification Step Card (always visible whenever HTTP 9001 fires)
+                    .child(when(
+                        move || proton_hv_url.with(Option::is_some),
+                        move || {
+                            ui_card()
+                                .border_color(move || theme().primary.opacity(0.45))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(UiIcon::ShieldAlert, 18.0, move || {
+                                            theme().primary
+                                        }))
+                                        .child(
+                                            text(move || t!("onboarding.proton_hv_title"))
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                )
+                                .child(
+                                    text(move || t!("onboarding.proton_hv_steps"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "onboarding.proton_verify_button"
+                                                ))
+                                            },
+                                            ButtonVariant::Outline,
+                                            ControlSize::Md,
+                                            Some(UiIcon::ExternalLink),
+                                            move || {
+                                                proton_handoff_shown.set(true);
+                                                let target_url = proton_hv_url
+                                                    .get_untracked()
+                                                    .unwrap_or_else(|| {
+                                                        "https://verify.proton.me/".to_owned()
+                                                    });
+                                                if data_dir().is_some()
+                                                    && ecclesiamail_platform::open_external_url(
+                                                        &target_url,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    spawn(async move {
+                                                        let _ = open_url(target_url).await;
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            ui_button(
+                                                move || {
+                                                    SharedString::from(t!(
+                                                        "onboarding.proton_hv_continue_btn"
+                                                    ))
+                                                },
+                                                ButtonVariant::Primary,
+                                                ControlSize::Md,
+                                                Some(UiIcon::Check),
+                                                submit_connect,
+                                            )
+                                            .disabled(move || verifying.get())
+                                            .test_id("onboarding-proton-hv-continue-btn"),
+                                        )
+                                        .child(ui_button(
+                                            move || {
+                                                SharedString::from(t!(
+                                                    "onboarding.switch_to_proton_bridge"
+                                                ))
+                                            },
+                                            ButtonVariant::Ghost,
+                                            ControlSize::Md,
+                                            Some(UiIcon::Lock),
+                                            move || {
+                                                apply_bridge_defaults(
+                                                    BridgeTransportMode::ProtonBridge,
+                                                );
+                                                proton_hv_url.set(None);
+                                                proton_hv_token_type.set(None);
+                                                proton_hv_token_input.set(String::new());
+                                                proton_hv_email.set(String::new());
+                                                proton_handoff_shown.set(false);
+                                                verify_error.set(None);
+                                            },
+                                        )),
+                                )
+                                .child(when(proton_handoff_shown, move || {
+                                    ui_badge(
+                                        move || {
+                                            SharedString::from(t!(
+                                                "onboarding.proton_handoff_active"
+                                            ))
+                                        },
+                                        BadgeTone::Warning,
+                                        Some(UiIcon::ShieldAlert),
+                                    )
+                                }))
+                        },
+                    ))
+                    // 7. Verification Spinner, Error Alert & Optional Step 3 MBOX / EML Import Row
                     .child(when(verifying, move || {
                         view()
                             .flex_row()
@@ -3294,13 +3517,13 @@ fn onboarding_body(
                             )
                     }))
                     .child(when(
-                        move || verify_error.with(Option::is_some),
+                        move || verify_error.with(Option::is_some) && proton_hv_url.with(Option::is_none),
                         {
                             let submit_save_rc = std::rc::Rc::clone(&submit_save_without_testing);
                             move || {
                                 let save_now = std::rc::Rc::clone(&submit_save_rc);
                                 let is_proton_direct = move || {
-                                    selected_protocol.get() == "proton_direct"
+                                    is_proton_context()
                                         && bridge_mode.get() == BridgeTransportMode::Direct
                                 };
                                 view()
@@ -3351,6 +3574,7 @@ fn onboarding_body(
                             }
                         },
                     ))
+                    .child(ui_separator())
                     .child(
                         view()
                             .flex_row()

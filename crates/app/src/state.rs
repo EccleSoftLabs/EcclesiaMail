@@ -8548,7 +8548,7 @@ impl AppStore {
         };
 
         let mut merged_profile = incoming_profile.clone();
-        if merged_profile.secret.trim().is_empty() {
+        if merged_profile.secret.trim().is_empty() || merged_profile.mailbox_password.is_none() {
             let prior_cred = self.backend.with(|opt| {
                 opt.as_ref()
                     .and_then(|b| b.pool.get_account_credentials(account_id).ok().flatten())
@@ -8558,20 +8558,27 @@ impl AppStore {
                 existing.provider,
                 prior_cred.as_ref().map(|z| z.as_slice()),
             );
-            merged_profile.secret = prior.secret.clone();
-            if merged_profile.oauth_tokens.is_none() {
-                merged_profile.oauth_tokens = prior.oauth_tokens.clone();
-                if prior.use_xoauth2 {
-                    merged_profile.use_xoauth2 = true;
+            if merged_profile.secret.trim().is_empty() {
+                merged_profile.secret = prior.secret.clone();
+                if merged_profile.oauth_tokens.is_none() {
+                    merged_profile.oauth_tokens = prior.oauth_tokens.clone();
+                    if prior.use_xoauth2 {
+                        merged_profile.use_xoauth2 = true;
+                    }
+                }
+                if merged_profile.oauth_client_secret.is_none() {
+                    merged_profile.oauth_client_secret = prior.oauth_client_secret.clone();
+                }
+                if merged_profile.proton_session.is_none()
+                    && merged_profile.bridge_mode == prior.bridge_mode
+                {
+                    merged_profile.proton_session = prior.proton_session.clone();
                 }
             }
-            if merged_profile.oauth_client_secret.is_none() {
-                merged_profile.oauth_client_secret = prior.oauth_client_secret.clone();
-            }
-            if merged_profile.proton_session.is_none()
+            if merged_profile.mailbox_password.is_none()
                 && merged_profile.bridge_mode == prior.bridge_mode
             {
-                merged_profile.proton_session = prior.proton_session.clone();
+                merged_profile.mailbox_password = prior.mailbox_password.clone();
             }
         }
 
@@ -14522,7 +14529,40 @@ mod tests {
 
     #[test]
     fn prepare_and_ingest_remote_batch_commits_chunked_and_deduplicates_blobs() {
-        let (backend, _) = VaultBackend::open_or_seed().expect("ephemeral vault");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool =
+            VaultPool::open(&dir.path().join("vault.db"), &[0x42u8; 32]).expect("vault pool");
+        let blobs = BlobStore::open(&dir.path().join("blobs"), &[0x43u8; 32], 32 * 1024 * 1024)
+            .expect("blob store");
+        let acc_id = AccountId::new("acc-fast-batch");
+        pool.upsert_account(
+            &AccountRecord {
+                id: acc_id.clone(),
+                display_name: "Fast Batch".to_owned(),
+                email: "me@ecclesiamail.local".to_owned(),
+                provider: ProviderKind::Imap,
+                is_default: true,
+                created_at_ms: 1_760_000_000_000,
+            },
+            None,
+        )
+        .expect("upsert account");
+        let inbox_id = MailboxId::new("mb-fast-inbox");
+        pool.upsert_mailbox(&MailboxRecord {
+            id: inbox_id.clone(),
+            account_id: acc_id.clone(),
+            name: "Inbox".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            highest_mod_seq: None,
+            unread_count: 0,
+            total_count: 0,
+        })
+        .expect("upsert inbox");
+        let mut mailbox_ids = HashMap::new();
+        mailbox_ids.insert(MailboxRole::Inbox, inbox_id);
+
         let raw = b"From: Alice <alice@example.org>\r\nTo: me@ecclesiamail.local\r\nSubject: Fast Sync Batch\r\nMessage-ID: <fast-batch-1@example.org>\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\r\nHello from fast chunked ingest!\r\n".to_vec();
         let fetched = vec![FetchedRemoteMessage {
             remote_id: "501".to_owned(),
@@ -14535,11 +14575,11 @@ mod tests {
             raw_rfc5322: raw,
         }];
         let summary = prepare_and_ingest_remote_batch(
-            &backend.pool,
-            &backend.blobs,
-            &backend.primary_account_id,
-            &backend.mailbox_ids,
-            &backend.primary_account_id,
+            &pool,
+            &blobs,
+            &acc_id,
+            &mailbox_ids,
+            &acc_id,
             &fetched,
             Vec::new(),
             false,
@@ -14547,7 +14587,7 @@ mod tests {
         assert_eq!(summary.imported, 1);
         assert_eq!(summary.search_docs.len(), 1);
         assert_eq!(summary.notify_candidates.len(), 1);
-        let known = collect_known_remote_uids(&backend.pool, &backend.primary_account_id);
+        let known = collect_known_remote_uids(&pool, &acc_id);
         assert!(
             known
                 .get(&MailboxRole::Inbox)

@@ -21,32 +21,69 @@ const PROTON_API_ACCEPT: &str = "application/vnd.protonmail.v1+json";
 /// Honest desktop client User-Agent header.
 const PROTON_CLIENT_USER_AGENT: &str = concat!("EcclesiaMail/", env!("CARGO_PKG_VERSION"));
 
-/// Extracts semicolon-separated `name=value` cookie pairs from HTTP `Set-Cookie` response headers
-/// so `/auth/v4` correlates cleanly with the session cookie minted by `/auth/v4/info`.
+/// Proton API error code indicating the supplied Human Verification token is invalid or expired.
+const PROTON_CODE_HV_INVALID_TOKEN: u32 = 9002;
+
+/// Merges existing `Cookie` header pairs with fresh HTTP `Set-Cookie` response headers so
+/// `/auth/v4`, `/auth/v4/2fa`, and `/core/v4/users` preserve the session cookies minted earlier.
 #[must_use]
-pub fn extract_cookie_header_values(set_cookie_headers: &[&str]) -> Option<String> {
+pub fn merge_cookie_headers(existing: Option<&str>, set_cookie_headers: &[&str]) -> Option<String> {
     let mut pairs: Vec<String> = Vec::new();
-    for raw in set_cookie_headers {
-        let first = raw.split(';').next().map(str::trim).unwrap_or("");
-        if let Some((name, value)) = first.split_once('=') {
+    let mut upsert = |raw_pair: &str| {
+        if let Some((name, value)) = raw_pair.split_once('=') {
             let n = name.trim();
             let v = value.trim();
             if !n.is_empty() && !n.chars().any(char::is_control) && !v.chars().any(char::is_control)
             {
                 let pair = format!("{n}={v}");
-                if let Some(existing) = pairs.iter_mut().find(|p| p.starts_with(&format!("{n}="))) {
-                    *existing = pair;
+                if let Some(slot) = pairs.iter_mut().find(|p| p.starts_with(&format!("{n}="))) {
+                    *slot = pair;
                 } else {
                     pairs.push(pair);
                 }
             }
         }
+    };
+    if let Some(prev) = existing {
+        for part in prev.split(';') {
+            upsert(part.trim());
+        }
+    }
+    for raw in set_cookie_headers {
+        let first = raw.split(';').next().map(str::trim).unwrap_or("");
+        upsert(first);
     }
     if pairs.is_empty() {
         None
     } else {
         Some(pairs.join("; "))
     }
+}
+
+/// Extracts semicolon-separated `name=value` cookie pairs from HTTP `Set-Cookie` response headers
+/// so `/auth/v4` correlates cleanly with the session cookie minted by `/auth/v4/info`.
+#[must_use]
+pub fn extract_cookie_header_values(set_cookie_headers: &[&str]) -> Option<String> {
+    merge_cookie_headers(None, set_cookie_headers)
+}
+
+fn parse_proton_scopes(root: &Value) -> Vec<String> {
+    if let Some(arr) = root["Scopes"].as_array() {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    // Official `ProtonMail/go-proton-api` `/auth/v4` returns a singular space-separated `"Scope"` string.
+    root["Scope"]
+        .as_str()
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// Response payload from `POST /auth/v4/info`.
@@ -77,8 +114,14 @@ pub struct ProtonSession {
     pub scopes: Vec<String>,
     /// Whether TOTP 2FA verification is still pending.
     pub two_factor_pending: bool,
+    /// Whether the account requires a FIDO2 hardware security key without TOTP fallback.
+    pub fido2_only: bool,
+    /// Whether the account has Proton Two-Password Mode enabled (`PasswordMode == 2`).
+    pub two_password_mode: bool,
     /// Server SRP proof returned alongside session tokens.
     pub server_proof: String,
+    /// Optional merged HTTP session cookies (`AUTH-...`, `Session-Id`, etc.) for follow-up calls.
+    pub session_cookies: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for ProtonSession {
@@ -89,6 +132,12 @@ impl std::fmt::Debug for ProtonSession {
             .field("refresh_token", &"[REDACTED]")
             .field("scopes", &self.scopes)
             .field("two_factor_pending", &self.two_factor_pending)
+            .field("fido2_only", &self.fido2_only)
+            .field("two_password_mode", &self.two_password_mode)
+            .field(
+                "session_cookies",
+                &self.session_cookies.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -160,19 +209,19 @@ pub fn inspect_proton_response_code(json_str: &str) -> ProtonResult<Value> {
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect()
             })
+            .filter(|v: &Vec<String>| !v.is_empty())
             .unwrap_or_else(|| vec!["captcha".to_owned()]);
-        let token_type = methods
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "captcha".to_owned());
+        // Match `ProtonMail/go-proton-api` (`hv.go`) and `ProtonMail/proton-bridge` (`hv_default.go`):
+        // - URL format: `https://verify.proton.me/?methods=<comma-joined>&token=<token>`
+        // - Retry header `x-pm-human-verification-token-type`: `<comma-joined methods>`
         let methods_param = methods.join(",");
+        let token_type = methods_param.clone();
         let mut parsed = url::Url::parse(PROTON_VERIFY_BASE_URL)
             .map_err(|err| ProtonError::Parse(format!("invalid proton verify base url: {err}")))?;
         {
             let mut pairs = parsed.query_pairs_mut();
             pairs.append_pair("methods", &methods_param);
             pairs.append_pair("token", &verification_token);
-            pairs.append_pair("token_type", &token_type);
         }
         let verification_url: String = parsed.into();
         return Err(ProtonError::HumanVerificationRequired {
@@ -181,6 +230,13 @@ pub fn inspect_proton_response_code(json_str: &str) -> ProtonResult<Value> {
             verification_token,
             methods,
         });
+    }
+
+    if code == PROTON_CODE_HV_INVALID_TOKEN {
+        return Err(ProtonError::AuthenticationFailed(
+            "Human verification expired or was not completed yet. Open the verification link in your browser, finish the check, and try signing in again."
+                .to_owned(),
+        ));
     }
 
     if code == PROTON_CODE_ENTITLEMENT_REQUIRED {
@@ -258,17 +314,14 @@ pub fn parse_auth_login_response(
     );
     let refresh_token =
         Zeroizing::new(root["RefreshToken"].as_str().unwrap_or_default().to_owned());
-    let scopes: Vec<String> = root["Scopes"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let two_factor_enabled = root["2FA"]["Enabled"].as_u64().unwrap_or(0) != 0;
-    let two_factor_pending =
-        two_factor_enabled && !scopes.iter().any(|s| s == "full" || s == "mail");
+    let scopes = parse_proton_scopes(&root);
+    let two_factor_mask = root["2FA"]["Enabled"].as_u64().unwrap_or(0);
+    let has_totp = (two_factor_mask & 0x01) != 0;
+    let has_fido2 = (two_factor_mask & 0x02) != 0;
+    let fido2_only = has_fido2 && !has_totp;
+    let has_full_scope = scopes.iter().any(|s| s == "full" || s == "mail");
+    let two_factor_pending = has_totp && !has_full_scope;
+    let two_password_mode = root["PasswordMode"].as_u64() == Some(2);
 
     Ok(ProtonSession {
         uid,
@@ -276,7 +329,10 @@ pub fn parse_auth_login_response(
         refresh_token,
         scopes,
         two_factor_pending,
+        fido2_only,
+        two_password_mode,
         server_proof,
+        session_cookies: None,
     })
 }
 
@@ -361,29 +417,24 @@ impl ProtonAuthClient {
     /// # Errors
     /// Returns [`ProtonError`] on network, parse, or human verification (`9001`) errors.
     pub async fn fetch_auth_info(&self, username: &str) -> ProtonResult<ProtonAuthInfo> {
-        let (info, _) = self.fetch_auth_info_with_hv(username, None).await?;
+        let (info, _) = self.fetch_auth_info_with_cookies(username).await?;
         Ok(info)
     }
 
-    async fn fetch_auth_info_with_hv(
+    async fn fetch_auth_info_with_cookies(
         &self,
         username: &str,
-        human_verification: Option<(&str, &str)>,
     ) -> ProtonResult<(ProtonAuthInfo, Option<String>)> {
+        // Match `ProtonMail/go-proton-api` (`manager_auth.go`): never send HV headers on `/auth/v4/info`
+        // so single-use solved verification tokens are reserved exclusively for `POST /auth/v4`.
         let url = format!("{}/auth/v4/info", self.api_base_url);
-        let mut req = self
+        let resp = self
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
             .header("accept", PROTON_API_ACCEPT)
             .header("user-agent", PROTON_CLIENT_USER_AGENT)
-            .json(&json!({ "Username": username }));
-        if let Some((token_type, token)) = human_verification {
-            req = req
-                .header("x-pm-human-verification-token-type", token_type)
-                .header("x-pm-human-verification-token", token);
-        }
-        let resp = req
+            .json(&json!({ "Username": username }))
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/info: {err}")))?;
@@ -415,9 +466,13 @@ impl ProtonAuthClient {
         password: &[u8],
         human_verification: Option<(&str, &str)>,
     ) -> ProtonResult<ProtonSession> {
-        let (info, cookie_header) = self
-            .fetch_auth_info_with_hv(username, human_verification)
-            .await?;
+        let (info, cookie_header) = self.fetch_auth_info_with_cookies(username).await?;
+        if info.version < 3 {
+            return Err(ProtonError::Srp(format!(
+                "Proton account uses legacy SRP auth version {} (< 3). Update your Proton password or sign in via Proton Mail Bridge.",
+                info.version
+            )));
+        }
         let proofs = if self.trusted_modulus_keys.is_empty() {
             compute_srp_proofs(password, &info.salt, &info.modulus, &info.server_ephemeral)?
         } else {
@@ -458,11 +513,21 @@ impl ProtonAuthClient {
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4: {err}")))?;
+        let resp_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let resp_cookie_refs: Vec<&str> = resp_cookies.iter().map(String::as_str).collect();
+        let merged_cookies = merge_cookie_headers(cookie_header.as_deref(), &resp_cookie_refs);
         let text = resp
             .text()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4 body: {err}")))?;
-        parse_auth_login_response(&text, &proofs.expected_server_proof)
+        let mut session = parse_auth_login_response(&text, &proofs.expected_server_proof)?;
+        session.session_cookies = merged_cookies.map(Zeroizing::new);
+        Ok(session)
     }
 
     /// Submits a 6-digit TOTP code to `POST /auth/v4/2fa` for an authenticated session.
@@ -475,7 +540,7 @@ impl ProtonAuthClient {
         totp_code: &str,
     ) -> ProtonResult<()> {
         let url = format!("{}/auth/v4/2fa", self.api_base_url);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
@@ -483,21 +548,33 @@ impl ProtonAuthClient {
             .header("user-agent", PROTON_CLIENT_USER_AGENT)
             .header("x-pm-uid", &session.uid)
             .bearer_auth(session.access_token.as_str())
-            .json(&json!({ "TwoFactorCode": totp_code.trim() }))
+            .json(&json!({ "TwoFactorCode": totp_code.trim() }));
+        if let Some(cookies) = session.session_cookies.as_ref() {
+            req = req.header(reqwest::header::COOKIE, cookies.as_str());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/2fa: {err}")))?;
+        let resp_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let resp_cookie_refs: Vec<&str> = resp_cookies.iter().map(String::as_str).collect();
+        let existing_cookies = session.session_cookies.as_deref().map(String::as_str);
+        let merged = merge_cookie_headers(existing_cookies, &resp_cookie_refs);
         let text = resp
             .text()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/2fa body: {err}")))?;
         let root = inspect_proton_response_code(&text)?;
-        if let Some(scopes) = root["Scopes"].as_array() {
-            session.scopes = scopes
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
+        let parsed_scopes = parse_proton_scopes(&root);
+        if !parsed_scopes.is_empty() {
+            session.scopes = parsed_scopes;
         }
+        session.session_cookies = merged.map(Zeroizing::new);
         session.two_factor_pending = false;
         Ok(())
     }
@@ -509,21 +586,36 @@ impl ProtonAuthClient {
     /// Returns [`ProtonError`] if the refresh token was revoked or the network request fails.
     pub async fn refresh_session(&self, session: &ProtonSession) -> ProtonResult<ProtonSession> {
         let url = format!("{}/auth/v4/refresh", self.api_base_url);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .header("x-pm-appversion", &self.app_version)
+            .header("accept", PROTON_API_ACCEPT)
+            .header("user-agent", PROTON_CLIENT_USER_AGENT)
             .header("x-pm-uid", &session.uid)
             .json(&json!({
                 "UID": session.uid,
                 "RefreshToken": session.refresh_token.as_str(),
                 "ResponseType": "token",
                 "GrantType": "refresh_token",
-                "RedirectURI": "https://protonmail.com"
-            }))
+                "RedirectURI": "https://protonmail.ch"
+            }));
+        if let Some(cookies) = session.session_cookies.as_ref() {
+            req = req.header(reqwest::header::COOKIE, cookies.as_str());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton auth/v4/refresh: {err}")))?;
+        let resp_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let resp_cookie_refs: Vec<&str> = resp_cookies.iter().map(String::as_str).collect();
+        let existing_cookies = session.session_cookies.as_deref().map(String::as_str);
+        let merged = merge_cookie_headers(existing_cookies, &resp_cookie_refs);
         let text = resp
             .text()
             .await
@@ -543,21 +635,22 @@ impl ProtonAuthClient {
                 .map(str::to_owned)
                 .unwrap_or_else(|| session.refresh_token.as_str().to_owned()),
         );
-        let scopes: Vec<String> = root["Scopes"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_else(|| session.scopes.clone());
+        let parsed_scopes = parse_proton_scopes(&root);
+        let scopes = if parsed_scopes.is_empty() {
+            session.scopes.clone()
+        } else {
+            parsed_scopes
+        };
         Ok(ProtonSession {
             uid: session.uid.clone(),
             access_token,
             refresh_token,
             scopes,
             two_factor_pending: false,
+            fido2_only: false,
+            two_password_mode: session.two_password_mode,
             server_proof: session.server_proof.clone(),
+            session_cookies: merged.map(Zeroizing::new),
         })
     }
 }

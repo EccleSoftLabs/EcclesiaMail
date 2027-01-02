@@ -1210,6 +1210,10 @@ pub fn derive_proton_salted_key_passphrase(
 
 /// Derives the 2048-bit SRP secret scalar `x` from `password`, base64 `salt_b64`, and `modulus_le`.
 ///
+/// Matches `ProtonMail/go-srp` (`toNat(s.HashedPassword)`): `x` is kept as the full 2048-bit
+/// little-endian integer without reducing modulo `N` (since `x` is an exponent modulo `N` whose
+/// multiplicative period is `N - 1`, reducing `x % N` corrupts `g^x mod N` whenever `x >= N`).
+///
 /// # Errors
 /// Returns [`ProtonError::Srp`] if `salt_b64` is invalid base64 or hashing fails.
 pub fn derive_mailbox_secret_x(
@@ -1227,8 +1231,7 @@ pub fn derive_mailbox_secret_x(
     preimage.extend_from_slice(modulus_le);
 
     let expanded = expand_hash(&preimage);
-    let n = BigUint::from_bytes_le(modulus_le);
-    Ok(BigUint::from_bytes_le(&expanded) % &n)
+    Ok(BigUint::from_bytes_le(&expanded))
 }
 
 /// Computes the server-side SRP-6a verifier `v = 2^x mod N` after verifying `clearsigned_modulus`.
@@ -1393,7 +1396,9 @@ fn compute_srp_proofs_for_modulus(
     let mut u_input = [0u8; SRP_BYTE_LEN * 2];
     u_input[..SRP_BYTE_LEN].copy_from_slice(&a_le);
     u_input[SRP_BYTE_LEN..].copy_from_slice(&b_le);
-    let u = BigUint::from_bytes_le(&expand_hash(&u_input)) % &n;
+    // Keep scrambling parameter `u` unreduced (matching `ProtonMail/go-srp` `computeScrambleParam`)
+    // because `u` is used in the exponent `a + u * x (mod N - 1)`, never modulo `N`.
+    let u = BigUint::from_bytes_le(&expand_hash(&u_input));
     if u == BigUint::from(0u32) {
         return Err(ProtonError::Srp(
             "SRP scrambling parameter u == 0 (abort)".to_owned(),
@@ -1409,7 +1414,8 @@ fn compute_srp_proofs_for_modulus(
     } else {
         (&n + (&big_b % &n) - &kgx) % &n
     };
-    let exponent = &a + (&u * &x);
+    let n_minus_1 = &n - BigUint::from(1u32);
+    let exponent = (&a + (&u * &x)) % &n_minus_1;
     let shared_s = base.modpow(&exponent, &n);
     let s_le = to_fixed_256_le(&shared_s)?;
 
@@ -1475,7 +1481,7 @@ pub fn server_verify_client_proof(
     let mut u_input = [0u8; SRP_BYTE_LEN * 2];
     u_input[..SRP_BYTE_LEN].copy_from_slice(&a_le);
     u_input[SRP_BYTE_LEN..].copy_from_slice(&b_le);
-    let u = BigUint::from_bytes_le(&expand_hash(&u_input)) % &n;
+    let u = BigUint::from_bytes_le(&expand_hash(&u_input));
 
     let vu = v.modpow(&u, &n);
     let avu = (&big_a * &vu) % &n;
@@ -1654,8 +1660,10 @@ impl BlowfishState {
     }
 
     fn expand_key(&mut self, salt: &[u8; 16], key: &[u8]) {
+        // Match `ProtonMail/bcrypt` (`bcrypt.go`): null-terminate the full password slice.
         let key_with_nul: Vec<u8> = {
-            let mut v = key[..key.len().min(72)].to_vec();
+            let mut v = Vec::with_capacity(key.len() + 1);
+            v.extend_from_slice(key);
             v.push(0);
             v
         };
@@ -1731,7 +1739,8 @@ fn eksblowfish_bcrypt(cost: u32, salt: &[u8; 16], password: &[u8]) -> [u8; 24] {
     state.expand_key(salt, password);
 
     let key_with_nul: Vec<u8> = {
-        let mut v = password[..password.len().min(72)].to_vec();
+        let mut v = Vec::with_capacity(password.len() + 1);
+        v.extend_from_slice(password);
         v.push(0);
         v
     };
@@ -1753,4 +1762,101 @@ fn eksblowfish_bcrypt(cost: u32, salt: &[u8; 16], password: &[u8]) -> [u8; 24] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bcrypt_base64_decode_16(encoded: &str) -> [u8; 16] {
+        let rev = |b: u8| -> u8 {
+            u8::try_from(
+                BCRYPT_ALPHABET
+                    .iter()
+                    .position(|&c| c == b)
+                    .expect("valid bcrypt base64 char"),
+            )
+            .expect("alphabet index fits u8")
+        };
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::with_capacity(16);
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            let c1 = rev(bytes[i]);
+            let c2 = rev(bytes[i + 1]);
+            out.push((c1 << 2) | (c2 >> 4));
+            if i + 2 >= bytes.len() {
+                break;
+            }
+            let c3 = rev(bytes[i + 2]);
+            out.push((c2 << 4) | (c3 >> 2));
+            if i + 3 >= bytes.len() {
+                break;
+            }
+            let c4 = rev(bytes[i + 3]);
+            out.push((c3 << 6) | c4);
+            i += 4;
+        }
+        let mut salt16 = [0u8; 16];
+        salt16.copy_from_slice(&out[..16]);
+        salt16
+    }
+
+    #[test]
+    fn matches_all_official_go_srp_bcrypt_vectors() {
+        // Exact official test vectors from `ProtonMail/go-srp/hash_test.go`.
+        let vectors = [
+            (
+                "PTTsDBs/mlLnSk6VmtFghe",
+                "$2y$10$PTTsDBs/mlLnSk6VmtFgheNSiK/lSwtJsrBLLDK3kZYI7193nInqy",
+            ),
+            (
+                "4DZHd6WZX4fEaWKtCfYdde",
+                "$2y$10$4DZHd6WZX4fEaWKtCfYddeZfcryISo9eEMgbA90O.Wnnz1s1VKmKC",
+            ),
+            (
+                "RpyeXO7K2eD3r/ZZ/B63V.",
+                "$2y$10$RpyeXO7K2eD3r/ZZ/B63V.Tya53OExbyO8LR7TB93KYP4PvC.EPMW",
+            ),
+            (
+                "xVEeHQI8CyNkblUJDhyx3u",
+                "$2y$10$xVEeHQI8CyNkblUJDhyx3uZjo8GDXoNNVoRpLwLvssO1GvV3eYFJS",
+            ),
+            (
+                "d4Q1rrFYjGq2jyVUi7YwTu",
+                "$2y$10$d4Q1rrFYjGq2jyVUi7YwTuikgSeAgJfaAYJSJZIbIOvW1GBFwx2J6",
+            ),
+            (
+                "/.3KXCwRnsrxURMGxN7.R.",
+                "$2y$10$/.3KXCwRnsrxURMGxN7.R.GLpVq0zyBbI9wgS0wB2U/g2btx1RYoy",
+            ),
+            (
+                "tuE3bNGezetI9Ra2aGePqu",
+                "$2y$10$tuE3bNGezetI9Ra2aGePqutWPxG2r36BOzMGoXYzM0p2vmGT9fK1i",
+            ),
+            (
+                "GFfbuV2J/9BsY0Mb8sJOCe",
+                "$2y$10$GFfbuV2J/9BsY0Mb8sJOCejr2HSgVY2R93m7qQYqSID5ONeYg7ngG",
+            ),
+            (
+                "FYvnvw/ghdYJbOADddZ3Ae",
+                "$2y$10$FYvnvw/ghdYJbOADddZ3Ae.XoxSKZqOf5t0S/epYUaNn7YmdxmxD6",
+            ),
+            (
+                "jjMNLFvjPepiyCfuKxYUcO",
+                "$2y$10$jjMNLFvjPepiyCfuKxYUcOykUITQRwkNY1oY5ZgxCDIgj6lXypXx2",
+            ),
+        ];
+
+        for (encoded_salt, expected) in vectors {
+            let salt16 = bcrypt_base64_decode_16(encoded_salt);
+            let hash_bytes = eksblowfish_bcrypt(10, &salt16, b"test!!!");
+            let got = format!(
+                "$2y$10${}{}",
+                bcrypt_base64_encode(&salt16),
+                bcrypt_base64_encode(&hash_bytes[..23])
+            );
+            assert_eq!(got, expected, "bcrypt mismatch for salt {encoded_salt}");
+        }
+    }
 }

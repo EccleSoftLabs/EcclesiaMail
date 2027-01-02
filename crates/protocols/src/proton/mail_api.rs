@@ -278,8 +278,26 @@ impl ProtonDirectAdapter {
     /// # Errors
     /// Returns [`ProtonError`] on transport, API error, or parse failure.
     pub async fn fetch_user_keys(&self) -> ProtonResult<(String, Vec<ProtonApiKey>)> {
-        let resp = self
-            .attach_headers(self.http.get(self.endpoint("core/v4/users")))
+        self.fetch_user_keys_with_hv(None).await
+    }
+
+    /// Fetches the authenticated user's armored OpenPGP User Keys via `GET /core/v4/users`,
+    /// optionally forwarding Human Verification headers (matching `ProtonMail/proton-bridge`
+    /// `GetUserWithHV`).
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] on transport, API error (`9001`), or parse failure.
+    pub async fn fetch_user_keys_with_hv(
+        &self,
+        human_verification: Option<(&str, &str)>,
+    ) -> ProtonResult<(String, Vec<ProtonApiKey>)> {
+        let mut req = self.attach_headers(self.http.get(self.endpoint("core/v4/users")));
+        if let Some((token_type, token)) = human_verification {
+            req = req
+                .header("x-pm-human-verification-token-type", token_type)
+                .header("x-pm-human-verification-token", token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| ProtonError::Transport(format!("proton users GET: {err}")))?;
@@ -358,8 +376,23 @@ impl ProtonDirectAdapter {
         &mut self,
         mailbox_password: &[u8],
     ) -> ProtonResult<Arc<ProtonOpenPgpKeyring>> {
+        self.unlock_openpgp_keyring_live_with_hv(mailbox_password, None)
+            .await
+    }
+
+    /// Variant of [`Self::unlock_openpgp_keyring_live`] that forwards Human Verification headers
+    /// on `GET /core/v4/users` when retrying after `9001` verification.
+    ///
+    /// # Errors
+    /// Returns [`ProtonError`] if API calls fail (`9001`, auth) or `mailbox_password` cannot
+    /// unlock the keys.
+    pub async fn unlock_openpgp_keyring_live_with_hv(
+        &mut self,
+        mailbox_password: &[u8],
+        human_verification: Option<(&str, &str)>,
+    ) -> ProtonResult<Arc<ProtonOpenPgpKeyring>> {
         let ((user_email, user_keys), key_salts, addresses) = tokio::try_join!(
-            self.fetch_user_keys(),
+            self.fetch_user_keys_with_hv(human_verification),
             self.fetch_key_salts(),
             self.fetch_addresses(),
         )?;
@@ -414,9 +447,20 @@ impl ProtonDirectAdapter {
     }
 
     fn attach_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        req.header("x-pm-appversion", &self.config.app_version)
+        let builder = req
+            .header("x-pm-appversion", &self.config.app_version)
+            .header("accept", "application/vnd.protonmail.v1+json")
+            .header(
+                "user-agent",
+                concat!("EcclesiaMail/", env!("CARGO_PKG_VERSION")),
+            )
             .header("x-pm-uid", &self.config.session.uid)
-            .bearer_auth(self.config.session.access_token.as_str())
+            .bearer_auth(self.config.session.access_token.as_str());
+        if let Some(cookies) = self.config.session.session_cookies.as_ref() {
+            builder.header(reqwest::header::COOKIE, cookies.as_str())
+        } else {
+            builder
+        }
     }
 
     /// Encrypts an outbound [`OutboundMessage`] into a draft body and non-empty Proton `Packages`.

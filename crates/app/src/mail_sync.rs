@@ -66,6 +66,12 @@ pub struct StoredProtonSession {
     pub scopes: Vec<String>,
     /// Verified SRP server proof.
     pub server_proof: String,
+    /// Whether this Proton account uses Two-Password Mode (`PasswordMode == 2`).
+    #[serde(default)]
+    pub two_password_mode: bool,
+    /// Optional merged HTTP session cookies returned by Proton auth endpoints.
+    #[serde(default)]
+    pub session_cookies: Option<String>,
 }
 
 impl fmt::Debug for StoredProtonSession {
@@ -74,6 +80,11 @@ impl fmt::Debug for StoredProtonSession {
             .field("uid", &self.uid)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
+            .field("two_password_mode", &self.two_password_mode)
+            .field(
+                "session_cookies",
+                &self.session_cookies.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -82,6 +93,9 @@ impl Drop for StoredProtonSession {
     fn drop(&mut self) {
         self.access_token.zeroize();
         self.refresh_token.zeroize();
+        if let Some(cookies) = &mut self.session_cookies {
+            cookies.zeroize();
+        }
     }
 }
 
@@ -93,6 +107,8 @@ impl From<&ProtonSession> for StoredProtonSession {
             refresh_token: s.refresh_token.as_str().to_owned(),
             scopes: s.scopes.clone(),
             server_proof: s.server_proof.clone(),
+            two_password_mode: s.two_password_mode,
+            session_cookies: s.session_cookies.as_ref().map(|c| c.as_str().to_owned()),
         }
     }
 }
@@ -107,7 +123,10 @@ impl StoredProtonSession {
             refresh_token: Zeroizing::new(self.refresh_token.clone()),
             scopes: self.scopes.clone(),
             two_factor_pending: false,
+            fido2_only: false,
+            two_password_mode: self.two_password_mode,
             server_proof: self.server_proof.clone(),
+            session_cookies: self.session_cookies.clone().map(Zeroizing::new),
         }
     }
 }
@@ -209,6 +228,9 @@ pub struct AccountConnectionProfile {
     /// Password, app-specific password, or OAuth2 bearer access token.
     #[serde(default)]
     pub secret: String,
+    /// Optional separate Proton mailbox password (only needed when Proton Two-Password Mode is enabled).
+    #[serde(default)]
+    pub mailbox_password: Option<String>,
     /// Whether `secret` is an OAuth2 bearer token (`AUTH XOAUTH2`) rather than a password.
     #[serde(default)]
     pub use_xoauth2: bool,
@@ -267,6 +289,16 @@ impl AccountConnectionProfile {
             .unwrap_or("captcha");
         Some((token_type, token))
     }
+    /// Returns the zeroizing Proton mailbox unlocking password, preferring `mailbox_password`
+    /// when Two-Password Mode is configured and falling back to the primary account password.
+    #[must_use]
+    pub fn effective_mailbox_password(&self) -> Zeroizing<String> {
+        if let Some(mb_pw) = self.mailbox_password.as_deref().filter(|s| !s.is_empty()) {
+            Zeroizing::new(mb_pw.to_owned())
+        } else {
+            Zeroizing::new(self.secret.clone())
+        }
+    }
 }
 
 impl fmt::Debug for AccountConnectionProfile {
@@ -281,6 +313,10 @@ impl fmt::Debug for AccountConnectionProfile {
             .field("smtp_port", &self.smtp_port)
             .field("jmap_session_url", &self.jmap_session_url)
             .field("secret", &"[REDACTED]")
+            .field(
+                "mailbox_password",
+                &self.mailbox_password.as_ref().map(|_| "[REDACTED]"),
+            )
             .field(
                 "oauth_client_secret",
                 &self.oauth_client_secret.as_ref().map(|_| "[REDACTED]"),
@@ -297,6 +333,9 @@ impl fmt::Debug for AccountConnectionProfile {
 impl Drop for AccountConnectionProfile {
     fn drop(&mut self) {
         self.secret.zeroize();
+        if let Some(mb_pw) = &mut self.mailbox_password {
+            mb_pw.zeroize();
+        }
         if let Some(sec) = &mut self.oauth_client_secret {
             sec.zeroize();
         }
@@ -309,6 +348,12 @@ impl Drop for AccountConnectionProfile {
 /// Optional manual server overrides entered by the user in the Add Account form.
 #[derive(Debug, Clone, Default)]
 pub struct ManualServerOverrides {
+    /// Optional separate IMAP / SMTP / POP3 login username when it differs from `email`
+    /// (for example EtherMail `0x...@ethermail.io` wallet login when sending from a custom alias,
+    /// or corporate/university usernames).
+    pub username: Option<String>,
+    /// Optional separate Proton mailbox decryption password (only for Two-Password Mode).
+    pub mailbox_password: Option<String>,
     /// Custom incoming server host or JMAP session URL.
     pub inbound_host: Option<String>,
     /// Custom incoming server port.
@@ -361,6 +406,20 @@ impl AccountConnectionProfile {
             .is_some_and(|t| !t.access_token.is_empty());
         let use_xoauth2 = overrides.use_xoauth2 || has_oauth_tokens;
 
+        let custom_username = overrides
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| {
+                let u_dom = extract_domain(u).unwrap_or("");
+                if u_dom == "ethermail.io" || u.starts_with("0x") || u.starts_with("0X") {
+                    u.to_ascii_lowercase()
+                } else {
+                    u.to_owned()
+                }
+            });
+
         let mut profile = Self {
             email: clean_email.clone(),
             provider,
@@ -374,13 +433,18 @@ impl AccountConnectionProfile {
             api_base_url: None,
             ews_url: None,
             eas_url: None,
-            username: Some(clean_email),
+            username: custom_username.or_else(|| Some(clean_email)),
             secret: overrides
                 .oauth_tokens
                 .as_ref()
                 .map(|t| t.access_token.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| secret.trim().to_owned()),
+            mailbox_password: overrides
+                .mailbox_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             use_xoauth2,
             oauth_client_id: overrides
                 .oauth_client_id
@@ -1028,6 +1092,11 @@ fn provider_auth_hint(profile: &AccountConnectionProfile) -> Option<&'static str
         );
     }
     if domain == "ethermail.io" {
+        if !profile.effective_username().starts_with("0x") {
+            return Some(
+                "Tip: EtherMail IMAP/SMTP (mail.ethermail.io:993) requires your lowercase 0x...@ethermail.io wallet address in the 'EtherMail wallet login username' field (not a custom alias), plus default encryption turned Off and a personal IMAP password set at https://ethermail.io -> Settings -> Email Preferences -> Email Encryption.",
+            );
+        }
         return Some(
             "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993 / 587 STARTTLS), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, set your personal IMAP password, and sign in with your lowercase 0x...@ethermail.io address.",
         );
@@ -1875,6 +1944,12 @@ async fn resolve_proton_session_raw(
             profile.proton_hv_pair(),
         )
         .await?;
+    if session.fido2_only {
+        return Err(ProtonError::AuthenticationFailed(
+            "Your Proton account requires a hardware security key (FIDO2/WebAuthn) with no authenticator app (TOTP) configured. Enable TOTP 2FA in Proton Security settings or switch to Proton Mail Bridge (127.0.0.1:1143)."
+                .to_owned(),
+        ));
+    }
     if session.two_factor_pending {
         let Some(code) = profile
             .two_factor_code
@@ -1908,8 +1983,9 @@ async fn sync_proton_direct_with_refresh(
     let cfg = ProtonDirectConfig::new(session.clone(), profile.api_base_url.as_deref(), None)
         .map_err(|e| plain_proton_error(&e))?;
     let mut adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+    let mailbox_pw = profile.effective_mailbox_password();
     let unlock_res = adapter
-        .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+        .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
         .await;
     let first_attempt = match unlock_res {
         Ok(_) => sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await,
@@ -1932,7 +2008,7 @@ async fn sync_proton_direct_with_refresh(
             let mut retry_adapter =
                 ProtonDirectAdapter::new(retry_cfg).map_err(|e| plain_proton_error(&e))?;
             retry_adapter
-                .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
                 .await
                 .map_err(|e| plain_proton_error(&e))?;
             let batch =
@@ -2572,8 +2648,9 @@ pub async fn send_message_live(
                     .map_err(|e| plain_proton_error(&e))?;
                 let mut adapter =
                     ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
+                let mailbox_pw = profile.effective_mailbox_password();
                 adapter
-                    .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                    .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
                     .await
                     .map_err(|e| plain_proton_error(&e))?;
                 adapter
@@ -2695,11 +2772,36 @@ pub async fn test_account_connection_detailed(
                     Ok(a) => a,
                     Err(e) => return ConnectionTestResult::Failed(plain_proton_error(&e)),
                 };
+                let mailbox_pw = profile.effective_mailbox_password();
                 if let Err(err) = adapter
-                    .unlock_openpgp_keyring_live(profile.secret.as_bytes())
+                    .unlock_openpgp_keyring_live_with_hv(
+                        mailbox_pw.as_bytes(),
+                        profile.proton_hv_pair(),
+                    )
                     .await
                 {
-                    return ConnectionTestResult::Failed(plain_proton_error(&err));
+                    return match err {
+                        ProtonError::HumanVerificationRequired {
+                            verification_url,
+                            token_type,
+                            verification_token,
+                            ..
+                        } => ConnectionTestResult::ProtonHumanVerification {
+                            message: format!(
+                                "Proton asked for human verification. Complete the check in your browser at {verification_url}, then click I've completed verification below (or switch to Proton Mail Bridge on 127.0.0.1:1143)."
+                            ),
+                            verification_url,
+                            token_type,
+                            verification_token,
+                        },
+                        ProtonError::KeyringLocked(_) if session.two_password_mode => {
+                            ConnectionTestResult::Failed(
+                                "Proton signed in cleanly, but Two-Password Mode is enabled on this account. Enter your second Mailbox password in the Proton Direct section and try again."
+                                    .to_owned(),
+                            )
+                        }
+                        other => ConnectionTestResult::Failed(plain_proton_error(&other)),
+                    };
                 }
                 let stored = new_stored.or_else(|| Some(StoredProtonSession::from(&session)));
                 ConnectionTestResult::Connected {
@@ -2717,7 +2819,7 @@ pub async fn test_account_connection_detailed(
                 ..
             }) => ConnectionTestResult::ProtonHumanVerification {
                 message: format!(
-                    "Proton asked for human verification. Complete the check in your browser at {verification_url}, then click Continue after verification below (or switch to Proton Mail Bridge on 127.0.0.1:1143)."
+                    "Proton asked for human verification. Complete the check in your browser at {verification_url}, then click I've completed verification below (or switch to Proton Mail Bridge on 127.0.0.1:1143)."
                 ),
                 verification_url,
                 token_type,
@@ -3399,6 +3501,45 @@ mod tests {
         assert!(
             !serialized_hv_str.contains("hv-token-123"),
             "ephemeral Proton HV token must never persist to disk"
+        );
+
+        // EtherMail custom alias keeps alias as email while authenticating IMAP/SMTP with lowercase 0x wallet login username.
+        let eth_alias = AccountConnectionProfile::build(
+            "operator@ethermail.io",
+            ProviderKind::Imap,
+            None,
+            "ImapPass42!",
+            &ManualServerOverrides {
+                username: Some(
+                    "0x54E6f93E65e270856F936271E6b9E0a8f9174180@ethermail.io".to_owned(),
+                ),
+                ..ManualServerOverrides::default()
+            },
+        );
+        assert_eq!(eth_alias.email, "operator@ethermail.io");
+        assert_eq!(
+            eth_alias.effective_username(),
+            "0x54e6f93e65e270856f936271e6b9e0a8f9174180@ethermail.io"
+        );
+
+        // Proton Two-Password Mode uses explicit mailbox password when provided and falls back to secret otherwise.
+        let proton_2pw = AccountConnectionProfile::build(
+            "user@proton.me",
+            ProviderKind::ProtonDirect,
+            None,
+            "login-pass",
+            &ManualServerOverrides {
+                mailbox_password: Some("mailbox-unlock-pass".to_owned()),
+                ..ManualServerOverrides::default()
+            },
+        );
+        assert_eq!(
+            proton_2pw.effective_mailbox_password().as_str(),
+            "mailbox-unlock-pass"
+        );
+        assert_eq!(
+            proton_hv.effective_mailbox_password().as_str(),
+            "secret-pass"
         );
     }
 }

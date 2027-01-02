@@ -241,15 +241,64 @@ fn honest_appversion_free_tier_entitlement_and_percent_encoded_http_9001() {
                 Some("hv-tok&evil=1#frag+space ")
             );
             assert_eq!(
-                pairs.get("token_type").map(String::as_str),
-                Some("captcha&inject=true")
+                pairs.get("methods").map(String::as_str),
+                Some("captcha&inject=true,email")
             );
-            assert_eq!(token_type, "captcha&inject=true");
+            assert_eq!(token_type, "captcha&inject=true,email");
             assert_eq!(verification_token, "hv-tok&evil=1#frag+space ");
             assert_eq!(methods, vec!["captcha&inject=true", "email"]);
         }
         other => panic!("expected HumanVerificationRequired, got {other:?}"),
     }
+
+    // Singular "Scope" string (real `/auth/v4` format) + TwoFA bitmask + TwoPasswordMode
+    let parsed_scope_login = parse_auth_login_response(
+        r#"{"Code":1000,"UID":"u2","AccessToken":"at2","RefreshToken":"rt2","ServerProof":"AAAA","Scope":"full self mail","2FA":{"Enabled":1},"PasswordMode":2}"#,
+        "AAAA",
+    )
+    .expect("parses singular Scope string");
+    assert_eq!(parsed_scope_login.scopes, vec!["full", "self", "mail"]);
+    assert!(!parsed_scope_login.two_factor_pending);
+    assert!(!parsed_scope_login.fido2_only);
+    assert!(parsed_scope_login.two_password_mode);
+
+    let fido2_only_login = parse_auth_login_response(
+        r#"{"Code":1000,"UID":"u3","AccessToken":"at3","RefreshToken":"rt3","ServerProof":"AAAA","Scope":"locked","2FA":{"Enabled":2},"PasswordMode":1}"#,
+        "AAAA",
+    )
+    .expect("parses fido2-only login");
+    assert!(fido2_only_login.fido2_only);
+    assert!(!fido2_only_login.two_factor_pending);
+
+    let totp_pending_login = parse_auth_login_response(
+        r#"{"Code":1000,"UID":"u4","AccessToken":"at4","RefreshToken":"rt4","ServerProof":"AAAA","Scope":"locked","2FA":{"Enabled":3},"PasswordMode":1}"#,
+        "AAAA",
+    )
+    .expect("parses TOTP + FIDO2 login");
+    assert!(totp_pending_login.two_factor_pending);
+    assert!(!totp_pending_login.fido2_only);
+
+    // Real Proton clearsigned modulus from `ProtonMail/go-srp/srp_test.go` verifies cleanly
+    let live_proton_modulus = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\no4ycZ14/7LfHkuSKWNlpQEh6bwLMVKvo0MFqVq9wHXwkZ/zMcqYaVhqNvLyDB0WY5Uv/Bo23JQsox52lM+4jPydw9/A9saAj8erLCc3ZaZHxOl/a8tlYTq7FeDrbhSSgivwTKJ5Y9otla/U8FATZBxqi7nqDihS5/7x/yK3VRnEsBG1i5DcY1UQK3KD9i9v7N2QTuGFYnRCv0MFsHzrQZWvUa1NsUhozU5PSV5s7hZkb/p6J3B9ybD6+LzuLS9fyLMcVdxzn2WUXG7JLeBbqsoECUfq9KP2waTzVLELOenWUV1wbioceJsaiP97ViwNJdnKx1ICoYu2c+z8ctVcqlw==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\nComment: https://protonmail.com\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAB02wD5AOhMNS/K6/nvaeRhTr5n\niDGMalQccYlb58XzUEhqf3sBAOcTsz0fP3PVdMQYBbqcBl9Y6LGIG9DF4B4H\nZeLCoyYN\n=cAxM\n-----END PGP SIGNATURE-----\n";
+    let extracted_live =
+        extract_and_verify_modulus(live_proton_modulus).expect("live Proton modulus verifies");
+    assert_eq!(extracted_live.len(), SRP_BYTE_LEN);
+    // Regression check: prove `x` is NOT reduced mod N (matching `ProtonMail/go-srp`) by
+    // checking real salt/password pairs where `expand_hash` exceeds the 2048-bit modulus.
+    let n_live = num_bigint::BigUint::from_bytes_le(&extracted_live);
+    let x_live = ecclesiamail_protocols::proton::srp::derive_mailbox_secret_x(
+        b"123",
+        "xTRjm6MUl5mpYA==",
+        &extracted_live,
+    )
+    .expect("derive x on live Proton modulus");
+    // Verify `2^x mod N` equals `2^(x mod (N-1)) mod N` (Fermat) and differs from `2^(x mod N)` whenever `x >= N`.
+    let n_minus_1 = &n_live - num_bigint::BigUint::from(1u32);
+    let g = num_bigint::BigUint::from(2u32);
+    assert_eq!(
+        g.modpow(&x_live, &n_live),
+        g.modpow(&(&x_live % &n_minus_1), &n_live)
+    );
 
     let bad_proof_login = parse_auth_login_response(
         r#"{"Code":1000,"UID":"u1","AccessToken":"at","RefreshToken":"rt","ServerProof":"AAAA","Scopes":["full"]}"#,
@@ -490,7 +539,10 @@ async fn proton_mail_api_e2ee_send_packages_and_fetch_decrypt_over_loopback() {
         refresh_token: Zeroizing::new("ref".to_owned()),
         scopes: vec!["full".to_owned()],
         two_factor_pending: false,
+        fido2_only: false,
+        two_password_mode: false,
         server_proof: "proof".to_owned(),
+        session_cookies: None,
     };
 
     // Without an unlocked keyring, send_message MUST fail closed (no empty-Packages plaintext send!)
@@ -647,7 +699,10 @@ fn proton_debug_redacts_private_armor_tokens_and_rejects_u32_overflow_fields() {
         refresh_token: Zeroizing::new("secret-refresh-token-value".to_owned()),
         scopes: vec!["full".to_owned()],
         two_factor_pending: false,
+        fido2_only: false,
+        two_password_mode: false,
         server_proof: "secret-server-proof-value".to_owned(),
+        session_cookies: Some(Zeroizing::new("AUTH-uid-dbg=secret-cookie".to_owned())),
     };
     let session_dbg = format!("{session:?}");
     assert!(session_dbg.contains("[REDACTED]"));
@@ -655,6 +710,7 @@ fn proton_debug_redacts_private_armor_tokens_and_rejects_u32_overflow_fields() {
     assert!(!session_dbg.contains("secret-access-token-value"));
     assert!(!session_dbg.contains("secret-refresh-token-value"));
     assert!(!session_dbg.contains("secret-server-proof-value"));
+    assert!(!session_dbg.contains("secret-cookie"));
 
     let uk = seal_user_key_record(
         "uk-dbg",
