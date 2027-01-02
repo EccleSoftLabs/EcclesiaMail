@@ -1229,6 +1229,10 @@ pub struct VaultBackend {
     pub sync_supervisor: SyncSupervisor,
     /// Last field on purpose: drops AFTER `pool`, `blobs`, and `search` close all OS file handles
     /// so ephemeral test vault directories are cleanly removed even on Windows.
+    #[expect(
+        dead_code,
+        reason = "RAII guard removes ephemeral headless test vault directory on drop"
+    )]
     ephemeral_support_dir: Option<EphemeralSupportDirGuard>,
 }
 
@@ -4769,7 +4773,7 @@ impl AppStore {
                 set.insert(acct.id.clone());
             }
         });
-        let auto_flag = self.auto_sync_enabled.with(Arc::clone);
+        let auto_flag = self.auto_sync_enabled.with(|flag| Arc::clone(flag));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<AccountId>>();
         let spawned = self.backend.with(|opt| {
             let rt = opt.as_ref()?.sync_supervisor.runtime()?;

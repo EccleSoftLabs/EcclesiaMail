@@ -172,3 +172,11 @@ opt-level = 3
 
 [profile.release.package.ecclesiamail-crypto]
 opt-level = 3
+
+# Optimized test profile for CI: keeps release optimization semantics while avoiding 30+ minutes
+# of single-threaded Fat LTO across individual integration test binaries.
+[profile.ci-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
