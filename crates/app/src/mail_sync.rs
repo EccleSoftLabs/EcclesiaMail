@@ -4005,7 +4005,7 @@ mod tests {
     #[test]
     fn proton_proactive_refresh_window_and_rate_limit_detection_work() {
         let now_ms = 1_750_000_000_000i64;
-        let fresh = StoredProtonSession {
+        let mut session = StoredProtonSession {
             uid: "u1".to_owned(),
             access_token: "a1".to_owned(),
             refresh_token: "r1".to_owned(),
@@ -4015,19 +4015,13 @@ mod tests {
             session_cookies: None,
             refreshed_at_ms: now_ms - (2 * 60 * 60 * 1000),
         };
-        assert!(!fresh.should_proactively_refresh(now_ms));
+        assert!(!session.should_proactively_refresh(now_ms));
 
-        let stale = StoredProtonSession {
-            refreshed_at_ms: now_ms - (11 * 60 * 60 * 1000),
-            ..fresh.clone()
-        };
-        assert!(stale.should_proactively_refresh(now_ms));
+        session.refreshed_at_ms = now_ms - (11 * 60 * 60 * 1000);
+        assert!(session.should_proactively_refresh(now_ms));
 
-        let legacy_no_timestamp = StoredProtonSession {
-            refreshed_at_ms: 0,
-            ..fresh
-        };
-        assert!(!legacy_no_timestamp.should_proactively_refresh(now_ms));
+        session.refreshed_at_ms = 0;
+        assert!(!session.should_proactively_refresh(now_ms));
 
         assert!(is_rate_limit_error_message(
             "The mail server asked us to slow down. Please try again in a moment."
