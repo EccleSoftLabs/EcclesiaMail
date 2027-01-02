@@ -30,9 +30,9 @@ use ecclesiamail_core::{
     CanonicalMessageId, ComposedDraft, DecimalNumber, DraftAttachment, EmailAddress, FocusedTab,
     FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LintError, LocalMailRetention,
     MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
-    MutationId, ProviderBrand, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
-    RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
-    SyncMode, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
+    MutationId, ProviderBrand, ProviderKind, ReadingWidthMode, Rule, RuleAction, RuleCondition,
+    RuleId, RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel,
+    StreamCategory, SyncMode, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -89,6 +89,8 @@ use crate::persistence::{
     AppSettings, VaultKeyMaterial, append_redacted_diagnostic, desktop_support_dir,
     migrate_legacy_default_dir, scrub_orphaned_ephemeral_files,
 };
+use crate::sender_icons::{SenderIconLookup, SenderIconStore};
+use crate::snippet_clean::{clean_email_snippet, snippet_looks_like_boilerplate};
 use crate::sync_worker::{PersistedSyncCursors, RemoteSyncMutation};
 use crate::theme::{
     Contrast, ReadingFont, ThemeChoice, apply_app_font_scale, apply_choice, apply_scrollbar_width,
@@ -1209,6 +1211,10 @@ pub struct VaultBackend {
     pub transcoded_images: Arc<Mutex<BoundedLru<(ThreadId, String), TranscodedImage>>>,
     /// Bounded LRU cache of header-only resolved BIMI badges (`Some` and `None` hits cached).
     bimi_cache: std::cell::RefCell<BoundedLru<ThreadId, Option<ResolvedBimiBadge>>>,
+    /// Persistent disk + in-memory cache of fetched sender domain / Gravatar icons.
+    sender_icons: Arc<SenderIconStore>,
+    /// Tracks message IDs already checked for lazy boilerplate snippet cleanup this session.
+    snippet_backfill_attempted: std::cell::RefCell<HashSet<MessageId>>,
     /// Bounded LRU cache of verified OpenPGP/S/MIME/PQC cryptographic status reports.
     crypto_report_cache: std::cell::RefCell<BoundedLru<ThreadId, MessageCryptoReport>>,
     /// Cached trusted RFC 8601 `authserv-id` server domains (invalidated on account changes).
@@ -1388,6 +1394,7 @@ impl VaultBackend {
 
         let ephemeral_support_dir =
             auto_cleanup_dir.then(|| EphemeralSupportDirGuard(support_dir.clone()));
+        let sender_icon_cache_dir = (!auto_cleanup_dir).then(|| support_dir.join("sender_icons"));
 
         let mut backend = Self {
             support_dir,
@@ -1402,6 +1409,8 @@ impl VaultBackend {
             rendered_cache: Arc::new(Mutex::new(BoundedLru::new(48))),
             transcoded_images: Arc::new(Mutex::new(BoundedLru::new(128))),
             bimi_cache: std::cell::RefCell::new(BoundedLru::new(512)),
+            sender_icons: Arc::new(SenderIconStore::new(sender_icon_cache_dir)),
+            snippet_backfill_attempted: std::cell::RefCell::new(HashSet::new()),
             crypto_report_cache: std::cell::RefCell::new(BoundedLru::new(64)),
             trusted_authserv_cache: std::cell::RefCell::new(None),
             mailbox_role_cache: std::cell::RefCell::new(HashMap::new()),
@@ -2515,6 +2524,16 @@ pub struct AppStore {
     pub accounts_hover_style: Signal<AccountsHoverCardStyle>,
     /// Vertical placement of the sidebar Accounts grid (`Bottom` default, `Top` above Inbox optional).
     pub accounts_sidebar_position: Signal<AccountsSidebarPosition>,
+    /// Number of visible email preview lines per conversation row (`1..=3`, default `2`).
+    pub thread_preview_lines: Signal<u8>,
+    /// Whether sender domain/website icons are fetched automatically before monogram fallback.
+    pub fetch_sender_icons: Signal<bool>,
+    /// Monotonic revision counter bumped whenever an asynchronous sender icon finishes loading.
+    pub sender_icon_rev: Signal<u64>,
+    /// Reading-pane content width mode (`Standard`, `Wide`, `Full`, or `Custom`).
+    pub reading_width: Signal<ReadingWidthMode>,
+    /// Custom reading-pane content max width in logical points (`520..=1600`).
+    pub reading_width_custom_px: Signal<f32>,
     /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: Signal<bool>,
     /// Current interface language.
@@ -3015,6 +3034,13 @@ impl AppStore {
             LocalMailRetention::MIN_CUSTOM_DAYS,
             LocalMailRetention::MAX_CUSTOM_DAYS,
         );
+        let initial_thread_preview_lines = loaded_settings.thread_preview_lines.clamp(1, 3);
+        let initial_fetch_sender_icons = loaded_settings.fetch_sender_icons;
+        let initial_reading_width = loaded_settings.reading_width;
+        let initial_reading_width_custom_px = loaded_settings.reading_width_custom_px.clamp(
+            ReadingWidthMode::MIN_CUSTOM_PX,
+            ReadingWidthMode::MAX_CUSTOM_PX,
+        );
         let initial_local_storage_bytes = backend_rc
             .as_ref()
             .map_or(0, |b| b.local_vault_storage_bytes());
@@ -3116,6 +3142,11 @@ impl AppStore {
             accounts_badge_format: signal(initial_accounts_badge_format),
             accounts_hover_style: signal(initial_accounts_hover_style),
             accounts_sidebar_position: signal(initial_accounts_sidebar_position),
+            thread_preview_lines: signal(initial_thread_preview_lines),
+            fetch_sender_icons: signal(initial_fetch_sender_icons),
+            sender_icon_rev: signal(0),
+            reading_width: signal(initial_reading_width),
+            reading_width_custom_px: signal(initial_reading_width_custom_px),
             sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
             language: signal(initial_lang),
             ui_zoom: signal(initial_zoom),
@@ -5335,8 +5366,46 @@ impl AppStore {
             let date_strings = DateFormatStrings::load();
             let need_gmail_cat = inbox_mode == InboxViewMode::GmailCategories;
             let need_focused = inbox_mode == InboxViewMode::OutlookFocused;
+            let backfill_budget = std::cell::Cell::new(30usize);
 
             let to_row = |s: ecclesiamail_core::ThreadSummary| -> ThreadRow {
+                let mut snippet_str = s.snippet;
+                if snippet_looks_like_boilerplate(&snippet_str)
+                    && backfill_budget.get() > 0
+                    && b.snippet_backfill_attempted
+                        .borrow_mut()
+                        .insert(s.latest_message_id.clone())
+                {
+                    backfill_budget.set(backfill_budget.get().saturating_sub(1));
+                    if let Ok(Some(msg)) = b.pool.get_message(&s.latest_message_id) {
+                        let mut cleaned = clean_email_snippet(
+                            msg.body_plain.as_deref(),
+                            msg.body_html.as_deref(),
+                            Some(&msg.subject),
+                        );
+                        if (cleaned.is_empty() || snippet_looks_like_boilerplate(&cleaned))
+                            && let Some(raw) = b.load_raw_bytes_for_thread(&s.thread_id)
+                            && let Ok(parsed) = parse_rfc5322(&raw)
+                        {
+                            let raw_cleaned = clean_email_snippet(
+                                parsed.text_plain.as_deref(),
+                                parsed.text_html.as_deref(),
+                                Some(&msg.subject),
+                            );
+                            if !raw_cleaned.is_empty() {
+                                cleaned = raw_cleaned;
+                            }
+                        }
+                        if !cleaned.is_empty() && cleaned != snippet_str {
+                            let _ = b.pool.update_message_snippet(
+                                &s.latest_message_id,
+                                &s.thread_id,
+                                &cleaned,
+                            );
+                            snippet_str = cleaned;
+                        }
+                    }
+                }
                 let preferred_sender = s
                     .participants
                     .iter()
@@ -5366,7 +5435,7 @@ impl AppStore {
                     classify_gmail_category(
                         &sender_email,
                         &s.subject,
-                        &s.snippet,
+                        &snippet_str,
                         s.stream_category,
                         &cat_overrides,
                     )
@@ -5377,7 +5446,7 @@ impl AppStore {
                     classify_is_focused(
                         &sender_email,
                         &s.subject,
-                        &s.snippet,
+                        &snippet_str,
                         s.stream_category,
                         s.is_flagged,
                         is_pinned,
@@ -5394,7 +5463,7 @@ impl AppStore {
                     subject: s.subject.into(),
                     sender_name: sender_name.into(),
                     sender_email: sender_email.into(),
-                    snippet: s.snippet.into(),
+                    snippet: snippet_str.into(),
                     timestamp_label: ts_label.into(),
                     timestamp_ms: s.latest_timestamp_ms,
                     unread: s.unread_count > 0,
@@ -8447,6 +8516,49 @@ impl AppStore {
     pub fn set_accounts_sidebar_position(&self, position: AccountsSidebarPosition) {
         self.accounts_sidebar_position.set(position);
         self.update_and_persist_settings(|s| s.accounts_sidebar_position = position);
+    }
+
+    /// Updates the number of visible email preview lines per conversation row (`1..=3`) and
+    /// persists to `settings.toml`.
+    pub fn set_thread_preview_lines(&self, lines: u8) {
+        let clamped = lines.clamp(1, 3);
+        self.thread_preview_lines.set(clamped);
+        self.update_and_persist_settings(|s| s.thread_preview_lines = clamped);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Enables or disables automatic HTTPS sender domain/website icon fetching (falling back to
+    /// large monogram letters only when unavailable) and persists to `settings.toml`.
+    pub fn set_fetch_sender_icons(&self, enabled: bool) {
+        self.fetch_sender_icons.set(enabled);
+        self.update_and_persist_settings(|s| s.fetch_sender_icons = enabled);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the reading-pane width mode (`Standard`, `Wide`, `Full`, or `Custom`) and persists.
+    pub fn set_reading_width(&self, mode: ReadingWidthMode) {
+        self.reading_width.set(mode);
+        self.update_and_persist_settings(|s| s.reading_width = mode);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the custom reading-pane max width (`520..=1600 px`) and persists.
+    pub fn set_reading_width_custom_px(&self, width_px: f32) {
+        let clamped = width_px.clamp(
+            ReadingWidthMode::MIN_CUSTOM_PX,
+            ReadingWidthMode::MAX_CUSTOM_PX,
+        );
+        self.reading_width_custom_px.set(clamped);
+        self.update_and_persist_settings(|s| s.reading_width_custom_px = clamped);
+    }
+
+    /// Resolves the effective maximum reading width in logical points (`None` = preserve sender
+    /// template width and standard `680pt` editorial measure).
+    #[must_use]
+    pub fn effective_reading_max_width_px(&self) -> Option<f32> {
+        self.reading_width
+            .get()
+            .effective_max_width_px(self.reading_width_custom_px.get())
     }
 
     /// Triggers an on-demand sync pass across every connected external account.
@@ -12167,6 +12279,58 @@ impl AppStore {
         })
     }
 
+    /// Resolves the best available sender icon URI for `thread_id` (`sender_email`), checking
+    /// verified BIMI/known-sender badges first, then cached/fetched sender website or Gravatar
+    /// icons, and triggering a non-blocking background fetch on first sight so monogram letters
+    /// are used only when no sender icon is available.
+    #[must_use]
+    pub fn sender_icon_for_thread(
+        &self,
+        thread_id: &ThreadId,
+        sender_email: &str,
+    ) -> Option<SharedString> {
+        if let Some(badge) = self.bimi_badge_for_thread(thread_id) {
+            return Some(badge.to_data_uri_shared());
+        }
+        if !self.fetch_sender_icons.get_untracked() || sender_email.trim().is_empty() {
+            return None;
+        }
+        let rev_sig = self.sender_icon_rev;
+        let maybe_job = self.backend.with(|opt| {
+            let b = opt.as_ref()?;
+            match b.sender_icons.lookup_cached(sender_email) {
+                SenderIconLookup::Hit(uri) => Some(Ok(uri)),
+                SenderIconLookup::Miss | SenderIconLookup::Pending => None,
+                SenderIconLookup::Unchecked => {
+                    if data_dir().is_none() {
+                        return None;
+                    }
+                    let job = b.sender_icons.try_begin_fetch(sender_email)?;
+                    let icons = Arc::clone(&b.sender_icons);
+                    let rt = b.sync_supervisor.runtime()?;
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Option<SharedString>>();
+                    rt.spawn(async move {
+                        let fetched = icons.execute_fetch(job).await;
+                        let _ = tx.send(fetched);
+                    });
+                    Some(Err(rx))
+                }
+            }
+        });
+        match maybe_job {
+            Some(Ok(uri)) => Some(uri),
+            Some(Err(rx)) => {
+                spawn(async move {
+                    if rx.await.ok().flatten().is_some() {
+                        rev_sig.update(|v| *v = v.wrapping_add(1));
+                    }
+                });
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Inspects raw RFC 5322 bytes of `thread_id` for OpenPGP, S/MIME, Autocrypt, and Hybrid PQC
     /// cryptographic status badges, serving repeat lookups from a bounded LRU cache.
     #[must_use]
@@ -13665,7 +13829,11 @@ fn prepare_and_ingest_remote_batch(
             flags.insert(MessageFlags::HAS_ATTACHMENTS);
         }
 
-        let snippet = build_message_snippet(mime.text_plain.as_deref(), mime.text_html.as_deref());
+        let snippet = clean_email_snippet(
+            mime.text_plain.as_deref(),
+            mime.text_html.as_deref(),
+            Some(mime.subject.as_str()),
+        );
 
         let sender_key = from_addr.address.to_ascii_lowercase();
         let sender_decision = *sender_decision_cache.entry(sender_key).or_insert_with(|| {
@@ -14104,32 +14272,13 @@ fn fetch_remote_images_via_ohttp(
     Ok(loaded)
 }
 
-/// Builds a readable single-line message preview snippet by preferring `text_plain`, falling back
-/// to cleaned `text_html` when a message is HTML-only, and collapsing consecutive newlines and
-/// whitespace so greetings like `"Hi,\n\n..."` never truncate the entire preview.
+/// Builds a readable multi-line-ready message preview snippet by stripping newsletter browser-view
+/// boilerplate (`"View this email in your browser (https://...)"`), invisible preheader padding,
+/// raw URLs, and image placeholders, preferring `text_plain` and falling back to cleaned
+/// `text_html` when needed.
 #[must_use]
 pub fn build_message_snippet(text_plain: Option<&str>, text_html: Option<&str>) -> String {
-    let raw = match text_plain.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(plain) => plain.to_owned(),
-        None => text_html.map(html_to_clean_plain_text).unwrap_or_default(),
-    };
-    let mut out = String::with_capacity(160);
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-        if out.chars().count() >= 160 {
-            break;
-        }
-    }
-    out.trim().to_owned()
+    clean_email_snippet(text_plain, text_html, None)
 }
 
 fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {

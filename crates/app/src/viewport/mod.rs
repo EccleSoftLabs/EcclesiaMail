@@ -11,7 +11,7 @@ pub mod url_hover;
 
 use std::collections::BTreeSet;
 
-use ecclesiamail_core::{MailboxRole, ProviderBrand, ThreadId};
+use ecclesiamail_core::{MailboxRole, ProviderBrand, ReadingWidthMode, ThreadId};
 use ecclesiamail_renderer::{SurfaceHint, SurfaceMode};
 use ecclesiamail_sync::dossier::RelationshipCadence;
 use nsh_base::theme;
@@ -34,7 +34,7 @@ use crate::ui::{
 
 use self::attachment_preview::{attachment_preview_sheet, attachment_strip};
 use self::editorial_view::editorial_reader_view;
-use self::grid_view::render_native_email_doc;
+use self::grid_view::render_native_email_doc_with_width;
 use self::shield_banner::{shield_details_drawer_view, trust_header_dock_view};
 use self::url_hover::url_hover_pill;
 
@@ -146,6 +146,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                         let _thread_sig = selected_thread_sig.get();
                         let mode = store.reader_mode.get();
                         let thread_style = store.thread_style.get();
+                        let reading_max_w = store.effective_reading_max_width_px();
                         let surface = effective_surface.get().unwrap_or(SurfaceMode::Dark);
                         let blind_loaded = selected_blind_loaded.get();
 
@@ -395,11 +396,12 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                             });
 
                         let latest_body_view: AnyElement = match mode {
-                            ReaderMode::StructuredGrid => render_native_email_doc(
+                            ReaderMode::StructuredGrid => render_native_email_doc_with_width(
                                 store,
                                 tid.clone(),
                                 &rendered.native_doc,
                                 blind_loaded,
+                                reading_max_w,
                             )
                             .into_element(),
                             ReaderMode::EditorialReader => {
@@ -455,6 +457,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                                                 px(8.0)
                                             })
                                             .child(conversational_earlier_bubble(
+                                                store,
                                                 earlier,
                                                 show_bubble_headers,
                                             )),
@@ -518,7 +521,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                         if conv.len() > 1 {
                             let mut history = view().w_full().min_w(px(0.0)).gap_2();
                             for earlier in &conv[..conv.len() - 1] {
-                                history = history.child(earlier_message_card(earlier));
+                                history = history.child(earlier_message_card(store, earlier));
                             }
                             body = body.child(history);
                         }
@@ -809,7 +812,7 @@ fn viewport_more_menu(store: AppStore) -> impl IntoElement {
     ))
 }
 
-fn earlier_message_card(msg: &ConversationMessage) -> View {
+fn earlier_message_card(store: AppStore, msg: &ConversationMessage) -> View {
     let expanded = signal(false);
     let seed = sender_avatar_seed(&msg.sender_email, &msg.sender_name);
     let initials = sender_initials(&msg.sender_name, &msg.sender_email);
@@ -962,7 +965,13 @@ fn earlier_message_card(msg: &ConversationMessage) -> View {
                 .child(
                     text(body_str)
                         .w_full()
-                        .max_w(px(680.0))
+                        .max_w(move || -> Length {
+                            if store.reading_width.get() == ReadingWidthMode::Full {
+                                relative(1.0).into()
+                            } else {
+                                px(store.effective_reading_max_width_px().unwrap_or(680.0)).into()
+                            }
+                        })
                         .selectable(true)
                         .text_sm()
                         .line_height(px(21.0))
@@ -1478,7 +1487,11 @@ fn date_divider_pill(label: String) -> View {
         )
 }
 
-fn conversational_earlier_bubble(msg: &ConversationMessage, show_header: bool) -> View {
+fn conversational_earlier_bubble(
+    store: AppStore,
+    msg: &ConversationMessage,
+    show_header: bool,
+) -> View {
     let expanded = signal(false);
     let is_outbound = msg.is_outbound;
     let seed = sender_avatar_seed(&msg.sender_email, &msg.sender_name);
@@ -1691,7 +1704,14 @@ fn conversational_earlier_bubble(msg: &ConversationMessage, show_header: bool) -
                     .child(
                         text(body_str)
                             .w_full()
-                            .max_w(px(680.0))
+                            .max_w(move || -> Length {
+                                if store.reading_width.get() == ReadingWidthMode::Full {
+                                    relative(1.0).into()
+                                } else {
+                                    px(store.effective_reading_max_width_px().unwrap_or(680.0))
+                                        .into()
+                                }
+                            })
                             .selectable(true)
                             .text_sm()
                             .line_height(px(21.0))

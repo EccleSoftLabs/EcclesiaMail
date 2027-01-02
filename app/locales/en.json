@@ -1375,5 +1375,20 @@
   "about.whats_new_v0106_date": "Jan 2, 2027",
   "about.whats_new_v0106_item_1": "Removed the Found provider banner card and its extra vertical spacing from the Add Account window, keeping provider-specific cards only when interactive Direct or Bridge controls apply",
   "about.whats_new_v0106_item_2": "Removed the forced EtherMail 0x wallet login box so aliased @ethermail.io addresses sign in directly without extra steps (with custom login override still available in Server Settings)",
-  "about.whats_new_v0106_item_3": "Hardened IMAP password authentication with automatic SASL-IR -> 2-step AUTHENTICATE PLAIN -> classic LOGIN fallback (including RFC 3501 UTF-8 literals) and preserved intentional leading/trailing spaces in IMAP passwords"
+  "about.whats_new_v0106_item_3": "Hardened IMAP password authentication with automatic SASL-IR -> 2-step AUTHENTICATE PLAIN -> classic LOGIN fallback (including RFC 3501 UTF-8 literals) and preserved intentional leading/trailing spaces in IMAP passwords",
+  "settings.preview_lines_title": "Message preview lines",
+  "settings.preview_lines_desc": "Number of clean email body lines shown under each subject in the message list (1 to 3).",
+  "settings.preview_lines_1": "1 line",
+  "settings.preview_lines_2": "2 lines",
+  "settings.preview_lines_3": "3 lines",
+  "settings.fetch_sender_icons_title": "Fetch sender website icons",
+  "settings.fetch_sender_icons_desc": "Automatically load brand and website icons for senders over HTTPS (falls back to large monogram letters when unavailable).",
+  "settings.reading_width_title": "Reading area width",
+  "settings.reading_width_desc": "Keep narrow newsletter templates at their sender width or expand emails cleanly across wider screens.",
+  "settings.reading_width_standard": "Standard (Sender / 680 px)",
+  "settings.reading_width_wide": "Wide (880 px)",
+  "settings.reading_width_full": "Full width",
+  "settings.reading_width_custom": "Custom width (px)",
+  "settings.reading_width_custom_title": "Custom reading width",
+  "settings.reading_width_custom_desc": "Maximum reading column width in pixels (520 to 1600 px)."
 }

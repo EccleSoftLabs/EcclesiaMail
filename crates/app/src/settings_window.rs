@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AppIconStyle,
-    DecimalNumber, InboxViewMode, LocalMailRetention, ProviderBrand, SyncMode, UiControlHeight,
-    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    DecimalNumber, InboxViewMode, LocalMailRetention, ProviderBrand, ReadingWidthMode, SyncMode,
+    UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -544,6 +544,15 @@ fn appearance_tab(store: AppStore) -> View {
     let accounts_position_items: Vec<SelectItem> = AccountsSidebarPosition::ALL
         .iter()
         .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
+        .collect();
+    let preview_lines_items = vec![
+        SelectItem::new("1", t!("settings.preview_lines_1")),
+        SelectItem::new("2", t!("settings.preview_lines_2")),
+        SelectItem::new("3", t!("settings.preview_lines_3")),
+    ];
+    let reading_width_items: Vec<SelectItem> = ReadingWidthMode::ALL
+        .iter()
+        .map(|w| SelectItem::new(w.id(), t!(w.label_key())))
         .collect();
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
@@ -1149,6 +1158,95 @@ fn appearance_tab(store: AppStore) -> View {
                     )
                     .min_w(px(184.0))
                     .test_id("settings-list-density-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.preview_lines_title")),
+                    move || SharedString::from(t!("settings.preview_lines_desc")),
+                    ui_select(
+                        preview_lines_items,
+                        move || {
+                            Some(SharedString::from(
+                                store.thread_preview_lines.get().to_string(),
+                            ))
+                        },
+                        move || {
+                            SharedString::from(match store.thread_preview_lines.get() {
+                                1 => t!("settings.preview_lines_1"),
+                                3 => t!("settings.preview_lines_3"),
+                                _ => t!("settings.preview_lines_2"),
+                            })
+                        },
+                        move || Some(SharedString::from(t!("settings.preview_lines_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next
+                                && let Ok(n) = id.as_ref().parse::<u8>()
+                            {
+                                store.set_thread_preview_lines(n);
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-preview-lines-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.fetch_sender_icons_title")),
+                    move || SharedString::from(t!("settings.fetch_sender_icons_desc")),
+                    ui_switch(
+                        move || store.fetch_sender_icons.get(),
+                        move || Some(SharedString::from(t!("settings.fetch_sender_icons_title"))),
+                        move |on: &bool| {
+                            if *on != store.fetch_sender_icons.get_untracked() {
+                                store.set_fetch_sender_icons(*on);
+                            }
+                        },
+                    )
+                    .test_id("settings-fetch-sender-icons-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.reading_width_title")),
+                    move || SharedString::from(t!("settings.reading_width_desc")),
+                    ui_select(
+                        reading_width_items,
+                        move || Some(SharedString::from(store.reading_width.get().id())),
+                        move || SharedString::from(t!(store.reading_width.get().label_key())),
+                        move || Some(SharedString::from(t!("settings.reading_width_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_reading_width(ReadingWidthMode::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-reading-width-select"),
+                ))
+                .child(when(
+                    move || store.reading_width.get() == ReadingWidthMode::Custom,
+                    move || {
+                        view().gap_2().child(ui_separator()).child(setting_row(
+                            move || SharedString::from(t!("settings.reading_width_custom_title")),
+                            move || SharedString::from(t!("settings.reading_width_custom_desc")),
+                            ui_number_input(
+                                move || Some(clean_f32_to_f64(store.reading_width_custom_px.get())),
+                                f64::from(ReadingWidthMode::MIN_CUSTOM_PX),
+                                f64::from(ReadingWidthMode::MAX_CUSTOM_PX),
+                                20.0,
+                                Some("px"),
+                                None,
+                                ControlSize::Md,
+                                move || {
+                                    Some(SharedString::from(t!(
+                                        "settings.reading_width_custom_title"
+                                    )))
+                                },
+                                move |val| store.set_reading_width_custom_px(val as f32),
+                            )
+                            .w(px(156.0))
+                            .test_id("settings-reading-width-custom-input"),
+                        ))
+                    },
                 ))
                 .child(ui_separator())
                 .child(setting_row(

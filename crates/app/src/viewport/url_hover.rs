@@ -274,7 +274,6 @@ pub fn url_hover_pill(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 )
-                .child(icon(UiIcon::Link, 15.0, move || theme().muted_foreground))
         },
     )
 }

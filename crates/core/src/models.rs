@@ -1803,6 +1803,81 @@ impl AccountsSidebarPosition {
     }
 }
 
+/// Reading-pane content width policy controlling whether narrow sender newsletter wrappers
+/// stay at their authored width or expand cleanly across wider desktop viewports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingWidthMode {
+    /// Honor sender template width and standard 680pt editorial reading measure (default).
+    #[default]
+    Standard,
+    /// Expand narrow newsletter columns and editorial measure comfortably up to 880pt.
+    Wide,
+    /// Let email content and editorial reading measure fill the available reading pane width.
+    Full,
+    /// User-specified custom maximum content width in logical points (`520..=1600`).
+    Custom,
+}
+
+impl ReadingWidthMode {
+    /// All selectable reading-width modes in Settings display order.
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Wide, Self::Full, Self::Custom];
+
+    /// Minimum permitted custom reading width in logical points.
+    pub const MIN_CUSTOM_PX: f32 = 520.0;
+
+    /// Maximum permitted custom reading width in logical points.
+    pub const MAX_CUSTOM_PX: f32 = 1600.0;
+
+    /// Default custom reading width in logical points.
+    pub const DEFAULT_CUSTOM_PX: f32 = 880.0;
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Wide => "wide",
+            Self::Full => "full",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Parses a persisted reading-width mode identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "wide" => Self::Wide,
+            "full" => Self::Full,
+            "custom" => Self::Custom,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Standard => "settings.reading_width_standard",
+            Self::Wide => "settings.reading_width_wide",
+            Self::Full => "settings.reading_width_full",
+            Self::Custom => "settings.reading_width_custom",
+        }
+    }
+
+    /// Resolves the effective maximum content width in logical points (`None` = preserve sender
+    /// template width & standard `680pt` editorial measure).
+    #[must_use]
+    pub fn effective_max_width_px(self, custom_px: f32) -> Option<f32> {
+        match self {
+            Self::Standard => None,
+            Self::Wide => Some(880.0),
+            Self::Full => Some(1600.0),
+            Self::Custom => Some(custom_px.clamp(Self::MIN_CUSTOM_PX, Self::MAX_CUSTOM_PX)),
+        }
+    }
+}
+
 /// Email synchronization schedule mode controlling automatic background sync vs manual sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AdvancedThemeOverrides,
-    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, LocalMailRetention, SidebarAlias,
-    SidebarColor, SidebarLabel, SyncMode, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
-    UiMenuStyle, UiRadius, UiStyle,
+    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, LocalMailRetention,
+    ReadingWidthMode, SidebarAlias, SidebarColor, SidebarLabel, SyncMode, UiControlHeight,
+    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -223,6 +223,15 @@ pub struct AppSettings {
     pub local_mail_retention: LocalMailRetention,
     /// Custom retention period in days when `local_mail_retention == LocalMailRetention::CustomDays`.
     pub local_mail_retention_days: u32,
+    /// Number of visible preview lines per conversation row in the thread list (`1..=3`, default `2`).
+    pub thread_preview_lines: u8,
+    /// Whether EcclesiaMail fetches sender domain/website icons (falling back to monogram letters
+    /// only when unavailable, `true` by default).
+    pub fetch_sender_icons: bool,
+    /// Reading-pane width mode (`Standard`, `Wide`, `Full`, or `Custom`).
+    pub reading_width: ReadingWidthMode,
+    /// Custom maximum reading-pane content width in logical points when `reading_width == Custom`.
+    pub reading_width_custom_px: f32,
 }
 
 impl Default for AppSettings {
@@ -326,6 +335,10 @@ impl Default for AppSettings {
             sync_mode: SyncMode::Auto,
             local_mail_retention: LocalMailRetention::All,
             local_mail_retention_days: LocalMailRetention::DEFAULT_CUSTOM_DAYS,
+            thread_preview_lines: 2,
+            fetch_sender_icons: true,
+            reading_width: ReadingWidthMode::Standard,
+            reading_width_custom_px: ReadingWidthMode::DEFAULT_CUSTOM_PX,
         }
     }
 }
@@ -954,6 +967,10 @@ mod tests {
             accounts_badge_format: AccountsBadgeFormat::Cap99Plus,
             accounts_hover_style: AccountsHoverCardStyle::RichSplit,
             accounts_sidebar_position: AccountsSidebarPosition::Top,
+            thread_preview_lines: 3,
+            fetch_sender_icons: false,
+            reading_width: ReadingWidthMode::Wide,
+            reading_width_custom_px: 920.0,
             sync_shell_icon_shortcuts: false,
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
@@ -1009,6 +1026,10 @@ mod tests {
             loaded.accounts_sidebar_position,
             AccountsSidebarPosition::Top
         );
+        assert_eq!(loaded.thread_preview_lines, 3);
+        assert!(!loaded.fetch_sender_icons);
+        assert_eq!(loaded.reading_width, ReadingWidthMode::Wide);
+        assert!((loaded.reading_width_custom_px - 920.0).abs() < 0.001);
         assert_eq!(loaded.list_density, "compact");
         assert!(loaded.focus_mode);
         assert!(loaded.welcome_dismissed);

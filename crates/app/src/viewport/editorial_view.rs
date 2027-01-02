@@ -3,6 +3,7 @@
 //! `14-24pt` scaling with dedicated `Minus`/`Plus` icons & distinct accessibility labels, and
 //! persistent preference saving.
 
+use ecclesiamail_core::ReadingWidthMode;
 use ecclesiamail_renderer::{EditorialBlock, EditorialDoc, SurfaceMode};
 use nsh_base::{SelectItem, TextViewLinkPressEvent, text_view, theme};
 use nsh_core::prelude::*;
@@ -16,7 +17,17 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
     let markdown: SharedString = editorial_to_markdown(doc).into();
     let minutes = doc.estimated_reading_minutes.to_string();
     let words = doc.word_count.to_string();
-    let measure = doc.measure_pt;
+    let default_measure = doc.measure_pt;
+    let measure = move || -> Length {
+        if store.reading_width.get() == ReadingWidthMode::Full {
+            relative(1.0).into()
+        } else {
+            px(store
+                .effective_reading_max_width_px()
+                .unwrap_or(default_measure))
+            .into()
+        }
+    };
 
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
@@ -37,7 +48,7 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
             view()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(measure))
+                .max_w(measure)
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -92,7 +103,7 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
             view()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(measure))
+                .max_w(measure)
                 .child(ui_separator()),
         )
         .child(
@@ -100,7 +111,7 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
                 .test_id("editorial-reader-column")
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(measure))
+                .max_w(measure)
                 .gap_3()
                 .child(
                     text_view()

@@ -16,7 +16,8 @@ use ecclesiamail_renderer::editorial::{
     DEFAULT_EDITORIAL_MEASURE_PT, EditorialBlock, extract_editorial_blocks,
 };
 use ecclesiamail_renderer::layout_ast::{
-    CompileOptions, GridCell, ImageSource, NshEmailNode, SurfaceMode, compile_html_to_nsh_tree,
+    CompileOptions, FlexDirection, GridCell, HorizontalAlign, ImageSource, NshEmailNode,
+    RichTextRun, SurfaceMode, compile_html_to_nsh_tree,
 };
 use ecclesiamail_renderer::mime::{AuthVerdict, parse_rfc5322, parse_tnef};
 use ecclesiamail_renderer::ohttp_client::{
@@ -1523,4 +1524,308 @@ fn resolve_border_treats_none_hidden_and_transparent_as_zero_width() {
             "opaque solid border must retain non-transparent color ({surface_mode:?})"
         );
     }
+}
+
+// ============================================================================
+// 9. Commercial Newsletter Fidelity (Selectors, Social Bars, CTA, Whitespace)
+// ============================================================================
+
+fn collect_all_nodes<'a>(nodes: &'a [NshEmailNode], out: &mut Vec<&'a NshEmailNode>) {
+    for node in nodes {
+        out.push(node);
+        match node {
+            NshEmailNode::Grid { cells, .. } => {
+                for cell in cells {
+                    collect_all_nodes(&cell.children, out);
+                }
+            }
+            NshEmailNode::Flex { children, .. } | NshEmailNode::QuoteBlock { children, .. } => {
+                collect_all_nodes(children, out);
+            }
+            NshEmailNode::List { items, .. } => {
+                for item in items {
+                    collect_all_nodes(item, out);
+                }
+            }
+            NshEmailNode::RichText { .. }
+            | NshEmailNode::Link { .. }
+            | NshEmailNode::ButtonLink { .. }
+            | NshEmailNode::BlobImage { .. }
+            | NshEmailNode::Divider { .. } => {}
+        }
+    }
+}
+
+#[test]
+fn mailchimp_inline_social_icon_tables_and_inline_linked_icons_group_into_horizontal_row() {
+    let html = r##"
+    <html>
+    <body>
+      <table width="600" align="center">
+        <tr>
+          <td align="center">
+            <table align="left" style="display:inline"><tr><td><a href="https://youtube.com/@studio"><img width="24" height="24" src="https://cdn.example.org/youtube.png" alt="YouTube"></a></td></tr></table>
+            <table align="left" style="display:inline"><tr><td><a href="https://facebook.com/studio"><img width="24" height="24" src="https://cdn.example.org/facebook.png" alt="Facebook"></a></td></tr></table>
+            <table align="left" style="display:inline"><tr><td><a href="https://instagram.com/studio"><img width="24" height="24" src="https://cdn.example.org/instagram.png" alt="Instagram"></a></td></tr></table>
+            <table align="left" style="display:inline"><tr><td><a href="https://studio.example.org"><img width="24" height="24" src="https://cdn.example.org/link.png" alt="Website"></a></td></tr></table>
+          </td>
+        </tr>
+        <tr>
+          <td align="center">
+            <a href="https://x.com/studio"><img width="24" height="24" src="https://cdn.example.org/x.png" alt="X"></a>
+            <a href="https://github.com/studio"><img width="24" height="24" src="https://cdn.example.org/gh.png" alt="GitHub"></a>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    "##;
+
+    let doc = compile_html_to_nsh_tree(html, &CompileOptions::default());
+    let (_, _, cells) = find_first_grid(&doc.nodes).expect("expected outer layout Grid");
+    assert_eq!(cells.len(), 2);
+
+    // Row 0: 4 Mailchimp inline icon tables must unwrap and group into ONE centered horizontal Row.
+    let mailchimp_row = cells[0]
+        .children
+        .iter()
+        .find_map(|n| match n {
+            NshEmailNode::Flex {
+                direction: FlexDirection::Row,
+                style,
+                children,
+            } => Some((style, children)),
+            _ => None,
+        })
+        .expect("expected 4 inline social tables to group into Flex { direction: Row }");
+    assert_eq!(mailchimp_row.0.align, HorizontalAlign::Center);
+    assert_eq!(mailchimp_row.1.len(), 4);
+    assert!(
+        mailchimp_row.1.iter().all(|n| matches!(
+            n,
+            NshEmailNode::BlobImage {
+                link_href: Some(_),
+                ..
+            }
+        )),
+        "every social icon should unwrap to a linked BlobImage instead of nested vertical Grids"
+    );
+
+    // Row 1: Consecutive bare <a><img></a> icon links must also group into ONE centered Row.
+    let inline_row = cells[1]
+        .children
+        .iter()
+        .find_map(|n| match n {
+            NshEmailNode::Flex {
+                direction: FlexDirection::Row,
+                style,
+                children,
+            } => Some((style, children)),
+            _ => None,
+        })
+        .expect("expected consecutive linked icons to group into Flex { direction: Row }");
+    assert_eq!(inline_row.0.align, HorizontalAlign::Center);
+    assert_eq!(inline_row.1.len(), 2);
+}
+
+#[test]
+fn mailchimp_table_level_red_cta_button_compiles_with_white_foreground_and_radius() {
+    let html = r##"
+    <html>
+    <body>
+      <table style="background-color:#FF0000; border-radius:4px">
+        <tr>
+          <td>
+            <a style="color:#FFFFFF; text-decoration:none; font-weight:bold" href="https://youtube.com">Watch on YouTube</a>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    "##;
+
+    for surface_mode in [SurfaceMode::Light, SurfaceMode::Dark] {
+        let doc = compile_html_to_nsh_tree(
+            html,
+            &CompileOptions {
+                surface_mode,
+                ..CompileOptions::default()
+            },
+        );
+        let mut all = Vec::new();
+        collect_all_nodes(&doc.nodes, &mut all);
+        let cta = all
+            .iter()
+            .find_map(|n| match n {
+                NshEmailNode::ButtonLink {
+                    href,
+                    label,
+                    background,
+                    foreground,
+                    border_radius_px,
+                    ..
+                } => Some((href, label, *background, *foreground, *border_radius_px)),
+                _ => None,
+            })
+            .expect("expected table-level Mailchimp CTA to compile into ButtonLink");
+
+        assert_eq!(cta.0, "https://youtube.com");
+        assert_eq!(cta.1, "Watch on YouTube");
+        assert!(
+            cta.2.r >= 200 && cta.2.g <= 60 && cta.2.b <= 60,
+            "expected vivid red CTA background in {surface_mode:?}, got {:?}",
+            cta.2
+        );
+        assert_eq!(
+            cta.3,
+            Srgb::rgb(255, 255, 255),
+            "expected crisp white CTA foreground in {surface_mode:?}, got {:?}",
+            cta.3
+        );
+        assert!((cta.4 - 4.0).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn css_descendant_child_compound_selectors_and_specificity_apply_to_nested_elements() {
+    let html = r##"
+    <html>
+    <head>
+      <style>
+        #templateFooter .mcnTextContent a {
+          font-size: 12px;
+          color: #656565;
+          text-decoration: none;
+        }
+        td.mcnTextContent > p {
+          font-size: 13px;
+        }
+        a {
+          font-size: 20px;
+          color: #0000FF;
+        }
+        #templateFooter .mcnTextContent a:hover {
+          color: #FF0000;
+        }
+        #templateFooter .mcnTextContent {
+          text-align: center;
+        }
+      </style>
+    </head>
+    <body>
+      <table id="templateFooter">
+        <tr>
+          <td class="mcnTextContent">
+            <p><em>Copyright 2026</em> <a href="https://example.org/unsub">unsubscribe from this list</a></p>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    "##;
+
+    let doc = compile_html_to_nsh_tree(
+        html,
+        &CompileOptions {
+            surface_mode: SurfaceMode::Light,
+            ..CompileOptions::default()
+        },
+    );
+
+    let mut all = Vec::new();
+    collect_all_nodes(&doc.nodes, &mut all);
+    let (align, runs): (HorizontalAlign, &[RichTextRun]) = all
+        .iter()
+        .find_map(|n| match n {
+            NshEmailNode::RichText { align, runs, .. } => Some((*align, runs.as_slice())),
+            _ => None,
+        })
+        .expect("expected compiled footer RichText paragraph");
+
+    assert_eq!(
+        align,
+        HorizontalAlign::Center,
+        "footer text-align: center must inherit into nested <p>"
+    );
+
+    let em_run = runs
+        .iter()
+        .find(|r| r.text.contains("Copyright"))
+        .expect("expected <em> run");
+    assert!(em_run.style.italic);
+    assert_eq!(em_run.style.font_size_pt, Some(13.0));
+
+    let link_run = runs
+        .iter()
+        .find(|r| r.link_href.as_deref() == Some("https://example.org/unsub"))
+        .expect("expected footer link run");
+    assert_eq!(
+        link_run.style.font_size_pt,
+        Some(12.0),
+        "higher-specificity #templateFooter .mcnTextContent a must beat later `a` rule"
+    );
+    assert_eq!(
+        link_run.style.color,
+        Some(Srgb::rgb(0x65, 0x65, 0x65)),
+        ":hover rule must be ignored and descendant rule color #656565 must apply"
+    );
+    assert!(
+        !link_run.style.underline,
+        "text-decoration: none must clear underline on links"
+    );
+}
+
+#[test]
+fn trims_leading_whitespace_at_paragraph_start_and_immediately_after_br() {
+    let html = r##"
+    <html>
+    <body>
+      <table>
+        <tr>
+          <td align="center">
+            Listen on <a href="https://music.youtube.com">YouTube Music</a> today!<br>
+             And I think of you.<br>
+             <em> You are receiving this email.</em>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    "##;
+
+    let doc = compile_html_to_nsh_tree(html, &CompileOptions::default());
+    let mut all = Vec::new();
+    collect_all_nodes(&doc.nodes, &mut all);
+    let (align, runs): (HorizontalAlign, &[RichTextRun]) = all
+        .iter()
+        .find_map(|n| match n {
+            NshEmailNode::RichText { align, runs, .. } => Some((*align, runs.as_slice())),
+            _ => None,
+        })
+        .expect("expected compiled RichText runs");
+
+    assert_eq!(
+        align,
+        HorizontalAlign::Center,
+        "center alignment on <td> must be preserved on flushed RichText runs"
+    );
+    assert!(
+        !runs[0].text.starts_with(' '),
+        "first run must not start with stray whitespace: {:?}",
+        runs[0].text
+    );
+
+    let full_text: String = runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        full_text.contains("Listen on YouTube Music today!"),
+        "inline spacing around links must stay intact, got: {full_text:?}"
+    );
+    assert!(
+        !full_text.contains("\n "),
+        "lines after <br> must never begin with a leading space, got: {full_text:?}"
+    );
+    assert!(
+        full_text.contains("\nAnd I think of you.\nYou are receiving this email."),
+        "expected cleanly trimmed lines after <br>, got: {full_text:?}"
+    );
 }

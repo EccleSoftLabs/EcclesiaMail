@@ -787,6 +787,38 @@ impl VaultPool {
         Ok(flags)
     }
 
+    /// Updates the encrypted preview snippet of `message_id` and refreshes its thread summary
+    /// inside a single `UI_MUTATION_WRITER` immediate transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or encryption failure.
+    pub fn update_message_snippet(
+        &self,
+        message_id: &MessageId,
+        thread_id: &ThreadId,
+        snippet: &str,
+    ) -> Result<(), StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let snippet_enc = seal_string_cached(
+            &self.crypto,
+            "messages",
+            message_id.as_str(),
+            "snippet_enc",
+            snippet,
+        )?;
+        tx.prepare("UPDATE messages SET snippet_enc = ?1 WHERE id = ?2")?
+            .execute(params![snippet_enc, message_id.as_str()])?;
+        refresh_thread_summary_tx(&tx, &self.crypto, thread_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Marks every unseen message in `thread_id` as [`MessageFlags::SEEN`], records
     /// [`TombstoneKind::MarkedRead`] tombstones at `now_ms`, and refreshes the thread summary
     /// inside a single `UI_MUTATION_WRITER` immediate transaction.

@@ -1757,3 +1757,58 @@ fn prune_external_messages_older_than_preserves_local_starred_drafts_and_reclaim
             .is_empty()
     );
 }
+
+#[test]
+fn update_message_snippet_reencrypts_message_and_refreshes_thread_summary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = VaultPool::open(dir.path().join("vault.db"), &SecretKeyBytes::generate())
+        .expect("open vault");
+
+    pool.upsert_account(&sample_account("acct-snip"), None)
+        .expect("account");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-snip",
+        "acct-snip",
+        "INBOX",
+        MailboxRole::Inbox,
+    ))
+    .expect("mailbox");
+
+    let mut msg = sample_message(
+        "msg-snip",
+        "acct-snip",
+        "thr-snip",
+        "snip-001@newsletter.example",
+        "Spring Newsletter",
+        "Real body text from the sender.",
+        1_700_000_000_000,
+    );
+    msg.snippet = "View this email in your browser (https://mailchi.mp/example)".to_owned();
+    let links = vec![MailboxLink {
+        message_id: MessageId::new("msg-snip"),
+        mailbox_id: MailboxId::new("mb-snip"),
+        remote_uid: Some(1),
+        mod_seq: Some(1),
+    }];
+    pool.upsert_message_with_labels(&msg, &links)
+        .expect("upsert message");
+
+    pool.update_message_snippet(
+        &MessageId::new("msg-snip"),
+        &ThreadId::new("thr-snip"),
+        "Real body text from the sender.",
+    )
+    .expect("update message snippet");
+
+    let updated = pool
+        .get_message(&MessageId::new("msg-snip"))
+        .expect("get message")
+        .expect("message exists");
+    assert_eq!(updated.snippet, "Real body text from the sender.");
+
+    let summaries = pool
+        .get_thread_summaries_by_ids(&[ThreadId::new("thr-snip")])
+        .expect("thread summary");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].snippet, "Real body text from the sender.");
+}

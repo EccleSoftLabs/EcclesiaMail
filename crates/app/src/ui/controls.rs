@@ -1110,7 +1110,8 @@ fn avatar_tint_bg(seed: u64) -> AdaptiveColor {
 }
 
 /// Monogram avatar deterministically tinted from `color_seed` using theme-derived hue rotations
-/// with a custom corner radius (`rounded(px(radius_pt))`, continuous corner curve) and automatic
+/// with a custom corner radius (`rounded(px(radius_pt))`, continuous corner curve), crisp `3px`
+/// optical inset sizing (`40px` box -> `34px` inner box -> `24.5px` bold letters), and automatic
 /// WCAG-readable contrast on the initials.
 pub fn ui_avatar_tinted_rounded(
     initials: impl IntoReactive<SharedString>,
@@ -1118,21 +1119,33 @@ pub fn ui_avatar_tinted_rounded(
     size_pt: f32,
     radius_pt: f32,
 ) -> View {
+    let inset_pt = if size_pt >= 38.0 {
+        3.0
+    } else if size_pt >= 30.0 {
+        2.5
+    } else {
+        2.0
+    };
+    let inner_pt = (size_pt - 2.0 * inset_pt).max(12.0);
+    let font_pt = if size_pt >= 30.0 {
+        (inner_pt * 0.72).clamp(13.0, 26.0)
+    } else {
+        (inner_pt * 0.62).clamp(10.0, 14.0)
+    };
     let label = text(initials)
-        .font_weight(if size_pt >= 34.0 {
+        .text_size(px(font_pt))
+        .line_height(px(inner_pt))
+        .font_weight(if size_pt >= 30.0 {
             FontWeight::BOLD
         } else {
             FontWeight::SEMIBOLD
         })
         .text_color(move || avatar_tint_bg(color_seed()).map(|c| c.readable_text()));
-    let label = if size_pt >= 34.0 {
-        label.text_sm()
-    } else {
-        label.text_xs()
-    };
     view()
         .w(px(size_pt))
         .h(px(size_pt))
+        .p(px(inset_pt))
+        .overflow_hidden()
         .flex_shrink(0.0)
         .rounded(px(radius_pt))
         .border_curve(BorderCurve::Continuous)

@@ -18,7 +18,7 @@ use nsh_core::prelude::*;
 
 use crate::find_in_message::DraggedThreadsPayload;
 use crate::state::{AppStore, ListDensity, ThreadRow};
-use crate::theme::vip;
+use crate::theme::{paper_light_bg, vip};
 use crate::ui::{
     ButtonVariant, ControlSize, UiIcon, icon, provider_logo_clipped, sidebar_color_adaptive,
     ui_avatar_tinted_rounded, ui_button, ui_context_menu, ui_empty_state, ui_icon_button_sized,
@@ -87,9 +87,16 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
             let avatar_key = computed(move || {
                 (
                     is_compact.get(),
+                    store.fetch_sender_icons.get(),
+                    store.sender_icon_rev.get(),
                     row.with(|r| {
-                        r.as_ref()
-                            .map(|item| (item.thread_id.clone(), item.avatar_seed))
+                        r.as_ref().map(|item| {
+                            (
+                                item.thread_id.clone(),
+                                item.sender_email.clone(),
+                                item.avatar_seed,
+                            )
+                        })
                     }),
                 )
             });
@@ -205,23 +212,29 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                                         .h(move || px(if is_compact.get() { 34.0 } else { 40.0 }))
                                         .flex_shrink(0.0)
                                         .child(dynamic(move || {
-                                            let (compact, key_opt) = avatar_key.get();
+                                            let (compact, _fetch_icons, _icon_rev, key_opt) =
+                                                avatar_key.get();
                                             let avatar_sz = if compact { 34.0 } else { 40.0 };
                                             let radius = if compact { 8.5 } else { 10.0 };
-                                            if let Some((ref tid, _)) = key_opt
-                                                && let Some(badge) =
-                                                    store.bimi_badge_for_thread(tid)
+                                            if let Some((ref tid, ref sender_email, _)) = key_opt
+                                                && let Some(icon_uri) = store
+                                                    .sender_icon_for_thread(tid, sender_email)
                                             {
-                                                return image(ImageSrc::from(
-                                                    badge.to_data_uri_shared(),
-                                                ))
-                                                .w(px(avatar_sz))
-                                                .h(px(avatar_sz))
-                                                .rounded(px(radius))
-                                                .border_curve(BorderCurve::Continuous)
-                                                .object_fit(ResizeMode::Cover)
-                                                .accessibility_elements_hidden(true)
-                                                .into_element();
+                                                return view()
+                                                    .w(px(avatar_sz))
+                                                    .h(px(avatar_sz))
+                                                    .rounded(px(radius))
+                                                    .border_curve(BorderCurve::Continuous)
+                                                    .overflow_hidden()
+                                                    .bg(paper_light_bg)
+                                                    .child(
+                                                        image(ImageSrc::from(icon_uri))
+                                                            .w(px(avatar_sz))
+                                                            .h(px(avatar_sz))
+                                                            .object_fit(ResizeMode::Contain)
+                                                            .accessibility_elements_hidden(true),
+                                                    )
+                                                    .into_element();
                                             }
                                             ui_avatar_tinted_rounded(
                                                 move || {
@@ -376,7 +389,7 @@ pub fn thread_list_view(store: AppStore) -> impl IntoElement {
                         .test_id("row-quick-actions")
                         .absolute()
                         .end(px(10.0))
-                        .style_when(move || !is_compact.get(), |s| s.bottom(px(8.0)))
+                        .style_when(move || !is_compact.get(), |s| s.top(px(50.0)))
                         .style_when(is_compact, |s| s.top(px(6.0)))
                         .flex_row()
                         .items_center()
@@ -930,7 +943,7 @@ fn thread_row_line3(
         .w_full()
         .min_w(px(0.0))
         .flex_row()
-        .items_center()
+        .items_start()
         .justify_between()
         .gap_2()
         .child(
@@ -943,8 +956,9 @@ fn thread_row_line3(
             })
             .flex_1()
             .min_w(px(0.0))
-            .number_of_lines(1)
+            .number_of_lines(move || u32::from(store.thread_preview_lines.get().clamp(1, 3)))
             .text_xs()
+            .line_height(px(16.5))
             .style_when(show_quick_actions, |s| s.pe(px(178.0)))
             .text_color(move || theme().muted_foreground),
         )

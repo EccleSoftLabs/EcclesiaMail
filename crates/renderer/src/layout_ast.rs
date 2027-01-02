@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::css_scrubber::CssStyleRule;
 use crate::oklab::{
     ColorRole, DarkSurfaceTheme, ImageTreatment, Srgb, SurfaceHint, adapt_color_for_dark_mode,
-    classify_image_treatment, detect_surface_hint, ensure_text_contrast, is_saturated_cta_color,
-    parse_css_color,
+    classify_image_treatment, contrast_ratio, detect_surface_hint, ensure_text_contrast,
+    is_saturated_cta_color, parse_css_color,
 };
 use crate::sanitize::{
     DomNode, DomNodeKind, DomTree, NodeId, PhishingAlert, SanitizedHtml, ShieldReport,
@@ -354,6 +354,29 @@ pub struct NativeEmailDoc {
     pub view_in_browser_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct AncestorElem {
+    tag: String,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+impl AncestorElem {
+    fn from_node(node: &DomNode) -> Option<Self> {
+        let tag = node.tag_name()?.to_ascii_lowercase();
+        let id = node
+            .attr("id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let classes = node
+            .attr("class")
+            .map(|c| c.split_whitespace().map(str::to_ascii_lowercase).collect())
+            .unwrap_or_default();
+        Some(Self { tag, id, classes })
+    }
+}
+
 #[derive(Clone)]
 struct CompileContext<'a> {
     dom: &'a DomTree,
@@ -364,8 +387,10 @@ struct CompileContext<'a> {
     surface_mode: SurfaceMode,
     parent_bg: Srgb,
     inherited_text: TextStyle,
+    inherited_align: HorizontalAlign,
     quote_depth: u8,
     active_link: Option<(String, Option<PhishingAlert>)>,
+    ancestors: Vec<AncestorElem>,
 }
 
 impl<'a> CompileContext<'a> {
@@ -388,6 +413,18 @@ impl<'a> CompileContext<'a> {
             SurfaceMode::Light => Srgb::rgb(24, 24, 27),
             SurfaceMode::Dark => self.options.dark_theme.primary_text,
         }
+    }
+
+    fn push_ancestor(&mut self, node: &DomNode) {
+        if let Some(anc) = AncestorElem::from_node(node) {
+            self.ancestors.push(anc);
+        }
+    }
+
+    fn with_ancestor(&self, node: &DomNode) -> Self {
+        let mut next = self.clone();
+        next.push_ancestor(node);
+        next
     }
 }
 
@@ -434,7 +471,26 @@ pub fn compile_sanitized_html_to_nsh_tree(
         SurfaceMode::Dark => options.dark_theme.primary_text,
     };
 
-    let ctx = CompileContext {
+    let body_id = find_body_node(&sanitized.dom).unwrap_or_else(|| sanitized.dom.root());
+    let mut pre_body_ancestors = Vec::new();
+    let mut cur_parent = sanitized.dom.get(body_id).and_then(|n| n.parent);
+    let mut guard = 0usize;
+    while let Some(pid) = cur_parent {
+        guard += 1;
+        if guard > MAX_COMPILE_DEPTH {
+            break;
+        }
+        let Some(pnode) = sanitized.dom.get(pid) else {
+            break;
+        };
+        if let Some(anc) = AncestorElem::from_node(pnode) {
+            pre_body_ancestors.push(anc);
+        }
+        cur_parent = pnode.parent;
+    }
+    pre_body_ancestors.reverse();
+
+    let mut ctx = CompileContext {
         dom: &sanitized.dom,
         rules: &sanitized.styles,
         shield: &sanitized.shield,
@@ -446,12 +502,25 @@ pub fn compile_sanitized_html_to_nsh_tree(
             color: Some(root_fg),
             ..TextStyle::default()
         },
+        inherited_align: HorizontalAlign::Start,
         quote_depth: 0,
         active_link: None,
+        ancestors: pre_body_ancestors,
     };
 
-    let body_id = find_body_node(&sanitized.dom).unwrap_or_else(|| sanitized.dom.root());
-    let mut nodes = compile_children(&ctx, body_id, 0);
+    let mut body_align = HorizontalAlign::Start;
+    if let Some(body_node) = sanitized.dom.get(body_id)
+        && let Some(body_tag) = body_node.tag_name()
+    {
+        let body_css = resolved_css_props(&ctx, body_node);
+        body_align =
+            resolve_horizontal_align_with_inherited(body_node, &body_css, HorizontalAlign::Start);
+        ctx.inherited_align = body_align;
+        apply_inline_text_style(&mut ctx, body_tag, body_node, &body_css);
+        ctx.push_ancestor(body_node);
+    }
+
+    let mut nodes = compile_children(&ctx, body_id, 0, body_align);
     let view_in_browser_url = extract_and_strip_view_in_browser(&mut nodes);
 
     NativeEmailDoc {
@@ -795,7 +864,17 @@ fn find_tag_bfs(dom: &DomTree, start: NodeId, target: &str) -> Option<NodeId> {
     None
 }
 
-fn compile_children(ctx: &CompileContext<'_>, parent: NodeId, depth: usize) -> Vec<NshEmailNode> {
+struct InlineFlowItem {
+    node: NshEmailNode,
+    unwrapped_icon: Option<NshEmailNode>,
+}
+
+fn compile_children(
+    ctx: &CompileContext<'_>,
+    parent: NodeId,
+    depth: usize,
+    parent_align: HorizontalAlign,
+) -> Vec<NshEmailNode> {
     if depth >= MAX_COMPILE_DEPTH {
         return Vec::new();
     }
@@ -805,6 +884,7 @@ fn compile_children(ctx: &CompileContext<'_>, parent: NodeId, depth: usize) -> V
 
     let mut out = Vec::new();
     let mut pending_runs: Vec<RichTextRun> = Vec::new();
+    let mut pending_inline_flow: Vec<InlineFlowItem> = Vec::new();
 
     for &child_id in &node.children {
         let Some(child) = ctx.dom.get(child_id) else {
@@ -814,9 +894,9 @@ fn compile_children(ctx: &CompileContext<'_>, parent: NodeId, depth: usize) -> V
             DomNodeKind::Text(raw) => {
                 let text = collapse_inline_text(raw);
                 if !text.is_empty() {
-                    let mut style = ctx.inherited_text.clone();
+                    flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
+                    let style = ctx.inherited_text.clone();
                     if let Some((href, alert)) = &ctx.active_link {
-                        style.underline = true;
                         pending_runs.push(RichTextRun {
                             text,
                             style,
@@ -838,47 +918,261 @@ fn compile_children(ctx: &CompileContext<'_>, parent: NodeId, depth: usize) -> V
                     continue;
                 }
                 if is_inline_element(tag) {
-                    // Special case: CTA button link or standalone image becomes a block-level or explicit node.
+                    // Special case: CTA button link or standalone image becomes a block-level or
+                    // inline-flowing icon node.
                     if tag == "img" {
-                        flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
-                        if let Some(img_node) = compile_image_node(ctx, child_id) {
-                            out.push(img_node);
+                        flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+                        let img_css = resolved_css_props(ctx, child);
+                        if let Some(img_node) = compile_image_node(ctx, child_id, &img_css) {
+                            if is_inline_flowing_image(&img_css, None, &img_node) {
+                                pending_inline_flow.push(InlineFlowItem {
+                                    node: img_node,
+                                    unwrapped_icon: None,
+                                });
+                            } else {
+                                flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
+                                out.push(img_node);
+                            }
                         }
                         continue;
                     }
                     if tag == "a" {
                         if let Some(cta) = try_compile_cta_button(ctx, child_id) {
-                            flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
+                            flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+                            flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
                             out.push(cta);
                             continue;
                         }
                         if contains_only_image(ctx.dom, child_id) {
-                            flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
+                            flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+                            let a_css = resolved_css_props(ctx, child);
+                            if a_css
+                                .get("display")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+                            {
+                                continue;
+                            }
                             let href = child.attr("href").map(ToString::to_string);
                             let alert = phishing_alert_for_node(ctx, child);
-                            let mut sub_ctx = ctx.clone();
+                            let mut sub_ctx = ctx.with_ancestor(child);
                             sub_ctx.active_link = href.map(|h| (h, alert));
-                            out.extend(compile_children(&sub_ctx, child_id, depth + 1));
+                            for &gc_id in &child.children {
+                                let Some(gc) = ctx.dom.get(gc_id) else {
+                                    continue;
+                                };
+                                if gc.tag_name() == Some("img") {
+                                    let img_css = resolved_css_props(&sub_ctx, gc);
+                                    if let Some(img_node) =
+                                        compile_image_node(&sub_ctx, gc_id, &img_css)
+                                    {
+                                        if is_inline_flowing_image(
+                                            &img_css,
+                                            Some(&a_css),
+                                            &img_node,
+                                        ) {
+                                            pending_inline_flow.push(InlineFlowItem {
+                                                node: img_node,
+                                                unwrapped_icon: None,
+                                            });
+                                        } else {
+                                            flush_inline_flow(
+                                                &mut pending_inline_flow,
+                                                parent_align,
+                                                &mut out,
+                                            );
+                                            out.push(img_node);
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
                     }
-                    collect_inline_runs(ctx, child_id, depth + 1, &mut pending_runs);
+                    if pending_inline_flow.is_empty() {
+                        collect_inline_runs(ctx, child_id, depth + 1, &mut pending_runs);
+                    } else {
+                        let mut tmp_runs = Vec::new();
+                        collect_inline_runs(ctx, child_id, depth + 1, &mut tmp_runs);
+                        if tmp_runs.iter().any(|r| !r.text.trim().is_empty()) {
+                            flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
+                            pending_runs.extend(tmp_runs);
+                        }
+                    }
                 } else {
-                    flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
-                    if let Some(block_node) = compile_block_element(ctx, child_id, depth + 1) {
-                        out.push(block_node);
+                    flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+                    let child_css = resolved_css_props(ctx, child);
+                    if let Some(block_node) =
+                        compile_block_element(ctx, child_id, &child_css, depth + 1)
+                    {
+                        let unwrapped_icon =
+                            extract_single_cell_unstyled_blob_image(&block_node).cloned();
+                        let is_small_icon_table = tag == "table"
+                            && unwrapped_icon
+                                .as_ref()
+                                .is_some_and(is_small_icon_blob_image);
+                        let flows_inline =
+                            is_inline_flowing_block(tag, child, &child_css) || is_small_icon_table;
+                        if flows_inline {
+                            pending_inline_flow.push(InlineFlowItem {
+                                node: block_node,
+                                unwrapped_icon,
+                            });
+                        } else {
+                            flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
+                            out.push(block_node);
+                        }
                     }
                 }
             }
             DomNodeKind::Document | DomNodeKind::DocumentFragment => {
-                flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
-                out.extend(compile_children(ctx, child_id, depth + 1));
+                flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+                flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
+                out.extend(compile_children(ctx, child_id, depth + 1, parent_align));
             }
         }
     }
 
-    flush_pending_runs(&mut pending_runs, HorizontalAlign::Start, &mut out);
+    flush_pending_runs(&mut pending_runs, parent_align, &mut out);
+    flush_inline_flow(&mut pending_inline_flow, parent_align, &mut out);
     out
+}
+
+fn flush_inline_flow(
+    items: &mut Vec<InlineFlowItem>,
+    align: HorizontalAlign,
+    out: &mut Vec<NshEmailNode>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let taken = std::mem::take(items);
+    if taken.len() == 1 {
+        if let Some(single) = taken.into_iter().next() {
+            out.push(single.node);
+        }
+        return;
+    }
+    let children: Vec<NshEmailNode> = taken
+        .into_iter()
+        .map(|item| item.unwrapped_icon.unwrap_or(item.node))
+        .collect();
+    out.push(NshEmailNode::Flex {
+        direction: FlexDirection::Row,
+        style: BoxStyle {
+            align,
+            gap: 12.0,
+            ..BoxStyle::default()
+        },
+        children,
+    });
+}
+
+fn is_inline_flowing_image(
+    img_css: &HashMap<String, String>,
+    link_css: Option<&HashMap<String, String>>,
+    node: &NshEmailNode,
+) -> bool {
+    let is_block = |css: &HashMap<String, String>| {
+        css.get("display")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("block"))
+    };
+    if is_block(img_css) || link_css.is_some_and(is_block) {
+        return false;
+    }
+    match node {
+        NshEmailNode::BlobImage {
+            width_px,
+            height_px,
+            ..
+        } => width_px.is_none_or(|w| w <= 180) && height_px.is_none_or(|h| h <= 120),
+        _ => false,
+    }
+}
+
+fn is_small_icon_blob_image(node: &NshEmailNode) -> bool {
+    match node {
+        NshEmailNode::BlobImage {
+            width_px,
+            height_px,
+            ..
+        } => match (*width_px, *height_px) {
+            (Some(w), Some(h)) => w <= 64 && h <= 64,
+            (Some(w), None) => w <= 64,
+            (None, Some(h)) => h <= 64,
+            (None, None) => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_full_width_container(node: &DomNode, css: &HashMap<String, String>) -> bool {
+    if let Some(w_attr) = node.attr("width") {
+        let wt = w_attr.trim();
+        if wt == "100%" || parse_css_px_dimension(wt).is_some_and(|px| px > 320) {
+            return true;
+        }
+    }
+    if let Some(w_css) = css.get("width") {
+        let wt = w_css.trim();
+        if wt == "100%" || parse_css_px_dimension(wt).is_some_and(|px| px > 320) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_inline_flowing_block(tag: &str, node: &DomNode, css: &HashMap<String, String>) -> bool {
+    if let Some(disp) = css.get("display") {
+        let d = disp.trim().to_ascii_lowercase();
+        if matches!(
+            d.as_str(),
+            "inline" | "inline-block" | "inline-table" | "inline-flex"
+        ) {
+            return true;
+        }
+    }
+    if let Some(fl) = css.get("float") {
+        let f = fl.trim().to_ascii_lowercase();
+        if matches!(f.as_str(), "left" | "right") && !is_full_width_container(node, css) {
+            return true;
+        }
+    }
+    if tag == "table"
+        && let Some(align) = node.attr("align")
+    {
+        let a = align.trim().to_ascii_lowercase();
+        if matches!(a.as_str(), "left" | "right") && !is_full_width_container(node, css) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_single_cell_unstyled_blob_image(node: &NshEmailNode) -> Option<&NshEmailNode> {
+    match node {
+        NshEmailNode::BlobImage { .. } => Some(node),
+        NshEmailNode::Flex {
+            style, children, ..
+        } if children.len() == 1 && style.background.is_none() && style.border_width_px == 0.0 => {
+            extract_single_cell_unstyled_blob_image(&children[0])
+        }
+        NshEmailNode::Grid {
+            columns: 1,
+            rows: 1,
+            style,
+            cells,
+            ..
+        } if cells.len() == 1
+            && style.background.is_none()
+            && style.border_width_px == 0.0
+            && cells[0].style.background.is_none()
+            && cells[0].style.border_width_px == 0.0
+            && cells[0].children.len() == 1 =>
+        {
+            extract_single_cell_unstyled_blob_image(&cells[0].children[0])
+        }
+        _ => None,
+    }
 }
 
 fn flush_pending_runs(
@@ -889,7 +1183,8 @@ fn flush_pending_runs(
     if runs.is_empty() {
         return;
     }
-    let taken = std::mem::take(runs);
+    let mut taken = std::mem::take(runs);
+    normalize_rich_text_runs(&mut taken, false);
     let has_content = taken.iter().any(|r| !r.text.trim().is_empty());
     if !has_content {
         return;
@@ -910,6 +1205,60 @@ fn flush_pending_runs(
         align,
         runs: taken,
     });
+}
+
+fn normalize_rich_text_runs(runs: &mut Vec<RichTextRun>, preserve_whitespace: bool) {
+    if preserve_whitespace {
+        return;
+    }
+    let mut at_line_start = true;
+    let mut prev_ended_with_space = false;
+
+    for run in runs.iter_mut() {
+        if run.text == "\n" {
+            at_line_start = true;
+            prev_ended_with_space = false;
+            continue;
+        }
+        if at_line_start || prev_ended_with_space {
+            let trimmed = run.text.trim_start_matches([' ', '\t']);
+            if trimmed.len() != run.text.len() {
+                run.text = trimmed.to_string();
+            }
+        }
+        if run.text.contains('\n') {
+            let mut cleaned = String::with_capacity(run.text.len());
+            for (idx, seg) in run.text.split('\n').enumerate() {
+                if idx > 0 {
+                    let trimmed_prev_len = cleaned.trim_end_matches([' ', '\t']).len();
+                    cleaned.truncate(trimmed_prev_len);
+                    cleaned.push('\n');
+                    cleaned.push_str(seg.trim_start_matches([' ', '\t']));
+                } else {
+                    cleaned.push_str(seg);
+                }
+            }
+            run.text = cleaned;
+        }
+        if !run.text.is_empty() {
+            at_line_start = run.text.ends_with('\n');
+            prev_ended_with_space = !at_line_start && run.text.ends_with([' ', '\t']);
+        }
+    }
+
+    runs.retain(|r| !r.text.is_empty());
+
+    let len = runs.len();
+    for idx in 0..len {
+        let before_newline_or_end = idx + 1 == len || runs[idx + 1].text.starts_with('\n');
+        if before_newline_or_end && runs[idx].text != "\n" {
+            let trimmed_len = runs[idx].text.trim_end_matches([' ', '\t']).len();
+            if trimmed_len != runs[idx].text.len() {
+                runs[idx].text.truncate(trimmed_len);
+            }
+        }
+    }
+    runs.retain(|r| !r.text.is_empty());
 }
 
 fn is_inline_element(tag: &str) -> bool {
@@ -973,9 +1322,8 @@ fn collect_inline_runs(
         DomNodeKind::Text(raw) => {
             let text = collapse_inline_text(raw);
             if !text.is_empty() {
-                let mut style = ctx.inherited_text.clone();
+                let style = ctx.inherited_text.clone();
                 if let Some((href, alert)) = &ctx.active_link {
-                    style.underline = true;
                     out.push(RichTextRun {
                         text,
                         style,
@@ -1010,20 +1358,18 @@ fn collect_inline_runs(
                 return;
             }
 
-            let mut next_ctx = ctx.clone();
-            apply_inline_text_style(&mut next_ctx, tag, node, &css);
-
-            if tag == "a"
-                && let Some(href) = node.attr("href")
-            {
+            let mut next_ctx = ctx.with_ancestor(node);
+            let is_link = tag == "a" && node.attr("href").is_some();
+            if is_link && let Some(href) = node.attr("href") {
                 let alert = phishing_alert_for_node(ctx, node);
                 next_ctx.active_link = Some((href.to_string(), alert));
                 next_ctx.inherited_text.underline = true;
-                if !css.contains_key("color") && node.attr("color").is_none() {
-                    let raw_link = Srgb::rgb(37, 99, 235);
-                    next_ctx.inherited_text.color =
-                        Some(next_ctx.resolve_color(raw_link, ColorRole::Text, next_ctx.parent_bg));
-                }
+            }
+
+            apply_inline_text_style(&mut next_ctx, tag, node, &css);
+
+            if is_link && !css.contains_key("color") && node.attr("color").is_none() {
+                next_ctx.inherited_text.color = None;
             }
 
             for &child in &node.children {
@@ -1041,6 +1387,7 @@ fn collect_inline_runs(
 fn compile_block_element(
     ctx: &CompileContext<'_>,
     id: NodeId,
+    css: &HashMap<String, String>,
     depth: usize,
 ) -> Option<NshEmailNode> {
     if depth >= MAX_COMPILE_DEPTH {
@@ -1051,7 +1398,6 @@ fn compile_block_element(
         return None;
     };
 
-    let css = resolved_css_props(ctx, node);
     if css
         .get("display")
         .is_some_and(|v| v.eq_ignore_ascii_case("none"))
@@ -1072,10 +1418,10 @@ fn compile_block_element(
                 thickness_px: 1.0,
             })
         }
-        "table" => compile_table_to_grid(ctx, id, &css, depth),
+        "table" => compile_table_to_grid(ctx, id, css, depth),
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
-            let mut next_ctx = ctx.clone();
+            let mut next_ctx = ctx.with_ancestor(node);
             next_ctx.inherited_text.bold = true;
             next_ctx.inherited_text.font_size_pt = Some(match level {
                 1 => 24.0,
@@ -1085,15 +1431,17 @@ fn compile_block_element(
                 5 => 13.5,
                 _ => 12.5,
             });
-            apply_inline_text_style(&mut next_ctx, tag, node, &css);
+            let align = resolve_horizontal_align_with_inherited(node, css, ctx.inherited_align);
+            next_ctx.inherited_align = align;
+            apply_inline_text_style(&mut next_ctx, tag, node, css);
             let mut runs = Vec::new();
             for &c in &node.children {
                 collect_inline_runs(&next_ctx, c, depth + 1, &mut runs);
             }
+            normalize_rich_text_runs(&mut runs, false);
             if runs.is_empty() {
                 return None;
             }
-            let align = resolve_horizontal_align(node, &css);
             Some(NshEmailNode::RichText {
                 heading_level: Some(level),
                 align,
@@ -1101,41 +1449,46 @@ fn compile_block_element(
             })
         }
         "p" | "pre" => {
-            let mut next_ctx = ctx.clone();
+            let mut next_ctx = ctx.with_ancestor(node);
             if tag == "pre" {
                 next_ctx.inherited_text.monospace = true;
             }
-            apply_inline_text_style(&mut next_ctx, tag, node, &css);
+            let align = resolve_horizontal_align_with_inherited(node, css, ctx.inherited_align);
+            next_ctx.inherited_align = align;
+            apply_inline_text_style(&mut next_ctx, tag, node, css);
             let mut runs = Vec::new();
             for &c in &node.children {
                 collect_inline_runs(&next_ctx, c, depth + 1, &mut runs);
             }
+            normalize_rich_text_runs(&mut runs, tag == "pre");
             let has_text = runs.iter().any(|r| !r.text.trim().is_empty());
             if has_text {
                 return Some(NshEmailNode::RichText {
                     heading_level: None,
-                    align: resolve_horizontal_align(node, &css),
+                    align,
                     runs,
                 });
             }
             // Paragraph containing an image or nested block (common in email templates).
-            let children = compile_children(&next_ctx, id, depth + 1);
+            let children = compile_children(&next_ctx, id, depth + 1, align);
             if children.len() == 1 {
                 return children.into_iter().next();
             }
             if !children.is_empty() {
                 return Some(NshEmailNode::Flex {
                     direction: FlexDirection::Column,
-                    style: resolve_box_style(ctx, node, &css, ColorRole::Surface),
+                    style: resolve_box_style(ctx, node, css, ColorRole::Surface),
                     children,
                 });
             }
             None
         }
         "blockquote" => {
-            let mut next_ctx = ctx.clone();
+            let mut next_ctx = ctx.with_ancestor(node);
             next_ctx.quote_depth = next_ctx.quote_depth.saturating_add(1).min(8);
-            let children = compile_children(&next_ctx, id, depth + 1);
+            let align = resolve_horizontal_align_with_inherited(node, css, ctx.inherited_align);
+            next_ctx.inherited_align = align;
+            let children = compile_children(&next_ctx, id, depth + 1, align);
             if children.is_empty() {
                 return None;
             }
@@ -1146,10 +1499,22 @@ fn compile_block_element(
         }
         "ul" | "ol" => {
             let ordered = tag == "ol";
+            let list_ctx = ctx.with_ancestor(node);
             let mut items = Vec::new();
             for &c in &node.children {
-                if ctx.dom.get(c).and_then(DomNode::tag_name) == Some("li") {
-                    let item_nodes = compile_children(ctx, c, depth + 1);
+                if let Some(li_node) = ctx.dom.get(c)
+                    && li_node.tag_name() == Some("li")
+                {
+                    let li_css = resolved_css_props(&list_ctx, li_node);
+                    let mut li_ctx = list_ctx.with_ancestor(li_node);
+                    let li_align = resolve_horizontal_align_with_inherited(
+                        li_node,
+                        &li_css,
+                        list_ctx.inherited_align,
+                    );
+                    li_ctx.inherited_align = li_align;
+                    apply_inline_text_style(&mut li_ctx, "li", li_node, &li_css);
+                    let item_nodes = compile_children(&li_ctx, c, depth + 1, li_align);
                     if !item_nodes.is_empty() {
                         items.push(item_nodes);
                     }
@@ -1162,18 +1527,19 @@ fn compile_block_element(
         }
         _ => {
             // Generic container: <div>, <section>, <article>, <center>, <main>, <header>, <footer>, etc.
-            let box_style = resolve_box_style(ctx, node, &css, ColorRole::Surface);
-            let mut next_ctx = ctx.clone();
+            let box_style = resolve_box_style(ctx, node, css, ColorRole::Surface);
+            let mut next_ctx = ctx.with_ancestor(node);
+            next_ctx.inherited_align = box_style.align;
             if let Some(bg) = box_style.background
                 && bg.a >= 180
             {
                 next_ctx.parent_bg = bg;
             }
-            apply_inline_text_style(&mut next_ctx, tag, node, &css);
+            apply_inline_text_style(&mut next_ctx, tag, node, css);
             if let Some(tc) = box_style.text_color {
                 next_ctx.inherited_text.color = Some(tc);
             }
-            let children = compile_children(&next_ctx, id, depth + 1);
+            let children = compile_children(&next_ctx, id, depth + 1, box_style.align);
             if children.is_empty() {
                 return None;
             }
@@ -1183,7 +1549,7 @@ fn compile_block_element(
                 && box_style.padding == EdgeInsets::default()
                 && box_style.width_px.is_none()
                 && box_style.max_width_px.is_none()
-                && box_style.align == HorizontalAlign::Start;
+                && box_style.align == ctx.inherited_align;
             if is_unstyled && children.len() == 1 {
                 return children.into_iter().next();
             }
@@ -1232,21 +1598,10 @@ fn compile_table_to_grid(
         })
         .map_or(0.0, |v| v as f32);
 
-    let mut row_nodes: Vec<NodeId> = Vec::new();
+    let mut row_nodes: Vec<(Option<NodeId>, NodeId)> = Vec::new();
     collect_table_rows(ctx.dom, table_id, &mut row_nodes);
     if row_nodes.is_empty() {
         return None;
-    }
-
-    // Check single-cell colored CTA button table idiom:
-    // `<table><tr><td bgcolor="#2563eb"><a href="...">Confirm</a></td></tr></table>`
-    if row_nodes.len() == 1 {
-        let first_row_cells = collect_row_cells(ctx.dom, row_nodes[0]);
-        if first_row_cells.len() == 1
-            && let Some(cta) = try_compile_table_cell_cta(ctx, first_row_cells[0])
-        {
-            return Some(cta);
-        }
     }
 
     let table_bg = table_style
@@ -1254,31 +1609,79 @@ fn compile_table_to_grid(
         .filter(|c| c.a >= 180)
         .unwrap_or(ctx.parent_bg);
 
+    let mut table_ctx = ctx.with_ancestor(table_node);
+    // In HTML/CSS, `<table align="center">` centers the table box without centering cell text;
+    // only an explicit CSS `text-align` on `<table>` propagates into descendant cells.
+    if let Some(ta) = table_css
+        .get("text-align")
+        .and_then(|v| parse_horizontal_align_keyword(v))
+    {
+        table_ctx.inherited_align = ta;
+    }
+
+    // Check single-cell colored CTA button table idiom:
+    // `<table style="background-color:#FF0000; border-radius:4px"><tr><td><a ...>Watch</a></td></tr></table>`
+    // or `<table><tr><td bgcolor="#2563eb"><a href="...">Confirm</a></td></tr></table>`
+    if row_nodes.len() == 1 {
+        let (section_id, tr_id) = row_nodes[0];
+        let first_row_cells = collect_row_cells(ctx.dom, tr_id);
+        if first_row_cells.len() == 1 {
+            let mut cta_ctx = table_ctx.clone();
+            if let Some(sec_node) = section_id.and_then(|sid| ctx.dom.get(sid)) {
+                cta_ctx.push_ancestor(sec_node);
+            }
+            if let Some(tr_node) = ctx.dom.get(tr_id) {
+                cta_ctx.push_ancestor(tr_node);
+            }
+            if let Some(cta) =
+                try_compile_table_cell_cta(&cta_ctx, table_node, table_css, first_row_cells[0])
+            {
+                return Some(cta);
+            }
+        }
+    }
+
+    table_ctx.parent_bg = table_bg;
+    apply_inline_text_style(&mut table_ctx, "table", table_node, table_css);
+
     let total_declared_rows = row_nodes.len().min(usize::from(MAX_ROWSPAN)) as u16;
     let mut occupied: Vec<Vec<bool>> = Vec::new();
     let mut cells: Vec<GridCell> = Vec::new();
     let mut max_cols: u16 = 0;
     let mut max_rows: u16 = 0;
 
-    for (row_idx_usize, &tr_id) in row_nodes.iter().take(usize::from(MAX_ROWSPAN)).enumerate() {
+    for (row_idx_usize, &(section_id, tr_id)) in
+        row_nodes.iter().take(usize::from(MAX_ROWSPAN)).enumerate()
+    {
         let row_idx = row_idx_usize as u16;
         let cell_ids = collect_row_cells(ctx.dom, tr_id);
-        let tr_bg = ctx
-            .dom
-            .get(tr_id)
-            .and_then(|tr| {
-                let tr_css = resolved_css_props(ctx, tr);
-                extract_raw_background(tr, &tr_css)
-                    .map(|c| ctx.resolve_color(c, ColorRole::Surface, table_bg))
-            })
-            .unwrap_or(table_bg);
+
+        let mut sec_ctx = table_ctx.clone();
+        if let Some(sec_node) = section_id.and_then(|sid| ctx.dom.get(sid)) {
+            sec_ctx.push_ancestor(sec_node);
+        }
+
+        let (tr_bg, tr_ctx) = if let Some(tr_node) = ctx.dom.get(tr_id) {
+            let tr_css = resolved_css_props(&sec_ctx, tr_node);
+            let bg = extract_raw_background(tr_node, &tr_css)
+                .map(|c| sec_ctx.resolve_color(c, ColorRole::Surface, table_bg))
+                .unwrap_or(table_bg);
+            let mut next = sec_ctx.with_ancestor(tr_node);
+            next.parent_bg = bg;
+            next.inherited_align =
+                resolve_horizontal_align_with_inherited(tr_node, &tr_css, sec_ctx.inherited_align);
+            apply_inline_text_style(&mut next, "tr", tr_node, &tr_css);
+            (bg, next)
+        } else {
+            (table_bg, sec_ctx)
+        };
 
         let mut col_cursor: u16 = 0;
         for cell_id in cell_ids {
             let Some(cell_node) = ctx.dom.get(cell_id) else {
                 continue;
             };
-            let cell_css = resolved_css_props(ctx, cell_node);
+            let cell_css = resolved_css_props(&tr_ctx, cell_node);
 
             // Advance past columns already occupied by a `rowspan` from an earlier row.
             while is_slot_occupied(&occupied, row_idx, col_cursor) {
@@ -1307,12 +1710,14 @@ fn compile_table_to_grid(
             max_cols = max_cols.max(col_cursor.saturating_add(col_span));
             max_rows = max_rows.max(row_idx.saturating_add(row_span));
 
-            let mut cell_style = resolve_box_style(ctx, cell_node, &cell_css, ColorRole::Surface);
+            let mut cell_style =
+                resolve_box_style(&tr_ctx, cell_node, &cell_css, ColorRole::Surface);
             if cell_style.padding == EdgeInsets::default() && cell_padding_px > 0.0 {
                 cell_style.padding = EdgeInsets::all(cell_padding_px);
             }
 
-            let mut cell_ctx = ctx.clone();
+            let mut cell_ctx = tr_ctx.with_ancestor(cell_node);
+            cell_ctx.inherited_align = cell_style.align;
             cell_ctx.parent_bg = cell_style
                 .background
                 .filter(|c| c.a >= 180)
@@ -1341,7 +1746,7 @@ fn compile_table_to_grid(
                 }
             }
 
-            let children = compile_children(&cell_ctx, cell_id, depth + 1);
+            let children = compile_children(&cell_ctx, cell_id, depth + 1, cell_style.align);
             cells.push(GridCell {
                 col_start: col_cursor,
                 col_span,
@@ -1368,18 +1773,18 @@ fn compile_table_to_grid(
     })
 }
 
-fn collect_table_rows(dom: &DomTree, table_id: NodeId, out: &mut Vec<NodeId>) {
+fn collect_table_rows(dom: &DomTree, table_id: NodeId, out: &mut Vec<(Option<NodeId>, NodeId)>) {
     let Some(table) = dom.get(table_id) else {
         return;
     };
     for &c in &table.children {
         match dom.get(c).and_then(DomNode::tag_name) {
-            Some("tr") => out.push(c),
+            Some("tr") => out.push((None, c)),
             Some("thead" | "tbody" | "tfoot") => {
                 if let Some(section) = dom.get(c) {
                     for &sc in &section.children {
                         if dom.get(sc).and_then(DomNode::tag_name) == Some("tr") {
-                            out.push(sc);
+                            out.push((Some(c), sc));
                         }
                     }
                 }
@@ -1428,6 +1833,17 @@ fn mark_slots_occupied(
     }
 }
 
+fn resolve_cta_foreground(raw_fg: Srgb, bg: Srgb, min_contrast: f64) -> Srgb {
+    // Preserve explicit/white button foregrounds that meet WCAG AA large/bold UI contrast (>= 3.0),
+    // such as pure white on YouTube red (#FF0000), while still enforcing strict WCAG AA text
+    // contrast when the authored pairing is illegible (e.g. white on bright yellow).
+    if contrast_ratio(raw_fg.composite_over(bg), bg) >= 3.0 {
+        raw_fg
+    } else {
+        ensure_text_contrast(raw_fg, bg, min_contrast)
+    }
+}
+
 fn try_compile_cta_button(ctx: &CompileContext<'_>, a_id: NodeId) -> Option<NshEmailNode> {
     let node = ctx.dom.get(a_id)?;
     let href = node.attr("href")?;
@@ -1458,7 +1874,7 @@ fn try_compile_cta_button(ctx: &CompileContext<'_>, a_id: NodeId) -> Option<NshE
         .get("color")
         .and_then(|v| parse_css_color(v))
         .unwrap_or(Srgb::rgb(255, 255, 255));
-    let fg = ensure_text_contrast(raw_fg, bg, ctx.options.dark_theme.min_text_contrast);
+    let fg = resolve_cta_foreground(raw_fg, bg, ctx.options.dark_theme.min_text_contrast);
     let radius = css
         .get("border-radius")
         .and_then(|v| parse_css_px_dimension(v))
@@ -1474,13 +1890,13 @@ fn try_compile_cta_button(ctx: &CompileContext<'_>, a_id: NodeId) -> Option<NshE
     })
 }
 
-fn try_compile_table_cell_cta(ctx: &CompileContext<'_>, td_id: NodeId) -> Option<NshEmailNode> {
+fn try_compile_table_cell_cta(
+    ctx: &CompileContext<'_>,
+    table_node: &DomNode,
+    table_css: &HashMap<String, String>,
+    td_id: NodeId,
+) -> Option<NshEmailNode> {
     let td = ctx.dom.get(td_id)?;
-    let td_css = resolved_css_props(ctx, td);
-    let raw_bg = extract_raw_background(td, &td_css)?;
-    if !is_saturated_cta_color(raw_bg) {
-        return None;
-    }
 
     // Must contain exactly one significant child: an `<a>` tag.
     let mut link_id: Option<NodeId> = None;
@@ -1505,16 +1921,28 @@ fn try_compile_table_cell_cta(ctx: &CompileContext<'_>, td_id: NodeId) -> Option
         return None;
     }
 
-    let a_css = resolved_css_props(ctx, a_node);
+    let td_css = resolved_css_props(ctx, td);
+    let td_ctx = ctx.with_ancestor(td);
+    let a_css = resolved_css_props(&td_ctx, a_node);
+
+    let raw_bg = extract_raw_background(td, &td_css)
+        .or_else(|| extract_raw_background(table_node, table_css))
+        .or_else(|| extract_raw_background(a_node, &a_css))?;
+    if !is_saturated_cta_color(raw_bg) {
+        return None;
+    }
+
     let bg = ctx.resolve_color(raw_bg, ColorRole::AccentCta, ctx.parent_bg);
     let raw_fg = a_css
         .get("color")
         .or_else(|| td_css.get("color"))
+        .or_else(|| table_css.get("color"))
         .and_then(|v| parse_css_color(v))
         .unwrap_or(Srgb::rgb(255, 255, 255));
-    let fg = ensure_text_contrast(raw_fg, bg, ctx.options.dark_theme.min_text_contrast);
+    let fg = resolve_cta_foreground(raw_fg, bg, ctx.options.dark_theme.min_text_contrast);
     let radius = td_css
         .get("border-radius")
+        .or_else(|| table_css.get("border-radius"))
         .or_else(|| a_css.get("border-radius"))
         .and_then(|v| parse_css_px_dimension(v))
         .map_or(6.0, |v| v as f32);
@@ -1529,7 +1957,17 @@ fn try_compile_table_cell_cta(ctx: &CompileContext<'_>, td_id: NodeId) -> Option
     })
 }
 
-fn compile_image_node(ctx: &CompileContext<'_>, img_id: NodeId) -> Option<NshEmailNode> {
+fn compile_image_node(
+    ctx: &CompileContext<'_>,
+    img_id: NodeId,
+    css: &HashMap<String, String>,
+) -> Option<NshEmailNode> {
+    if css
+        .get("display")
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+    {
+        return None;
+    }
     let node = ctx.dom.get(img_id)?;
     let src = node.attr("src")?;
     let image_id = node
@@ -1537,7 +1975,6 @@ fn compile_image_node(ctx: &CompileContext<'_>, img_id: NodeId) -> Option<NshEma
         .unwrap_or("img-0")
         .to_string();
     let alt = node.attr("alt").unwrap_or("").to_string();
-    let css = resolved_css_props(ctx, node);
 
     let width_px = css
         .get("width")
@@ -1623,72 +2060,342 @@ fn phishing_alert_for_node(ctx: &CompileContext<'_>, node: &DomNode) -> Option<P
     ctx.shield.phishing_alerts.get(idx).cloned()
 }
 
-/// Resolves matched `<style>` rules (lowest precedence) overlaid with inline `style="..."`
-/// declarations (highest precedence) for `node`.
+/// Maximum number of compound selector segments allowed in a single CSS selector.
+const MAX_SELECTOR_COMPOUNDS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Debug, Clone)]
+struct CompoundSelector {
+    tag: Option<String>,
+    ids: Vec<String>,
+    classes: Vec<String>,
+    pseudo_count: u16,
+}
+
+impl CompoundSelector {
+    fn matches(&self, elem: &AncestorElem) -> bool {
+        if let Some(ref tag) = self.tag
+            && elem.tag != *tag
+        {
+            return false;
+        }
+        for id in &self.ids {
+            if elem.id.as_deref() != Some(id.as_str()) {
+                return false;
+            }
+        }
+        for cls in &self.classes {
+            if !elem.classes.iter().any(|c| c == cls) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn is_valid_css_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn parse_compound_selector(raw: &str) -> Option<CompoundSelector> {
+    let part = raw.trim().to_ascii_lowercase();
+    if part.is_empty()
+        || part.contains("::")
+        || part.contains([
+            '[', ']', '(', ')', ',', '+', '~', '"', '\'', '\\', ';', '{', '}',
+        ])
+    {
+        return None;
+    }
+
+    let (base, pseudo_count) = if let Some((b, rest)) = part.split_once(':') {
+        let mut count = 0u16;
+        for pseudo in rest.split(':') {
+            if pseudo == "link" || pseudo == "any-link" {
+                count = count.saturating_add(1);
+            } else {
+                // Ignore interactive, stateful, structural, or pseudo-element selectors
+                // (`:hover`, `:visited`, `:active`, `:focus`, `:before`, `:after`, etc.).
+                return None;
+            }
+        }
+        (b, count)
+    } else {
+        (part.as_str(), 0)
+    };
+
+    if base.is_empty() {
+        return (pseudo_count > 0).then_some(CompoundSelector {
+            tag: None,
+            ids: Vec::new(),
+            classes: Vec::new(),
+            pseudo_count,
+        });
+    }
+
+    let mut tag: Option<String> = None;
+    let mut ids = Vec::new();
+    let mut classes = Vec::new();
+    let bytes = base.as_bytes();
+    let mut i = 0usize;
+
+    // Optional leading tag or universal `*` selector.
+    if bytes[0] != b'#' && bytes[0] != b'.' {
+        while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+            i += 1;
+        }
+        let head = &base[..i];
+        if head != "*" {
+            if !is_valid_css_ident(head) {
+                return None;
+            }
+            tag = Some(head.to_string());
+        }
+    }
+
+    while i < bytes.len() {
+        let prefix = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+            i += 1;
+        }
+        let ident = &base[start..i];
+        if !is_valid_css_ident(ident) {
+            return None;
+        }
+        match prefix {
+            b'#' => ids.push(ident.to_string()),
+            b'.' => classes.push(ident.to_string()),
+            _ => return None,
+        }
+    }
+
+    Some(CompoundSelector {
+        tag,
+        ids,
+        classes,
+        pseudo_count,
+    })
+}
+
+fn parse_complex_selector(selector: &str) -> Option<(Vec<CompoundSelector>, Vec<Combinator>)> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() || trimmed.contains(['+', '~', '[', ']']) {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut compounds = Vec::new();
+    let mut combinators = Vec::new();
+
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let compound = parse_compound_selector(&trimmed[start..i])?;
+        compounds.push(compound);
+        if compounds.len() > MAX_SELECTOR_COMPOUNDS {
+            return None;
+        }
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'>' {
+            i += 1;
+            combinators.push(Combinator::Child);
+        } else {
+            combinators.push(Combinator::Descendant);
+        }
+    }
+
+    Some((compounds, combinators))
+}
+
+fn match_ancestors_rtl(
+    compounds: &[CompoundSelector],
+    combinators: &[Combinator],
+    comp_idx: usize,
+    remaining_ancestors: &[AncestorElem],
+) -> bool {
+    let combinator = combinators[comp_idx];
+    let needed = &compounds[comp_idx];
+    match combinator {
+        Combinator::Child => {
+            let Some((parent, rest)) = remaining_ancestors.split_last() else {
+                return false;
+            };
+            if !needed.matches(parent) {
+                return false;
+            }
+            if comp_idx == 0 {
+                true
+            } else {
+                match_ancestors_rtl(compounds, combinators, comp_idx - 1, rest)
+            }
+        }
+        Combinator::Descendant => {
+            let has_left_child_comb = combinators[..comp_idx].contains(&Combinator::Child);
+            for idx in (0..remaining_ancestors.len()).rev() {
+                if needed.matches(&remaining_ancestors[idx]) {
+                    if comp_idx == 0 {
+                        return true;
+                    }
+                    if match_ancestors_rtl(
+                        compounds,
+                        combinators,
+                        comp_idx - 1,
+                        &remaining_ancestors[..idx],
+                    ) {
+                        return true;
+                    }
+                    // When all remaining combinators to the left are descendant combinators,
+                    // any shallower match gives a strict subset of ancestors and cannot succeed.
+                    if !has_left_child_comb {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Matches a CSS selector (compound, descendant `A B`, direct child `A > B`) right-to-left and
+/// returns its CSS specificity `(id_count, class_count, tag_count)` when matched.
+fn match_css_selector(
+    selector: &str,
+    target: &AncestorElem,
+    ancestors: &[AncestorElem],
+) -> Option<(u16, u16, u16)> {
+    let (compounds, combinators) = parse_complex_selector(selector)?;
+    let last = compounds.last()?;
+    if !last.matches(target) {
+        return None;
+    }
+    if compounds.len() > 1
+        && !match_ancestors_rtl(&compounds, &combinators, compounds.len() - 2, ancestors)
+    {
+        return None;
+    }
+    let mut id_count = 0u16;
+    let mut class_count = 0u16;
+    let mut tag_count = 0u16;
+    for comp in &compounds {
+        id_count = id_count.saturating_add(comp.ids.len().min(usize::from(u16::MAX)) as u16);
+        class_count = class_count
+            .saturating_add(comp.classes.len().min(usize::from(u16::MAX)) as u16)
+            .saturating_add(comp.pseudo_count);
+        if comp.tag.is_some() {
+            tag_count = tag_count.saturating_add(1);
+        }
+    }
+    Some((id_count, class_count, tag_count))
+}
+
+fn strip_css_important(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if let Some(bang_idx) = trimmed.rfind('!')
+        && trimmed[bang_idx + 1..]
+            .trim()
+            .eq_ignore_ascii_case("important")
+    {
+        return (trimmed[..bang_idx].trim_end(), true);
+    }
+    (trimmed, false)
+}
+
+/// Resolves matched `<style>` rules ordered by CSS specificity `(id, class, tag, rule_order)`
+/// overlaid with inline `style="..."` declarations (respecting `!important` precedence).
 fn resolved_css_props(ctx: &CompileContext<'_>, node: &DomNode) -> HashMap<String, String> {
     let mut props = HashMap::new();
-    let Some(tag) = node.tag_name() else {
+    let Some(target) = AncestorElem::from_node(node) else {
         return props;
     };
-    let elem_id = node.attr("id").map(str::to_ascii_lowercase);
-    let elem_classes: Vec<String> = node
-        .attr("class")
-        .map(|c| c.split_whitespace().map(str::to_ascii_lowercase).collect())
-        .unwrap_or_default();
 
-    for rule in ctx.rules {
+    let mut matched_rules: Vec<((u16, u16, u16, usize), &CssStyleRule)> = Vec::new();
+    for (rule_order, rule) in ctx.rules.iter().enumerate() {
         if rule.media_condition.is_some() {
             continue;
         }
-        let matches_rule = rule
-            .selectors
-            .iter()
-            .any(|sel| selector_matches_simple(sel, tag, elem_id.as_deref(), &elem_classes));
-        if matches_rule {
-            for (k, v) in &rule.declarations {
-                props.insert(k.clone(), v.clone());
+        let mut best_spec: Option<(u16, u16, u16)> = None;
+        for sel in &rule.selectors {
+            if let Some(spec) = match_css_selector(sel, &target, &ctx.ancestors) {
+                best_spec = Some(match best_spec {
+                    Some(prev) => prev.max(spec),
+                    None => spec,
+                });
+            }
+        }
+        if let Some((ids, classes, tags)) = best_spec {
+            matched_rules.push(((ids, classes, tags, rule_order), rule));
+        }
+    }
+    matched_rules.sort_by_key(|(spec, _)| *spec);
+
+    let mut important_style_decls: Vec<(String, String)> = Vec::new();
+    for (_, rule) in &matched_rules {
+        for (k, v) in &rule.declarations {
+            let (clean_val, is_important) = strip_css_important(v);
+            if clean_val.is_empty() {
+                continue;
+            }
+            if is_important {
+                important_style_decls.push((k.clone(), clean_val.to_string()));
+            } else {
+                props.insert(k.clone(), clean_val.to_string());
             }
         }
     }
 
+    let mut important_inline_decls: Vec<(String, String)> = Vec::new();
     if let Some(style_attr) = node.attr("style") {
         for decl in style_attr.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
                 let prop = k.trim().to_ascii_lowercase();
-                let val = v.trim().trim_end_matches("!important").trim().to_string();
-                if !prop.is_empty() && !val.is_empty() {
-                    props.insert(prop, val);
+                let (clean_val, is_important) = strip_css_important(v);
+                if !prop.is_empty() && !clean_val.is_empty() {
+                    if is_important {
+                        important_inline_decls.push((prop, clean_val.to_string()));
+                    } else {
+                        props.insert(prop, clean_val.to_string());
+                    }
                 }
             }
         }
     }
 
-    props
-}
+    for (k, v) in important_style_decls {
+        props.insert(k, v);
+    }
+    for (k, v) in important_inline_decls {
+        props.insert(k, v);
+    }
 
-fn selector_matches_simple(
-    selector: &str,
-    tag: &str,
-    elem_id: Option<&str>,
-    elem_classes: &[String],
-) -> bool {
-    let sel = selector.trim().to_ascii_lowercase();
-    if sel.is_empty() || sel.contains([' ', '>', '+', '~', ':', '[']) {
-        return false;
-    }
-    if sel == "*" {
-        return true;
-    }
-    if let Some(id) = sel.strip_prefix('#') {
-        return elem_id == Some(id);
-    }
-    if let Some(cls) = sel.strip_prefix('.') {
-        return elem_classes.iter().any(|c| c == cls);
-    }
-    if let Some((t, cls)) = sel.split_once('.') {
-        return t == tag && elem_classes.iter().any(|c| c == cls);
-    }
-    sel == tag
+    props
 }
 
 fn extract_raw_background(node: &DomNode, css: &HashMap<String, String>) -> Option<Srgb> {
@@ -1740,7 +2447,11 @@ fn resolve_box_style(
         .and_then(|v| parse_css_px_dimension(v))
         .map(|v| v as f32);
 
-    let align = resolve_horizontal_align(node, css);
+    let align = if node.tag_name() == Some("table") {
+        resolve_explicit_horizontal_align(node, css).unwrap_or(HorizontalAlign::Start)
+    } else {
+        resolve_horizontal_align_with_inherited(node, css, ctx.inherited_align)
+    };
     let vertical_align = resolve_vertical_align(node, css);
 
     let (border_width_px, border_color) = resolve_border(ctx, node, css, effective_bg);
@@ -1865,22 +2576,69 @@ fn parse_edge_insets(css: &HashMap<String, String>, prefix: &str) -> EdgeInsets 
     insets
 }
 
-fn resolve_horizontal_align(node: &DomNode, css: &HashMap<String, String>) -> HorizontalAlign {
-    if node.tag_name() == Some("center") {
-        return HorizontalAlign::Center;
+fn parse_horizontal_align_keyword(raw: &str) -> Option<HorizontalAlign> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "center" => Some(HorizontalAlign::Center),
+        "right" | "end" => Some(HorizontalAlign::End),
+        "left" | "start" => Some(HorizontalAlign::Start),
+        _ => None,
     }
-    let val = css
-        .get("text-align")
+}
+
+fn resolve_explicit_horizontal_align(
+    node: &DomNode,
+    css: &HashMap<String, String>,
+) -> Option<HorizontalAlign> {
+    if node.tag_name() == Some("center") {
+        return Some(HorizontalAlign::Center);
+    }
+    css.get("text-align")
         .map(String::as_str)
         .or_else(|| node.attr("align"))
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match val.as_str() {
-        "center" => HorizontalAlign::Center,
-        "right" | "end" => HorizontalAlign::End,
-        _ => HorizontalAlign::Start,
+        .and_then(parse_horizontal_align_keyword)
+}
+
+fn resolve_horizontal_align_with_inherited(
+    node: &DomNode,
+    css: &HashMap<String, String>,
+    inherited: HorizontalAlign,
+) -> HorizontalAlign {
+    resolve_explicit_horizontal_align(node, css).unwrap_or(inherited)
+}
+
+fn parse_css_font_size_pt(raw: &str, parent_pt: f32) -> Option<f32> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
     }
+    let val = match trimmed.as_str() {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 12.0,
+        "medium" => 14.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        _ => {
+            if let Some(num) = trimmed.strip_suffix("px") {
+                num.trim().parse::<f32>().ok()?
+            } else if let Some(num) = trimmed.strip_suffix("pt") {
+                num.trim().parse::<f32>().ok()? * (4.0 / 3.0)
+            } else if let Some(num) = trimmed.strip_suffix("rem") {
+                num.trim().parse::<f32>().ok()? * 16.0
+            } else if let Some(num) = trimmed.strip_suffix("em") {
+                num.trim().parse::<f32>().ok()? * parent_pt
+            } else if let Some(num) = trimmed.strip_suffix('%') {
+                (num.trim().parse::<f32>().ok()? / 100.0) * parent_pt
+            } else {
+                trimmed.parse::<f32>().ok()?
+            }
+        }
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    Some(val.clamp(9.0, 48.0))
 }
 
 fn resolve_vertical_align(node: &DomNode, css: &HashMap<String, String>) -> VerticalAlign {
@@ -1904,12 +2662,15 @@ fn apply_inline_text_style(
     node: &DomNode,
     css: &HashMap<String, String>,
 ) {
+    let parent_size = ctx.inherited_text.font_size_pt.unwrap_or(14.0);
     match tag {
         "strong" | "b" => ctx.inherited_text.bold = true,
         "em" | "i" => ctx.inherited_text.italic = true,
         "u" => ctx.inherited_text.underline = true,
         "s" | "del" | "strike" => ctx.inherited_text.strikethrough = true,
         "code" | "pre" | "tt" | "kbd" => ctx.inherited_text.monospace = true,
+        "small" => ctx.inherited_text.font_size_pt = Some((parent_size * 0.85).clamp(9.0, 48.0)),
+        "big" => ctx.inherited_text.font_size_pt = Some((parent_size * 1.15).clamp(9.0, 48.0)),
         _ => {}
     }
 
@@ -1917,25 +2678,37 @@ fn apply_inline_text_style(
         let w = weight.trim().to_ascii_lowercase();
         if w == "bold" || w == "bolder" || w.parse::<u16>().is_ok_and(|n| n >= 600) {
             ctx.inherited_text.bold = true;
+        } else if w == "normal" || w == "lighter" || w.parse::<u16>().is_ok_and(|n| n < 600) {
+            ctx.inherited_text.bold = false;
         }
     }
-    if let Some(style) = css.get("font-style")
-        && (style.trim().eq_ignore_ascii_case("italic")
-            || style.trim().eq_ignore_ascii_case("oblique"))
-    {
-        ctx.inherited_text.italic = true;
+    if let Some(style) = css.get("font-style") {
+        let sl = style.trim().to_ascii_lowercase();
+        if sl == "italic" || sl == "oblique" {
+            ctx.inherited_text.italic = true;
+        } else if sl == "normal" {
+            ctx.inherited_text.italic = false;
+        }
     }
     if let Some(dec) = css.get("text-decoration") {
         let dl = dec.to_ascii_lowercase();
-        if dl.contains("underline") {
-            ctx.inherited_text.underline = true;
-        }
-        if dl.contains("line-through") {
-            ctx.inherited_text.strikethrough = true;
+        if dl.split_whitespace().any(|tok| tok == "none") {
+            ctx.inherited_text.underline = false;
+            ctx.inherited_text.strikethrough = false;
+        } else {
+            if dl.contains("underline") {
+                ctx.inherited_text.underline = true;
+            }
+            if dl.contains("line-through") {
+                ctx.inherited_text.strikethrough = true;
+            }
         }
     }
-    if let Some(size) = css.get("font-size").and_then(|v| parse_css_px_dimension(v)) {
-        ctx.inherited_text.font_size_pt = Some((size as f32).clamp(9.0, 48.0));
+    if let Some(size) = css
+        .get("font-size")
+        .and_then(|v| parse_css_font_size_pt(v, parent_size))
+    {
+        ctx.inherited_text.font_size_pt = Some(size);
     }
     if let Some(raw_fg) = css
         .get("color")
@@ -1944,7 +2717,7 @@ fn apply_inline_text_style(
         .and_then(parse_css_color)
     {
         ctx.inherited_text.color = Some(ctx.resolve_color(raw_fg, ColorRole::Text, ctx.parent_bg));
-    } else if ctx.inherited_text.color.is_none() {
+    } else if ctx.inherited_text.color.is_none() && ctx.active_link.is_none() {
         ctx.inherited_text.color = Some(ctx.default_text_color());
     }
     if let Some(raw_bg) = css.get("background-color").and_then(|v| parse_css_color(v)) {

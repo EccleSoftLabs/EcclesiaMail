@@ -69,7 +69,7 @@ jobs:
       - run: cargo test --profile ci-test --locked -p ecclesiamail-renderer --lib
       - run: cargo test --profile ci-test --locked -p ecclesiamail-renderer --test shield_and_grid_ast
       - run: cargo test --profile ci-test --locked -p ecclesiamail-platform --lib
-      - run: cargo test --profile ci-test --locked -p ecclesiamail-app --lib -- bimi::tests updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-app --lib -- bimi::tests updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sender_icons::tests snippet_clean::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
       - env:
           ECCLESIAMAIL_PSEUDO_LOCALE: "1"
         run: cargo test --profile ci-test --locked -p ecclesiamail-app --test persistence_and_audit --test boot --test viewport --test triage_and_palette --test composer_and_settings

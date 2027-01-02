@@ -91,6 +91,25 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     assert!(app.screen().shows("Conversation style"));
     assert!(app.screen().shows("Sidebar mode"));
     assert!(app.screen().shows("Accounts section placement"));
+    assert!(app.screen().id("id:settings-preview-lines-select").is_ok());
+    assert!(
+        app.screen()
+            .id("id:settings-fetch-sender-icons-switch")
+            .is_ok()
+    );
+    assert!(app.screen().id("id:settings-reading-width-select").is_ok());
+    app.press("id:settings-reading-width-select")?;
+    app.wait_for("Custom width (px)")?;
+    app.press("Custom width (px)")?;
+    app.wait_for("Custom reading width")?;
+    assert!(
+        app.screen()
+            .id("id:settings-reading-width-custom-input")
+            .is_ok()
+    );
+    app.press("id:settings-reading-width-select")?;
+    app.wait_for("Standard (Sender / 680 px)")?;
+    app.press("Standard (Sender / 680 px)")?;
 
     // Notifications tab exposes desktop notifications, quiet hours, and subtle sound/haptic cues.
     app.press("Notifications")?;

@@ -1375,5 +1375,20 @@
   "about.whats_new_v0106_date": "2 يناير 2027",
   "about.whats_new_v0106_item_1": "إزالة بطاقة \"تم العثور على المزود\" والمساحة العمودية الزائدة من نافذة إضافة الحساب مع إبقاء البطاقات الخاصة فقط عند توفر خيارات الربط المباشر أو الجسر",
   "about.whats_new_v0106_item_2": "إزالة حقل اسم مستخدم محفظة 0x الإلزامي لـ EtherMail بحيث تسجّل العناوين البديلة @ethermail.io الدخول مباشرة دون خطوات إضافية مع إبقاء خيار التجاوز في إعدادات الخادم",
-  "about.whats_new_v0106_item_3": "تعزيز مصادقة IMAP بالتدرج التلقائي من SASL-IR إلى AUTHENTICATE PLAIN من خطوتين ثم LOGIN التقليدي (مع دعم نصوص RFC 3501 لـ UTF-8) والحفاظ على المسافات المقصودة في كلمات مرور IMAP"
+  "about.whats_new_v0106_item_3": "تعزيز مصادقة IMAP بالتدرج التلقائي من SASL-IR إلى AUTHENTICATE PLAIN من خطوتين ثم LOGIN التقليدي (مع دعم نصوص RFC 3501 لـ UTF-8) والحفاظ على المسافات المقصودة في كلمات مرور IMAP",
+  "settings.preview_lines_title": "أسطر معاينة الرسالة",
+  "settings.preview_lines_desc": "عدد أسطر متن الرسالة المعروضة أسفل كل موضوع في قائمة المحادثات (من 1 إلى 3).",
+  "settings.preview_lines_1": "سطر واحد",
+  "settings.preview_lines_2": "سطران",
+  "settings.preview_lines_3": "3 أسطر",
+  "settings.fetch_sender_icons_title": "جلب أيقونات مواقع المرسلين",
+  "settings.fetch_sender_icons_desc": "تحميل شعارات وأيقونات مواقع المرسلين تلقائيًا عبر HTTPS مع الرجوع إلى الحروف الكبيرة عند عدم توفر أيقونة.",
+  "settings.reading_width_title": "عرض منطقة القراءة",
+  "settings.reading_width_desc": "إبقاء النشرات الضيقة بعرض المرسل أو توسيع عرض الرسائل بسلاسة على الشاشات العريضة.",
+  "settings.reading_width_standard": "قياسي (عرض المرسل / 680 بكسل)",
+  "settings.reading_width_wide": "عريض (880 بكسل)",
+  "settings.reading_width_full": "العرض الكامل",
+  "settings.reading_width_custom": "عرض مخصص (بكسل)",
+  "settings.reading_width_custom_title": "عرض القراءة المخصص",
+  "settings.reading_width_custom_desc": "أقصى عرض لعمود القراءة بالبكسل (من 520 إلى 1600 بكسل)."
 }
