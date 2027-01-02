@@ -1669,7 +1669,7 @@ fn mailchimp_table_level_red_cta_button_compiles_with_white_foreground_and_radiu
             })
             .expect("expected table-level Mailchimp CTA to compile into ButtonLink");
 
-        assert_eq!(cta.0, "https://youtube.com");
+        assert_eq!(cta.0, "https://youtube.com/");
         assert_eq!(cta.1, "Watch on YouTube");
         assert!(
             cta.2.r >= 200 && cta.2.g <= 60 && cta.2.b <= 60,

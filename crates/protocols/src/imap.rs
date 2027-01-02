@@ -1627,7 +1627,9 @@ where
             let (mut best_tag, mut best_resp) = self
                 .authenticate_plain_mode(username, password, self.caps.sasl_ir)
                 .await?;
-            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line) {
+            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line)
+                || is_imap_rate_limit_line(&best_resp.tagged_line)
+            {
                 return Ok((best_tag, best_resp));
             }
             // Fallback 1: If SASL-IR AUTHENTICATE PLAIN was rejected, try 2-step AUTHENTICATE PLAIN.
@@ -1636,7 +1638,9 @@ where
                     .authenticate_plain_mode(username, password, false)
                     .await
             {
-                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line)
+                    || is_imap_rate_limit_line(&fb_resp.tagged_line)
+                {
                     return Ok((fb_tag, fb_resp));
                 }
                 if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
@@ -1648,7 +1652,9 @@ where
             if !self.caps.login_disabled
                 && let Ok((fb_tag, fb_resp)) = self.login_command(username, password).await
             {
-                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line)
+                    || is_imap_rate_limit_line(&fb_resp.tagged_line)
+                {
                     return Ok((fb_tag, fb_resp));
                 }
                 if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
@@ -1659,7 +1665,9 @@ where
             Ok((best_tag, best_resp))
         } else {
             let (mut best_tag, mut best_resp) = self.login_command(username, password).await?;
-            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line) {
+            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line)
+                || is_imap_rate_limit_line(&best_resp.tagged_line)
+            {
                 return Ok((best_tag, best_resp));
             }
             if self.caps.auth_plain
@@ -1667,7 +1675,9 @@ where
                     .authenticate_plain_mode(username, password, self.caps.sasl_ir)
                     .await
             {
-                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line)
+                    || is_imap_rate_limit_line(&fb_resp.tagged_line)
+                {
                     return Ok((fb_tag, fb_resp));
                 }
                 if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
@@ -1710,6 +1720,77 @@ fn is_imap_tagged_bad(tag: &str, tagged_line: &str) -> bool {
         .strip_prefix(tag)
         .map(str::trim_start)
         .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"))
+}
+
+/// Returns `true` when an IMAP server reply indicates temporary login/connection rate limiting
+/// (e.g., Yahoo's `E0002 NO [LIMIT] AUTHENTICATE Rate limit hit.`), so EcclesiaMail immediately
+/// stops auth retries and backs off cleanly instead of hammering the server.
+fn is_imap_rate_limit_line(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("[LIMIT]")
+        || upper.contains("RATE LIMIT")
+        || upper.contains("TOO MANY")
+        || upper.contains("MAX CONNECTIONS")
+        || upper.contains("TRY AGAIN LATER")
+        || upper.contains("TEMPORARILY UNAVAILABLE")
+}
+
+/// Classifies an untagged line received while inside IMAP `IDLE`:
+/// - `Some(Ok(event))` for real mailbox mutations (`EXISTS`, `EXPUNGE`, `VANISHED`, `FETCH`)
+/// - `Some(Err(err))` when the server disconnects (`* BYE`)
+/// - `None` for benign keepalive/informational lines (`* OK Still here`, `* CAPABILITY`, `* RECENT`)
+///   so keepalives never trigger redundant syncs or reconnect storms.
+fn classify_idle_untagged_line(mailbox_id: &str, line: &str) -> Option<ProtocolResult<IdleEvent>> {
+    let trimmed = line.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("* BYE") {
+        return Some(Err(ProtocolError::Transport(format!(
+            "imap server closed IDLE with BYE: {trimmed}"
+        ))));
+    }
+    if upper.starts_with("* OK")
+        || upper.starts_with("* CAPABILITY")
+        || upper.starts_with("* NOOP")
+        || (upper.starts_with("* ") && upper.ends_with(" RECENT"))
+    {
+        return None;
+    }
+    if upper.starts_with("* ") && upper.ends_with(" EXISTS") {
+        let count = trimmed[2..trimmed.len() - " EXISTS".len()]
+            .trim()
+            .parse::<u64>()
+            .ok();
+        return Some(Ok(IdleEvent::MailboxUpdated {
+            mailbox_id: mailbox_id.to_owned(),
+            exists_count: count,
+            uid_next: None,
+        }));
+    }
+    if upper.starts_with("* ") && upper.ends_with(" EXPUNGE") {
+        let seq = trimmed[2..trimmed.len() - " EXPUNGE".len()]
+            .trim()
+            .to_owned();
+        return Some(Ok(IdleEvent::Expunged {
+            mailbox_id: mailbox_id.to_owned(),
+            ids: vec![seq],
+        }));
+    }
+    if upper.starts_with("* VANISHED")
+        && let Ok((_, uids)) = parse_vanished_response(trimmed)
+    {
+        return Some(Ok(IdleEvent::Expunged {
+            mailbox_id: mailbox_id.to_owned(),
+            ids: uids.into_iter().map(|u| u.to_string()).collect(),
+        }));
+    }
+    if upper.starts_with("* ") && upper.contains(" FETCH ") {
+        return Some(Ok(IdleEvent::MailboxUpdated {
+            mailbox_id: mailbox_id.to_owned(),
+            exists_count: None,
+            uid_next: None,
+        }));
+    }
+    None
 }
 
 fn check_imap_tagged_ok(tag: &str, tagged_line: &str) -> ProtocolResult<()> {
@@ -2370,8 +2451,14 @@ impl ImapAdapter {
             session.caps = ImapCapabilities::parse(&auth_resp.tagged_line);
             saw_post_auth_caps = true;
         }
-        check_imap_tagged_ok(&auth_tag, &auth_resp.tagged_line)
-            .map_err(|err| ProtocolError::AuthenticationFailed(err.to_string()))?;
+        if let Err(err) = check_imap_tagged_ok(&auth_tag, &auth_resp.tagged_line) {
+            if is_imap_rate_limit_line(&auth_resp.tagged_line) {
+                return Err(ProtocolError::RateLimited {
+                    retry_after_secs: Some(180),
+                });
+            }
+            return Err(ProtocolError::AuthenticationFailed(err.to_string()));
+        }
 
         if !saw_post_auth_caps && let Ok(cap_resp) = session.run_command("CAPABILITY").await {
             for item in &cap_resp.untagged {
@@ -2405,6 +2492,111 @@ impl ImapAdapter {
             wire,
             selected_mailbox: None,
         })
+    }
+
+    /// Keeps a single authenticated IMAP TCP+TLS session alive across up to `max_cycles` RFC 2177
+    /// `IDLE` cycles (`IDLE` -> `DONE` -> `IDLE` without logging out or re-authenticating) so
+    /// strict providers like Yahoo Mail see ~2 logins/hour instead of constant reconnect storms.
+    ///
+    /// Ignores benign server keepalive lines (`* OK Still here`) in-place instead of waking sync.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::RateLimited`], [`ProtocolError::AuthenticationFailed`], or
+    /// [`ProtocolError::Transport`] on server rejection or disconnect.
+    pub async fn watch_idle_session(
+        &self,
+        mailbox_id: &str,
+        cycle_timeout: Duration,
+        max_cycles: usize,
+    ) -> ProtocolResult<IdleEvent> {
+        validate_no_control_chars(mailbox_id, "imap idle mailbox")?;
+        let mut session = self.connect_authenticated().await?;
+        let _ = session
+            .select_mailbox(mailbox_id, ImapSelectMode::Plain)
+            .await?;
+
+        let cycles = max_cycles.max(1);
+        if !session.caps.idle {
+            session.logout().await;
+            tokio::time::sleep(cycle_timeout).await;
+            return Ok(IdleEvent::Timeout);
+        }
+
+        for _ in 0..cycles {
+            let tag = session.next_tag();
+            let idle_cmd = encode_idle(&tag)?;
+            session
+                .write_all_timeout(idle_cmd.as_bytes(), "imap IDLE write")
+                .await?;
+            let Some(cont) = session.read_line_opt("imap IDLE continuation").await? else {
+                return Err(ProtocolError::Transport(
+                    "imap connection closed entering IDLE".to_owned(),
+                ));
+            };
+            if !cont.starts_with('+') {
+                session.logout().await;
+                return Err(ProtocolError::Transport(format!(
+                    "imap server rejected IDLE: {}",
+                    cont.trim()
+                )));
+            }
+
+            let deadline = tokio::time::Instant::now() + cycle_timeout;
+            let mut cycle_event: Option<IdleEvent> = None;
+            loop {
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(
+                    remaining,
+                    read_bounded_line(
+                        &mut session.reader,
+                        MAX_IMAP_LINE_BYTES,
+                        remaining.saturating_add(Duration::from_secs(1)),
+                        "imap IDLE wait",
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(Some(line))) => {
+                        if let Some(classified) = classify_idle_untagged_line(mailbox_id, &line) {
+                            match classified {
+                                Ok(ev) => {
+                                    cycle_event = Some(ev);
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        return Err(ProtocolError::Transport(
+                            "imap connection closed during IDLE".to_owned(),
+                        ));
+                    }
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => break,
+                }
+            }
+
+            if let Some(ev) = cycle_event {
+                let _ = session.write_all_timeout(b"DONE\r\n", "imap DONE").await;
+                let _ = session.read_response(&tag).await;
+                session.logout().await;
+                return Ok(ev);
+            }
+
+            session.write_all_timeout(b"DONE\r\n", "imap DONE").await?;
+            let done_resp = session.read_response(&tag).await?;
+            check_imap_tagged_ok(&tag, &done_resp.tagged_line)?;
+        }
+
+        session.logout().await;
+        Ok(IdleEvent::Timeout)
     }
 
     /// Opens an authenticated TLS (`ImplicitTls` or `STARTTLS`) IMAP session and returns
@@ -2860,98 +3052,7 @@ impl EmailProvider for ImapAdapter {
         watch_timeout: Duration,
     ) -> BoxFuture<'_, ProtocolResult<IdleEvent>> {
         let mailbox_id = mailbox_id.to_owned();
-        Box::pin(async move {
-            validate_no_control_chars(&mailbox_id, "imap idle mailbox")?;
-            let mut session = self.connect_authenticated().await?;
-            let _ = session
-                .select_mailbox(&mailbox_id, ImapSelectMode::Plain)
-                .await?;
-
-            if !session.caps.idle {
-                session.logout().await;
-                tokio::time::sleep(watch_timeout).await;
-                return Ok(IdleEvent::Timeout);
-            }
-
-            let tag = session.next_tag();
-            let idle_cmd = encode_idle(&tag)?;
-            session
-                .write_all_timeout(idle_cmd.as_bytes(), "imap IDLE write")
-                .await?;
-            let Some(cont) = session.read_line_opt("imap IDLE continuation").await? else {
-                return Err(ProtocolError::Transport(
-                    "imap connection closed entering IDLE".to_owned(),
-                ));
-            };
-            if !cont.starts_with('+') {
-                session.logout().await;
-                return Err(ProtocolError::Transport(format!(
-                    "imap server rejected IDLE: {}",
-                    cont.trim()
-                )));
-            }
-
-            let event = match timeout(
-                watch_timeout,
-                read_bounded_line(
-                    &mut session.reader,
-                    MAX_IMAP_LINE_BYTES,
-                    watch_timeout.saturating_add(Duration::from_secs(1)),
-                    "imap IDLE wait",
-                ),
-            )
-            .await
-            {
-                Ok(Ok(Some(line))) => {
-                    let trimmed = line.trim();
-                    let upper = trimmed.to_ascii_uppercase();
-                    if upper.starts_with("* ") && upper.ends_with(" EXISTS") {
-                        let count = trimmed[2..trimmed.len() - " EXISTS".len()]
-                            .trim()
-                            .parse::<u64>()
-                            .ok();
-                        IdleEvent::MailboxUpdated {
-                            mailbox_id: mailbox_id.clone(),
-                            exists_count: count,
-                            uid_next: None,
-                        }
-                    } else if upper.starts_with("* ") && upper.ends_with(" EXPUNGE") {
-                        let seq = trimmed[2..trimmed.len() - " EXPUNGE".len()]
-                            .trim()
-                            .to_owned();
-                        IdleEvent::Expunged {
-                            mailbox_id: mailbox_id.clone(),
-                            ids: vec![seq],
-                        }
-                    } else if upper.starts_with("* VANISHED")
-                        && let Ok((_, uids)) = parse_vanished_response(trimmed)
-                    {
-                        IdleEvent::Expunged {
-                            mailbox_id: mailbox_id.clone(),
-                            ids: uids.into_iter().map(|u| u.to_string()).collect(),
-                        }
-                    } else {
-                        IdleEvent::MailboxUpdated {
-                            mailbox_id: mailbox_id.clone(),
-                            exists_count: None,
-                            uid_next: None,
-                        }
-                    }
-                }
-                Ok(Ok(None)) => {
-                    return Err(ProtocolError::Transport(
-                        "imap connection closed during IDLE".to_owned(),
-                    ));
-                }
-                Ok(Err(err)) => return Err(err),
-                Err(_) => IdleEvent::Timeout,
-            };
-
-            let _ = session.write_all_timeout(b"DONE\r\n", "imap DONE").await;
-            let _ = session.read_response(&tag).await;
-            session.logout().await;
-            Ok(event)
-        })
+        Box::pin(async move { self.watch_idle_session(&mailbox_id, watch_timeout, 1).await })
     }
 }
 
@@ -3188,5 +3289,60 @@ mod tests {
             .expect("utf8 literal login succeeds");
         assert!(is_imap_tagged_ok(&tag3, &resp3.tagged_line));
         server_task3.await.expect("server task 3");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_auth_reply_short_circuits_fallbacks_and_keepalive_lines_do_not_wake_idle() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        // Server returns Yahoo's `[LIMIT] AUTHENTICATE Rate limit hit.` on first command;
+        // client MUST stop immediately and NOT send 2-step PLAIN or LOGIN fallbacks.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+            let l1 = lines.next_line().await.expect("l1").expect("some");
+            assert!(l1.starts_with("E0001 AUTHENTICATE PLAIN "));
+            sw.write_all(b"E0001 NO [LIMIT] AUTHENTICATE Rate limit hit.\r\n")
+                .await
+                .expect("w1");
+            // Drop writer; confirm no extra commands arrive.
+            drop(sw);
+            assert!(
+                lines.next_line().await.expect("eof").is_none(),
+                "must NOT send fallback auth commands after rate-limit response"
+            );
+        });
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut session = ImapWireSession {
+            reader: BufReader::new(cr),
+            writer: cw,
+            io_timeout: Duration::from_secs(5),
+            tag_seq: 0,
+            caps: ImapCapabilities::parse("* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR"),
+        };
+        let (tag, resp) = session
+            .authenticate_password("user@yahoo.com", "app-password")
+            .await
+            .expect("returns rate limit response");
+        drop(session);
+        assert_eq!(tag, "E0001");
+        assert!(is_imap_rate_limit_line(&resp.tagged_line));
+        server_task.await.expect("server task");
+
+        // Keepalive `* OK Still here` must be ignored; `* 12 EXISTS` wakes IDLE; `* BYE` errors.
+        assert!(classify_idle_untagged_line("INBOX", "* OK Still here").is_none());
+        assert!(classify_idle_untagged_line("INBOX", "* 0 RECENT").is_none());
+        assert!(matches!(
+            classify_idle_untagged_line("INBOX", "* 12 EXISTS"),
+            Some(Ok(IdleEvent::MailboxUpdated {
+                exists_count: Some(12),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            classify_idle_untagged_line("INBOX", "* BYE Autologout"),
+            Some(Err(ProtocolError::Transport(_)))
+        ));
     }
 }

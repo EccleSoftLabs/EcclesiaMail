@@ -98,6 +98,25 @@ pub enum ProtonError {
     Transport(String),
 }
 
+impl ProtonError {
+    /// Returns `true` when Proton rejected an expired or invalidated session token (`401` or
+    /// authentication failure) so callers can trigger an automatic `/auth/v4/refresh` retry.
+    #[must_use]
+    pub fn is_unauthorized(&self) -> bool {
+        match self {
+            Self::ApiError { code: 401, .. } | Self::AuthenticationFailed(_) => true,
+            Self::ApiError { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("invalid access token")
+                    || lower.contains("invalid refresh token")
+                    || (lower.contains("session")
+                        && (lower.contains("expired") || lower.contains("invalid")))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Convenience result alias for Proton Direct operations.
 pub type ProtonResult<T> = Result<T, ProtonError>;
 

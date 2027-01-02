@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -53,6 +54,57 @@ use crate::sync_worker::{
 /// Default maximum messages fetched per mailbox on an interactive sync pass.
 pub const DEFAULT_SYNC_FETCH_LIMIT: usize = 30;
 
+/// Proactive refresh threshold for Proton Direct access tokens (10 hours; Proton access tokens
+/// typically expire after ~12-24 hours, so rotating proactively avoids 401 interruptions).
+const PROTON_PROACTIVE_REFRESH_AGE_MS: i64 = 10 * 60 * 60 * 1000;
+
+/// Callback invoked immediately whenever a Proton Direct session is refreshed or rotated so
+/// single-use `RefreshToken` values are persisted atomically to the encrypted vault even if a
+/// subsequent mailbox request fails.
+pub type ProtonSessionPersistHook = Arc<dyn Fn(&StoredProtonSession) + Send + Sync>;
+
+/// Per-account mutex registry serializing Proton Direct `/auth/v4/refresh` calls so concurrent
+/// sync, test, send, or mutation tasks never race to spend the same single-use `RefreshToken`.
+fn proton_account_refresh_lock(account_id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        map.entry(account_id.as_str().to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+/// Returns `true` when an error message represents a temporary server rate limit rather than a
+/// permanent invalid-password rejection.
+#[must_use]
+pub fn is_rate_limit_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("slow down")
+        || lower.contains("rate limit")
+        || lower.contains("[limit]")
+        || lower.contains("too many")
+        || lower.contains("try again later")
+}
+
+/// Result of a live background push / IMAP IDLE watch pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushWatchOutcome {
+    /// Server reported new mail, flag updates, or expunges; trigger an incremental sync.
+    Changed,
+    /// Persistent IDLE/SSE watch completed its window cleanly with no changes.
+    IdleTimeout,
+    /// Server asked us to throttle connections; back off for at least `retry_after_secs`.
+    RateLimited {
+        /// Minimum cooldown interval in seconds.
+        retry_after_secs: u64,
+    },
+    /// Transient transport or authentication failure; back off exponentially before retrying.
+    Error(String),
+}
+
 /// Serializable mirror of [`ProtonSession`] kept inside the AEAD-encrypted account credential blob.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredProtonSession {
@@ -72,6 +124,9 @@ pub struct StoredProtonSession {
     /// Optional merged HTTP session cookies returned by Proton auth endpoints.
     #[serde(default)]
     pub session_cookies: Option<String>,
+    /// Unix timestamp in milliseconds when this access token was minted or last refreshed.
+    #[serde(default)]
+    pub refreshed_at_ms: i64,
 }
 
 impl fmt::Debug for StoredProtonSession {
@@ -81,6 +136,7 @@ impl fmt::Debug for StoredProtonSession {
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
             .field("two_password_mode", &self.two_password_mode)
+            .field("refreshed_at_ms", &self.refreshed_at_ms)
             .field(
                 "session_cookies",
                 &self.session_cookies.as_ref().map(|_| "[REDACTED]"),
@@ -109,11 +165,21 @@ impl From<&ProtonSession> for StoredProtonSession {
             server_proof: s.server_proof.clone(),
             two_password_mode: s.two_password_mode,
             session_cookies: s.session_cookies.as_ref().map(|c| c.as_str().to_owned()),
+            refreshed_at_ms: Utc::now().timestamp_millis(),
         }
     }
 }
 
 impl StoredProtonSession {
+    /// Returns `true` when this session has a recorded timestamp and is old enough (>= 10 hours)
+    /// to proactively rotate via `/auth/v4/refresh` before Proton's access token expires.
+    #[must_use]
+    pub fn should_proactively_refresh(&self, now_ms: i64) -> bool {
+        !self.refresh_token.trim().is_empty()
+            && self.refreshed_at_ms > 0
+            && now_ms.saturating_sub(self.refreshed_at_ms) >= PROTON_PROACTIVE_REFRESH_AGE_MS
+    }
+
     /// Converts this stored session back into a runtime [`ProtonSession`].
     #[must_use]
     pub fn to_runtime(&self) -> ProtonSession {
@@ -1337,6 +1403,10 @@ fn plain_proton_error(err: &ProtonError) -> String {
                 "Proton Mail direct sign-in was refused{suffix}. Check your password/2FA code, or switch this account to Proton Mail Bridge (127.0.0.1:1143) with your Bridge password."
             )
         }
+        ProtonError::ApiError { code: 401, .. } => {
+            "Your Proton Mail session expired and could not be renewed automatically. Click Reconnect to sign in again."
+                .to_owned()
+        }
         other => format!(
             "{other}. Tip: For full Proton Mail desktop sync, edit this account and select Proton Mail Bridge (127.0.0.1:1143)."
         ),
@@ -1966,13 +2036,126 @@ async fn resolve_proton_session(
         .map_err(|e| plain_proton_error(&e))
 }
 
+fn is_proton_unauthorized_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("invalid access token")
+        || lower.contains("session expired")
+        || lower.contains("authentication failed")
+}
+
+/// Refreshes an expired Proton Direct session via `POST /auth/v4/refresh` (with full `State` and
+/// `AccessToken` fields matching `go-proton-api`), falling back to a single clean SRP re-login
+/// when the refresh token itself was previously revoked and the account does not block on 2FA/HV.
+async fn refresh_or_relogin_proton_session(
+    profile: &AccountConnectionProfile,
+    current: &ProtonSession,
+) -> Result<(ProtonSession, StoredProtonSession), ProtonError> {
+    let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)?;
+    let mut refresh_err: Option<ProtonError> = None;
+
+    if !current.refresh_token.trim().is_empty() {
+        match auth_client.refresh_session(current).await {
+            Ok(refreshed) => {
+                let stored = StoredProtonSession::from(&refreshed);
+                return Ok((refreshed, stored));
+            }
+            Err(err) => {
+                log::warn!("proton /auth/v4/refresh failed: {err}");
+                refresh_err = Some(err);
+            }
+        }
+    }
+
+    // If refresh was rejected due to an already-revoked token (e.g., older single-use rotation)
+    // and we still hold the account's password, attempt one clean SRP re-login to self-heal
+    // non-2FA accounts automatically without interrupting the user.
+    let should_try_relogin = !profile.secret.is_empty()
+        && refresh_err
+            .as_ref()
+            .is_none_or(|e| !matches!(e, ProtonError::Transport(_)));
+    if should_try_relogin {
+        match auth_client
+            .login_srp(
+                &profile.effective_username(),
+                profile.secret.as_bytes(),
+                profile.proton_hv_pair(),
+            )
+            .await
+        {
+            Ok(mut fresh) => {
+                if !fresh.fido2_only && !fresh.two_factor_pending {
+                    let stored = StoredProtonSession::from(&fresh);
+                    return Ok((fresh, stored));
+                }
+                if fresh.two_factor_pending
+                    && let Some(code) = profile
+                        .two_factor_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                    && auth_client.submit_totp(&mut fresh, code).await.is_ok()
+                {
+                    let stored = StoredProtonSession::from(&fresh);
+                    return Ok((fresh, stored));
+                }
+            }
+            Err(ProtonError::HumanVerificationRequired {
+                verification_url,
+                token_type,
+                verification_token,
+                methods,
+            }) => {
+                return Err(ProtonError::HumanVerificationRequired {
+                    verification_url,
+                    token_type,
+                    verification_token,
+                    methods,
+                });
+            }
+            Err(err) => {
+                log::debug!("proton silent SRP self-heal did not complete: {err}");
+            }
+        }
+    }
+
+    Err(refresh_err.unwrap_or_else(|| ProtonError::ApiError {
+        code: 401,
+        message: "Invalid access token".to_owned(),
+    }))
+}
+
 async fn sync_proton_direct_with_refresh(
     account_id: &AccountId,
     profile: &AccountConnectionProfile,
     cursors: &PersistedSyncCursors,
     max_messages: usize,
+    proton_persist: Option<&ProtonSessionPersistHook>,
 ) -> Result<(ProviderSyncBatch, Option<StoredProtonSession>), String> {
-    let (session, mut new_stored) = resolve_proton_session(profile).await?;
+    let lock = proton_account_refresh_lock(account_id);
+    let (mut session, mut new_stored) = {
+        let _guard = lock.lock().await;
+        let (mut sess, mut stored_opt) = resolve_proton_session(profile).await?;
+        if let Some(ref stored) = stored_opt
+            && let Some(hook) = proton_persist
+        {
+            hook(stored);
+        }
+        // Proactively rotate cached sessions >= 10 hours old so access tokens never expire mid-use.
+        if let Some(cached) = &profile.proton_session
+            && stored_opt.is_none()
+            && cached.should_proactively_refresh(Utc::now().timestamp_millis())
+            && let Ok((refreshed, stored)) = refresh_or_relogin_proton_session(profile, &sess).await
+        {
+            if let Some(hook) = proton_persist {
+                hook(&stored);
+            }
+            sess = refreshed;
+            stored_opt = Some(stored);
+        }
+        (sess, stored_opt)
+    };
+
     let cfg = ProtonDirectConfig::new(session.clone(), profile.api_base_url.as_deref(), None)
         .map_err(|e| plain_proton_error(&e))?;
     let mut adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
@@ -1980,32 +2163,53 @@ async fn sync_proton_direct_with_refresh(
     let unlock_res = adapter
         .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
         .await;
-    let first_attempt = match unlock_res {
-        Ok(_) => sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await,
-        Err(err) => Err(plain_proton_error(&err)),
+    let (first_attempt, needs_refresh) = match unlock_res {
+        Ok(_) => match sync_via_provider(&adapter, account_id, cursors, max_messages, 8).await {
+            Ok(batch) => (Ok(batch), false),
+            Err(err) => {
+                let unauth = is_proton_unauthorized_message(&err);
+                (Err(err), unauth)
+            }
+        },
+        Err(err) => {
+            let unauth = err.is_unauthorized();
+            (Err(plain_proton_error(&err)), unauth)
+        }
     };
     match first_attempt {
         Ok(batch) => Ok((batch, new_stored)),
-        Err(first_err) if profile.proton_session.is_some() && !session.refresh_token.is_empty() => {
-            // Attempt one seamless token refresh via POST /auth/v4/refresh before surfacing auth failure.
-            let auth_client = ProtonAuthClient::new(profile.api_base_url.as_deref(), None)
-                .map_err(|_| first_err.clone())?;
-            let refreshed = auth_client
-                .refresh_session(&session)
-                .await
-                .map_err(|_| first_err.clone())?;
-            new_stored = Some(StoredProtonSession::from(&refreshed));
-            let retry_cfg =
-                ProtonDirectConfig::new(refreshed, profile.api_base_url.as_deref(), None)
-                    .map_err(|e| plain_proton_error(&e))?;
+        Err(first_err) if needs_refresh && profile.proton_session.is_some() => {
+            let (refreshed, stored) = {
+                let _guard = lock.lock().await;
+                let (refreshed, stored) = refresh_or_relogin_proton_session(profile, &session)
+                    .await
+                    .map_err(|refresh_err| plain_proton_error(&refresh_err))?;
+                // Persist immediately so Proton's rotated single-use RefreshToken is never lost
+                // even if a subsequent mailbox download fails!
+                if let Some(hook) = proton_persist {
+                    hook(&stored);
+                }
+                (refreshed, stored)
+            };
+            session = refreshed;
+            new_stored = Some(stored);
+            let retry_cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
+                .map_err(|e| plain_proton_error(&e))?;
             let mut retry_adapter =
                 ProtonDirectAdapter::new(retry_cfg).map_err(|e| plain_proton_error(&e))?;
             retry_adapter
                 .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
                 .await
                 .map_err(|e| plain_proton_error(&e))?;
-            let batch =
-                sync_via_provider(&retry_adapter, account_id, cursors, max_messages, 8).await?;
+            let batch = sync_via_provider(&retry_adapter, account_id, cursors, max_messages, 8)
+                .await
+                .map_err(|retry_err| {
+                    if retry_err.is_empty() {
+                        first_err
+                    } else {
+                        retry_err
+                    }
+                })?;
             Ok((batch, new_stored))
         }
         Err(err) => Err(err),
@@ -2039,6 +2243,31 @@ pub async fn sync_account_live_with_known_uids(
     cursors: &PersistedSyncCursors,
     known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
     max_messages: usize,
+) -> Result<SyncAccountOutcome, String> {
+    sync_account_live_with_known_uids_and_hooks(
+        account,
+        profile,
+        cursors,
+        known_remote_uids,
+        max_messages,
+        None,
+    )
+    .await
+}
+
+/// Synchronizes one connected external account with an optional [`ProtonSessionPersistHook`] that
+/// persists rotated single-use Proton refresh tokens atomically as soon as `/auth/v4/refresh`
+/// succeeds.
+///
+/// # Errors
+/// Returns a plain-language error string when authentication, DNS/TLS, or protocol sync fails.
+pub async fn sync_account_live_with_known_uids_and_hooks(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    cursors: &PersistedSyncCursors,
+    known_remote_uids: &HashMap<MailboxRole, HashSet<u32>>,
+    max_messages: usize,
+    proton_persist: Option<ProtonSessionPersistHook>,
 ) -> Result<SyncAccountOutcome, String> {
     let mut effective_profile = profile.clone();
     effective_profile.sanitize_profile_hosts();
@@ -2245,6 +2474,7 @@ pub async fn sync_account_live_with_known_uids(
                     &effective_profile,
                     cursors,
                     max_messages,
+                    proton_persist.as_ref(),
                 )
                 .await?;
                 updated_proton_session = new_stored;
@@ -2336,6 +2566,20 @@ pub async fn push_remote_mutation_live(
     profile: &AccountConnectionProfile,
     mutation: &RemoteSyncMutation,
 ) -> Result<Option<OAuthTokenSet>, String> {
+    push_remote_mutation_live_with_hooks(account, profile, mutation, None).await
+}
+
+/// Pushes a local triage mutation back to the remote mail server, invoking `proton_persist`
+/// immediately if a Proton Direct access token needed silent refresh before pushing.
+///
+/// # Errors
+/// Returns a plain-language error string if the server rejects the flag or move operation.
+pub async fn push_remote_mutation_live_with_hooks(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    mutation: &RemoteSyncMutation,
+    proton_persist: Option<ProtonSessionPersistHook>,
+) -> Result<Option<OAuthTokenSet>, String> {
     let mut effective_profile = profile.clone();
     effective_profile.sanitize_profile_hosts();
     let updated_oauth = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await?;
@@ -2411,15 +2655,63 @@ pub async fn push_remote_mutation_live(
                 let adapter = build_imap_adapter(&effective_profile)?;
                 push_mutation_to_provider(&adapter, mutation).await?;
             } else {
-                let (session, _) = resolve_proton_session(&effective_profile).await?;
+                let lock = proton_account_refresh_lock(&account.id);
+                let session = {
+                    let _guard = lock.lock().await;
+                    let (mut sess, stored_opt) = resolve_proton_session(&effective_profile).await?;
+                    if let Some(ref stored) = stored_opt
+                        && let Some(ref hook) = proton_persist
+                    {
+                        hook(stored);
+                    }
+                    if let Some(cached) = &effective_profile.proton_session
+                        && stored_opt.is_none()
+                        && cached.should_proactively_refresh(Utc::now().timestamp_millis())
+                        && let Ok((refreshed, stored)) =
+                            refresh_or_relogin_proton_session(&effective_profile, &sess).await
+                    {
+                        if let Some(ref hook) = proton_persist {
+                            hook(&stored);
+                        }
+                        sess = refreshed;
+                    }
+                    sess
+                };
                 let cfg = ProtonDirectConfig::new(
-                    session,
+                    session.clone(),
                     effective_profile.api_base_url.as_deref(),
                     None,
                 )
                 .map_err(|e| plain_proton_error(&e))?;
                 let adapter = ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
-                push_mutation_to_provider(&adapter, mutation).await?;
+                if let Err(err) = push_mutation_to_provider(&adapter, mutation).await {
+                    if is_proton_unauthorized_message(&err)
+                        && effective_profile.proton_session.is_some()
+                    {
+                        let refreshed = {
+                            let _guard = lock.lock().await;
+                            let (refreshed, stored) =
+                                refresh_or_relogin_proton_session(&effective_profile, &session)
+                                    .await
+                                    .map_err(|e| plain_proton_error(&e))?;
+                            if let Some(ref hook) = proton_persist {
+                                hook(&stored);
+                            }
+                            refreshed
+                        };
+                        let retry_cfg = ProtonDirectConfig::new(
+                            refreshed,
+                            effective_profile.api_base_url.as_deref(),
+                            None,
+                        )
+                        .map_err(|e| plain_proton_error(&e))?;
+                        let retry_adapter = ProtonDirectAdapter::new(retry_cfg)
+                            .map_err(|e| plain_proton_error(&e))?;
+                        push_mutation_to_provider(&retry_adapter, mutation).await?;
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
         }
         ProviderKind::AsterPack => {
@@ -2451,47 +2743,86 @@ pub async fn push_remote_mutation_live(
     Ok(updated_oauth)
 }
 
-/// Waits for a real server push / IMAP IDLE / JMAP push event on `account`'s Inbox up to
-/// `watch_timeout`, returning `true` when new remote changes arrived.
-///
-/// # Errors
-/// Returns an error if the provider adapter cannot be constructed.
+fn map_watch_error(err: ProtocolError) -> PushWatchOutcome {
+    match err {
+        ProtocolError::RateLimited { retry_after_secs } => PushWatchOutcome::RateLimited {
+            retry_after_secs: retry_after_secs.unwrap_or(180).max(120),
+        },
+        other => {
+            let msg = plain_protocol_error(&other);
+            if is_rate_limit_error_message(&msg) {
+                PushWatchOutcome::RateLimited {
+                    retry_after_secs: 180,
+                }
+            } else {
+                PushWatchOutcome::Error(msg)
+            }
+        }
+    }
+}
+
+async fn watch_imap_persistent(adapter: &ImapAdapter, cycle_timeout: Duration) -> PushWatchOutcome {
+    // Keep ONE authenticated IMAP connection alive across 6 RFC 2177 IDLE cycles (~24 minutes)
+    // so providers like Yahoo Mail see ~2 logins/hour instead of constant reconnect storms.
+    match adapter.watch_idle_session("INBOX", cycle_timeout, 6).await {
+        Ok(ecclesiamail_protocols::IdleEvent::Timeout) => PushWatchOutcome::IdleTimeout,
+        Ok(_) => PushWatchOutcome::Changed,
+        Err(err) => map_watch_error(err),
+    }
+}
+
+/// Waits for a real server push / persistent IMAP IDLE / JMAP push event on `account`'s Inbox,
+/// returning a structured [`PushWatchOutcome`] so callers apply proper exponential backoff on
+/// disconnects and server rate limits instead of hammering logins.
 pub async fn watch_account_push_live(
     account: &AccountRecord,
     profile: &AccountConnectionProfile,
     watch_timeout: Duration,
-) -> Result<bool, String> {
+) -> PushWatchOutcome {
     let mut effective_profile = profile.clone();
     effective_profile.sanitize_profile_hosts();
     let _ = ensure_fresh_oauth_token(account.provider, &mut effective_profile).await;
     match account.provider {
-        ProviderKind::Imap => {
-            let adapter = build_imap_adapter(&effective_profile)?;
-            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
-        }
+        ProviderKind::Imap => match build_imap_adapter(&effective_profile) {
+            Ok(adapter) => watch_imap_persistent(&adapter, watch_timeout).await,
+            Err(err) => PushWatchOutcome::Error(err),
+        },
         ProviderKind::Gmail if !effective_profile.use_xoauth2 => {
-            let adapter = build_imap_adapter(&effective_profile)?;
-            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+            match build_imap_adapter(&effective_profile) {
+                Ok(adapter) => watch_imap_persistent(&adapter, watch_timeout).await,
+                Err(err) => PushWatchOutcome::Error(err),
+            }
         }
         ProviderKind::Jmap => {
             if is_fastmail_app_password_profile(&effective_profile) {
                 let imap_profile = fastmail_imap_fallback_profile(&effective_profile);
-                let adapter = build_imap_adapter(&imap_profile)?;
-                Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                match build_imap_adapter(&imap_profile) {
+                    Ok(adapter) => watch_imap_persistent(&adapter, watch_timeout).await,
+                    Err(err) => PushWatchOutcome::Error(err),
+                }
             } else {
-                let session_url = effective_profile
-                    .jmap_session_url
-                    .clone()
-                    .ok_or_else(|| "Missing JMAP session URL.".to_owned())?;
-                let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-                Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                let Some(session_url) = effective_profile.jmap_session_url.clone() else {
+                    return PushWatchOutcome::Error("Missing JMAP session URL.".to_owned());
+                };
+                match build_jmap_adapter(&effective_profile, session_url) {
+                    Ok(adapter) => {
+                        match watch_provider_push(&adapter, "INBOX", watch_timeout).await {
+                            Ok(true) => PushWatchOutcome::Changed,
+                            Ok(false) => PushWatchOutcome::IdleTimeout,
+                            Err(err) => map_watch_error(err),
+                        }
+                    }
+                    Err(err) => PushWatchOutcome::Error(err),
+                }
             }
         }
         ProviderKind::ProtonDirect
             if effective_profile.bridge_mode == BridgeTransportMode::ProtonBridge =>
         {
-            let adapter = build_imap_adapter(&effective_profile)?;
-            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+            match build_imap_adapter(&effective_profile) {
+                Ok(adapter) => watch_imap_persistent(&adapter, watch_timeout).await,
+                Err(err) => PushWatchOutcome::Error(err),
+            }
         }
         ProviderKind::AsterPack => {
             match effective_profile.bridge_mode {
@@ -2499,20 +2830,38 @@ pub async fn watch_account_push_live(
                     let session_url = effective_profile.jmap_session_url.clone().unwrap_or_else(|| {
                     format!("https://127.0.0.1:{ASTER_BRIDGE_DEFAULT_JMAP_PORT}/.well-known/jmap")
                 });
-                    let adapter = build_jmap_adapter(&effective_profile, session_url)?;
-                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                    match build_jmap_adapter(&effective_profile, session_url) {
+                        Ok(adapter) => {
+                            match watch_provider_push(&adapter, "INBOX", watch_timeout).await {
+                                Ok(true) => PushWatchOutcome::Changed,
+                                Ok(false) => PushWatchOutcome::IdleTimeout,
+                                Err(err) => map_watch_error(err),
+                            }
+                        }
+                        Err(err) => PushWatchOutcome::Error(err),
+                    }
                 }
                 BridgeTransportMode::AsterBridgeImap => {
-                    let adapter = build_imap_adapter(&effective_profile)?;
-                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                    match build_imap_adapter(&effective_profile) {
+                        Ok(adapter) => watch_imap_persistent(&adapter, watch_timeout).await,
+                        Err(err) => PushWatchOutcome::Error(err),
+                    }
                 }
                 BridgeTransportMode::Direct | BridgeTransportMode::ProtonBridge => {
-                    let adapter = build_aster_direct_adapter(&effective_profile)?;
-                    Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+                    match build_aster_direct_adapter(&effective_profile) {
+                        Ok(adapter) => {
+                            match watch_provider_push(&adapter, "INBOX", watch_timeout).await {
+                                Ok(true) => PushWatchOutcome::Changed,
+                                Ok(false) => PushWatchOutcome::IdleTimeout,
+                                Err(err) => map_watch_error(err),
+                            }
+                        }
+                        Err(err) => PushWatchOutcome::Error(err),
+                    }
                 }
             }
         }
-        _ => Ok(false),
+        _ => PushWatchOutcome::IdleTimeout,
     }
 }
 
@@ -2546,6 +2895,20 @@ pub async fn send_message_live(
     account: &AccountRecord,
     profile: &AccountConnectionProfile,
     outbound: &OutboundMessage,
+) -> Result<SendReceipt, String> {
+    send_message_live_with_hooks(account, profile, outbound, None).await
+}
+
+/// Dispatches an outbound RFC 5322 message, invoking `proton_persist` immediately whenever a
+/// Proton Direct session needs silent refresh before encrypting and submitting.
+///
+/// # Errors
+/// Returns a plain-language error string if submission fails or credentials are missing.
+pub async fn send_message_live_with_hooks(
+    account: &AccountRecord,
+    profile: &AccountConnectionProfile,
+    outbound: &OutboundMessage,
+    proton_persist: Option<ProtonSessionPersistHook>,
 ) -> Result<SendReceipt, String> {
     let mut effective_profile = profile.clone();
     effective_profile.sanitize_profile_hosts();
@@ -2640,20 +3003,84 @@ pub async fn send_message_live(
                 // Proton Mail Bridge automatically records sent mail in Sent over SMTP.
                 send_esmtp_for_profile(profile, outbound).await
             } else {
-                let (session, _) = resolve_proton_session(profile).await?;
-                let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)
-                    .map_err(|e| plain_proton_error(&e))?;
+                let lock = proton_account_refresh_lock(&account.id);
+                let session = {
+                    let _guard = lock.lock().await;
+                    let (mut sess, stored_opt) = resolve_proton_session(profile).await?;
+                    if let Some(ref stored) = stored_opt
+                        && let Some(ref hook) = proton_persist
+                    {
+                        hook(stored);
+                    }
+                    if let Some(cached) = &profile.proton_session
+                        && stored_opt.is_none()
+                        && cached.should_proactively_refresh(Utc::now().timestamp_millis())
+                        && let Ok((refreshed, stored)) =
+                            refresh_or_relogin_proton_session(profile, &sess).await
+                    {
+                        if let Some(ref hook) = proton_persist {
+                            hook(&stored);
+                        }
+                        sess = refreshed;
+                    }
+                    sess
+                };
+                let cfg = ProtonDirectConfig::new(
+                    session.clone(),
+                    profile.api_base_url.as_deref(),
+                    None,
+                )
+                .map_err(|e| plain_proton_error(&e))?;
                 let mut adapter =
                     ProtonDirectAdapter::new(cfg).map_err(|e| plain_proton_error(&e))?;
                 let mailbox_pw = profile.effective_mailbox_password();
-                adapter
+                let first_res: Result<SendReceipt, (String, bool)> = match adapter
                     .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
                     .await
-                    .map_err(|e| plain_proton_error(&e))?;
-                adapter
-                    .send_message(outbound)
-                    .await
-                    .map_err(|e| plain_protocol_error(&e))
+                {
+                    Ok(_) => adapter.send_message(outbound).await.map_err(|e| {
+                        let msg = plain_protocol_error(&e);
+                        let unauth = is_proton_unauthorized_message(&msg);
+                        (msg, unauth)
+                    }),
+                    Err(e) => {
+                        let unauth = e.is_unauthorized();
+                        Err((plain_proton_error(&e), unauth))
+                    }
+                };
+                match first_res {
+                    Ok(receipt) => Ok(receipt),
+                    Err((_, true)) if profile.proton_session.is_some() => {
+                        let refreshed = {
+                            let _guard = lock.lock().await;
+                            let (refreshed, stored) =
+                                refresh_or_relogin_proton_session(profile, &session)
+                                    .await
+                                    .map_err(|e| plain_proton_error(&e))?;
+                            if let Some(ref hook) = proton_persist {
+                                hook(&stored);
+                            }
+                            refreshed
+                        };
+                        let retry_cfg = ProtonDirectConfig::new(
+                            refreshed,
+                            profile.api_base_url.as_deref(),
+                            None,
+                        )
+                        .map_err(|e| plain_proton_error(&e))?;
+                        let mut retry_adapter = ProtonDirectAdapter::new(retry_cfg)
+                            .map_err(|e| plain_proton_error(&e))?;
+                        retry_adapter
+                            .unlock_openpgp_keyring_live(mailbox_pw.as_bytes())
+                            .await
+                            .map_err(|e| plain_proton_error(&e))?;
+                        retry_adapter
+                            .send_message(outbound)
+                            .await
+                            .map_err(|e| plain_protocol_error(&e))
+                    }
+                    Err((msg, _)) => Err(msg),
+                }
             }
         }
         ProviderKind::AsterPack => match profile.bridge_mode {
@@ -2740,6 +3167,19 @@ pub async fn test_account_connection(
     }
 }
 
+async fn unlock_proton_keyring_for_profile(
+    profile: &AccountConnectionProfile,
+    session: ProtonSession,
+) -> ecclesiamail_protocols::proton::ProtonResult<()> {
+    let cfg = ProtonDirectConfig::new(session, profile.api_base_url.as_deref(), None)?;
+    let mut adapter = ProtonDirectAdapter::new(cfg)?;
+    let mailbox_pw = profile.effective_mailbox_password();
+    adapter
+        .unlock_openpgp_keyring_live_with_hv(mailbox_pw.as_bytes(), profile.proton_hv_pair())
+        .await
+        .map(|_| ())
+}
+
 /// Detailed connection probe returning any newly authenticated Proton Direct session or live
 /// `verify.proton.me` human-verification challenge metadata.
 pub async fn test_account_connection_detailed(
@@ -2755,28 +3195,31 @@ pub async fn test_account_connection_detailed(
     if account.provider == ProviderKind::ProtonDirect
         && profile.bridge_mode != BridgeTransportMode::ProtonBridge
     {
+        let lock = proton_account_refresh_lock(&account.id);
+        let _guard = lock.lock().await;
         return match resolve_proton_session_raw(profile).await {
-            Ok((session, new_stored)) => {
-                let cfg = match ProtonDirectConfig::new(
-                    session.clone(),
-                    profile.api_base_url.as_deref(),
-                    None,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return ConnectionTestResult::Failed(plain_proton_error(&e)),
-                };
-                let mut adapter = match ProtonDirectAdapter::new(cfg) {
-                    Ok(a) => a,
-                    Err(e) => return ConnectionTestResult::Failed(plain_proton_error(&e)),
-                };
-                let mailbox_pw = profile.effective_mailbox_password();
-                if let Err(err) = adapter
-                    .unlock_openpgp_keyring_live_with_hv(
-                        mailbox_pw.as_bytes(),
-                        profile.proton_hv_pair(),
-                    )
+            Ok((mut session, mut new_stored)) => {
+                let first_err = unlock_proton_keyring_for_profile(profile, session.clone())
                     .await
-                {
+                    .err();
+                let final_err = match first_err {
+                    None => None,
+                    Some(err) if err.is_unauthorized() && profile.proton_session.is_some() => {
+                        match refresh_or_relogin_proton_session(profile, &session).await {
+                            Ok((refreshed, stored)) => {
+                                session = refreshed;
+                                new_stored = Some(stored);
+                                unlock_proton_keyring_for_profile(profile, session.clone())
+                                    .await
+                                    .err()
+                            }
+                            Err(refresh_err) => Some(refresh_err),
+                        }
+                    }
+                    Some(err) => Some(err),
+                };
+
+                if let Some(err) = final_err {
                     return match err {
                         ProtonError::HumanVerificationRequired {
                             verification_url,
@@ -3557,5 +4000,43 @@ mod tests {
             proton_hv.effective_mailbox_password().as_str(),
             "secret-pass"
         );
+    }
+
+    #[test]
+    fn proton_proactive_refresh_window_and_rate_limit_detection_work() {
+        let now_ms = 1_750_000_000_000i64;
+        let fresh = StoredProtonSession {
+            uid: "u1".to_owned(),
+            access_token: "a1".to_owned(),
+            refresh_token: "r1".to_owned(),
+            scopes: vec!["full".to_owned()],
+            server_proof: "p1".to_owned(),
+            two_password_mode: false,
+            session_cookies: None,
+            refreshed_at_ms: now_ms - (2 * 60 * 60 * 1000),
+        };
+        assert!(!fresh.should_proactively_refresh(now_ms));
+
+        let stale = StoredProtonSession {
+            refreshed_at_ms: now_ms - (11 * 60 * 60 * 1000),
+            ..fresh.clone()
+        };
+        assert!(stale.should_proactively_refresh(now_ms));
+
+        let legacy_no_timestamp = StoredProtonSession {
+            refreshed_at_ms: 0,
+            ..fresh
+        };
+        assert!(!legacy_no_timestamp.should_proactively_refresh(now_ms));
+
+        assert!(is_rate_limit_error_message(
+            "The mail server asked us to slow down. Please try again in a moment."
+        ));
+        assert!(is_rate_limit_error_message(
+            "E0002 NO [LIMIT] AUTHENTICATE Rate limit hit."
+        ));
+        assert!(!is_rate_limit_error_message(
+            "Sign-in was refused by the mail server (AUTHENTICATIONFAILED)."
+        ));
     }
 }

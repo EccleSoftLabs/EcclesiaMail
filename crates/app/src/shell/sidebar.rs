@@ -2367,9 +2367,9 @@ fn unified_inbox_logo_tile(
         .child(dynamic(move || {
             let style = store.accounts_hover_style.get();
             let card_width = match style {
-                AccountsHoverCardStyle::TopCallout => 248.0,
-                AccountsHoverCardStyle::FloatingGlass => 264.0,
-                AccountsHoverCardStyle::RichSplit => 276.0,
+                AccountsHoverCardStyle::TopCallout => 264.0,
+                AccountsHoverCardStyle::FloatingGlass => 272.0,
+                AccountsHoverCardStyle::RichSplit => 280.0,
             };
             let header = view()
                 .flex_row()
@@ -2734,9 +2734,9 @@ fn account_logo_tile(
         .child(dynamic(move || {
             let style = store.accounts_hover_style.get();
             let card_width = match style {
-                AccountsHoverCardStyle::TopCallout => 256.0,
-                AccountsHoverCardStyle::FloatingGlass => 272.0,
-                AccountsHoverCardStyle::RichSplit => 284.0,
+                AccountsHoverCardStyle::TopCallout => 282.0,
+                AccountsHoverCardStyle::FloatingGlass => 286.0,
+                AccountsHoverCardStyle::RichSplit => 292.0,
             };
             let save_submit_id = acc_id_save_submit.clone();
             let save_btn_id = acc_id_save_btn.clone();
@@ -2890,6 +2890,7 @@ fn account_logo_tile(
 
             let actions_row = view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .child(

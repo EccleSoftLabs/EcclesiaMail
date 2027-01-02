@@ -414,15 +414,21 @@ pub async fn push_mutation_to_provider(
 }
 
 /// Waits for a real server push/IDLE wakeup event on `provider` (IMAP IDLE, JMAP push, or REST
-/// watch) up to `watch_timeout`, returning `true` if the server reported mailbox changes.
+/// watch) up to `watch_timeout`, returning `Ok(true)` when the server reported mailbox changes,
+/// `Ok(false)` on clean timeout, or `Err(ProtocolError)` so callers back off cleanly on network
+/// or rate-limit errors instead of reconnecting in a tight loop.
+///
+/// # Errors
+/// Propagates [`ecclesiamail_protocols::ProtocolError`] from the underlying provider.
 pub async fn watch_provider_push(
     provider: &dyn EmailProvider,
     inbox_mailbox_id: &str,
     watch_timeout: Duration,
-) -> bool {
+) -> Result<bool, ecclesiamail_protocols::ProtocolError> {
     match provider.idle_watch(inbox_mailbox_id, watch_timeout).await {
-        Ok(IdleEvent::Timeout) | Err(_) => false,
-        Ok(_) => true,
+        Ok(IdleEvent::Timeout) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(err) => Err(err),
     }
 }
 

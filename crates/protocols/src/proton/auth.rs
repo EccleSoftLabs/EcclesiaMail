@@ -1,6 +1,7 @@
 //! Proton `/auth/v4/info`, `/auth/v4`, `/auth/v4/2fa` (TOTP), entitlement checks,
 //! honest `x-pm-appversion` headers, and visible HTTP `9001` Human Verification handoff.
 
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -582,10 +583,16 @@ impl ProtonAuthClient {
     /// Refreshes an existing [`ProtonSession`] via `POST /auth/v4/refresh` so bridgeless Proton
     /// accounts stay signed in seamlessly across long sessions.
     ///
+    /// Matches official `ProtonMail/go-proton-api` (`manager_auth.go`) by sending `UID`,
+    /// `RefreshToken`, `ResponseType`, `GrantType`, `RedirectURI`, a random per-request `State`
+    /// token, and the current `AccessToken`.
+    ///
     /// # Errors
     /// Returns [`ProtonError`] if the refresh token was revoked or the network request fails.
     pub async fn refresh_session(&self, session: &ProtonSession) -> ProtonResult<ProtonSession> {
         let url = format!("{}/auth/v4/refresh", self.api_base_url);
+        let state = generate_refresh_state_token();
+        let body = build_refresh_request_body(session, &state);
         let mut req = self
             .http
             .post(&url)
@@ -593,13 +600,7 @@ impl ProtonAuthClient {
             .header("accept", PROTON_API_ACCEPT)
             .header("user-agent", PROTON_CLIENT_USER_AGENT)
             .header("x-pm-uid", &session.uid)
-            .json(&json!({
-                "UID": session.uid,
-                "RefreshToken": session.refresh_token.as_str(),
-                "ResponseType": "token",
-                "GrantType": "refresh_token",
-                "RedirectURI": "https://protonmail.ch"
-            }));
+            .json(&body);
         if let Some(cookies) = session.session_cookies.as_ref() {
             req = req.header(reqwest::header::COOKIE, cookies.as_str());
         }
@@ -653,6 +654,28 @@ impl ProtonAuthClient {
             session_cookies: merged.map(Zeroizing::new),
         })
     }
+}
+
+fn generate_refresh_state_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
+}
+
+fn build_refresh_request_body(session: &ProtonSession, state: &str) -> Value {
+    json!({
+        "UID": session.uid,
+        "RefreshToken": session.refresh_token.as_str(),
+        "ResponseType": "token",
+        "GrantType": "refresh_token",
+        "RedirectURI": "https://protonmail.ch",
+        "State": state,
+        "AccessToken": session.access_token.as_str(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -769,5 +792,36 @@ mod tests {
             Some("Session-Id=xyz789; Tag=default")
         );
         assert_eq!(extract_cookie_header_values(&[]), None);
+    }
+
+    #[test]
+    fn refresh_request_body_includes_required_go_proton_api_fields_and_state() {
+        let session = ProtonSession {
+            uid: "uid-123".to_owned(),
+            access_token: Zeroizing::new("expired-access-tok".to_owned()),
+            refresh_token: Zeroizing::new("valid-refresh-tok".to_owned()),
+            scopes: vec!["full".to_owned(), "mail".to_owned()],
+            two_factor_pending: false,
+            fido2_only: false,
+            two_password_mode: false,
+            server_proof: "proof".to_owned(),
+            session_cookies: None,
+        };
+        let state = generate_refresh_state_token();
+        assert_eq!(state.len(), 32);
+        let body = build_refresh_request_body(&session, &state);
+        assert_eq!(body["UID"].as_str(), Some("uid-123"));
+        assert_eq!(body["RefreshToken"].as_str(), Some("valid-refresh-tok"));
+        assert_eq!(body["AccessToken"].as_str(), Some("expired-access-tok"));
+        assert_eq!(body["ResponseType"].as_str(), Some("token"));
+        assert_eq!(body["GrantType"].as_str(), Some("refresh_token"));
+        assert_eq!(body["RedirectURI"].as_str(), Some("https://protonmail.ch"));
+        assert_eq!(body["State"].as_str(), Some(state.as_str()));
+
+        let err_401 = ProtonError::ApiError {
+            code: 401,
+            message: "Invalid access token".to_owned(),
+        };
+        assert!(err_401.is_unauthorized());
     }
 }

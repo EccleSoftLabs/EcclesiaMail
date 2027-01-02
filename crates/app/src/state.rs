@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
@@ -80,9 +80,11 @@ use crate::find_in_message::{
 };
 use crate::i18n::{AppLanguage, apply_language};
 use crate::mail_sync::{
-    AccountConnectionProfile, DEFAULT_SYNC_FETCH_LIMIT, FetchedRemoteMessage,
-    ManualServerOverrides, SyncAccountOutcome, push_remote_mutation_live, send_message_live,
-    sync_account_live_with_known_uids, test_account_connection, watch_account_push_live,
+    AccountConnectionProfile, ConnectionTestResult, DEFAULT_SYNC_FETCH_LIMIT, FetchedRemoteMessage,
+    ManualServerOverrides, ProtonSessionPersistHook, PushWatchOutcome, SyncAccountOutcome,
+    is_rate_limit_error_message, push_remote_mutation_live_with_hooks,
+    send_message_live_with_hooks, sync_account_live_with_known_uids_and_hooks,
+    test_account_connection_detailed, watch_account_push_live,
 };
 use crate::oauth_flow::OAuthTokenSet;
 use crate::persistence::{
@@ -2662,6 +2664,9 @@ pub struct AppStore {
     sync_cursors: Stored<PersistedSyncCursors>,
     /// Tracks accounts that already have an active background IMAP IDLE / JMAP SSE push watcher.
     watched_push_accounts: Stored<HashSet<AccountId>>,
+    /// Per-account server rate-limit cooldown deadlines so background polls never hammer throttled
+    /// servers like Yahoo Mail (`[LIMIT] AUTHENTICATE Rate limit hit`).
+    rate_limited_until: Stored<HashMap<AccountId, Instant>>,
     /// Guards the single lightweight 5-minute periodic fallback wakeup timer.
     periodic_fallback_started: Stored<bool>,
     /// Email sync schedule mode (`Auto` push + background vs `Manual` on demand).
@@ -3211,6 +3216,7 @@ impl AppStore {
             close_to_tray: signal(initial_close_to_tray),
             sync_cursors: stored(persisted_sync_cursors),
             watched_push_accounts: stored(HashSet::new()),
+            rate_limited_until: stored(HashMap::new()),
             periodic_fallback_started: stored(false),
             sync_mode: signal(initial_sync_mode),
             auto_sync_enabled: stored(initial_auto_sync_flag),
@@ -3992,11 +3998,15 @@ impl AppStore {
 
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
             let spawned = self.backend.with(|opt| {
-                let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+                let b = opt.as_ref()?;
+                let rt = b.sync_supervisor.runtime()?;
+                let pool = Arc::clone(&b.pool);
                 rt.spawn(async move {
-                    let res = send_message_live(&acct, &profile, &outbound)
-                        .await
-                        .map(|r| r.transport_used);
+                    let proton_hook = make_proton_persist_hook(pool, acct.clone());
+                    let res =
+                        send_message_live_with_hooks(&acct, &profile, &outbound, Some(proton_hook))
+                            .await
+                            .map(|r| r.transport_used);
                     let _ = tx.send(res);
                 });
                 Some(())
@@ -4305,7 +4315,12 @@ impl AppStore {
     /// ingestion, streaming each finished account straight into the UI without blocking on slower
     /// providers.
     pub fn check_mail(&self) {
+        self.check_mail_with_options(false);
+    }
+
+    fn check_mail_with_options(&self, is_periodic_fallback: bool) {
         self.replay_pending_remote_mutations();
+        let now = Instant::now();
         let external_jobs: Vec<(AccountRecord, AccountConnectionProfile)> = self
             .accounts
             .with_untracked(|accs| {
@@ -4316,8 +4331,29 @@ impl AppStore {
             })
             .into_iter()
             .filter(|acct| {
-                self.in_flight_sync_accounts
-                    .with(|set| !set.contains(&acct.id))
+                let in_flight = self
+                    .in_flight_sync_accounts
+                    .with(|set| set.contains(&acct.id));
+                if in_flight {
+                    return false;
+                }
+                if is_periodic_fallback {
+                    // Accounts with an active persistent IMAP IDLE / JMAP push watcher already
+                    // receive live change notifications without polling every 5 minutes.
+                    let has_live_push = self
+                        .watched_push_accounts
+                        .with(|set| set.contains(&acct.id));
+                    if has_live_push {
+                        return false;
+                    }
+                    let cooled_down = self
+                        .rate_limited_until
+                        .with(|map| map.get(&acct.id).is_some_and(|&until| now < until));
+                    if cooled_down {
+                        return false;
+                    }
+                }
+                true
             })
             .map(|acct| {
                 let cred_opt = self.backend.with(|opt| {
@@ -4338,7 +4374,7 @@ impl AppStore {
             .with_untracked(|accs| accs.iter().any(|a| a.provider != ProviderKind::LocalOnly));
         if external_jobs.is_empty() {
             if has_any_external {
-                // Every external account is already syncing in flight; avoid duplicate syncs.
+                // Every external account is already syncing, on live push, or cooling down cleanly.
                 return;
             }
             let pending = self.pending_outbox.with_untracked(Vec::len);
@@ -4401,12 +4437,14 @@ impl AppStore {
                     let acct_id = acct.id.clone();
                     let email = acct.email.clone();
                     let known_uids = collect_known_remote_uids(&pool_one, &acct_id);
-                    let res = match sync_account_live_with_known_uids(
+                    let proton_hook = make_proton_persist_hook(Arc::clone(&pool_one), acct.clone());
+                    let res = match sync_account_live_with_known_uids_and_hooks(
                         &acct,
                         &profile,
                         &cursors_one,
                         &known_uids,
                         fetch_limit,
+                        Some(proton_hook),
                     )
                     .await
                     {
@@ -4459,6 +4497,9 @@ impl AppStore {
                                 store.in_flight_sync_accounts.with(|set| {
                                     set.remove(&outcome.account_id);
                                 });
+                                store.rate_limited_until.with(|map| {
+                                    map.remove(&outcome.account_id);
+                                });
                                 store.account_sync_errors.update(|m| {
                                     m.remove(&outcome.account_id);
                                 });
@@ -4498,14 +4539,29 @@ impl AppStore {
                                 store.in_flight_sync_accounts.with(|set| {
                                     set.remove(&acct_id);
                                 });
-                                store.account_sync_ok.update(|set| {
-                                    set.remove(&acct_id);
-                                });
-                                store.account_sync_errors.update(|m| {
-                                    m.insert(acct_id, SharedString::from(reason.clone()));
-                                });
-                                if first_error.is_none() {
-                                    first_error = Some((acct_email, reason));
+                                let is_rate_limited = is_rate_limit_error_message(&reason);
+                                if is_rate_limited {
+                                    store.rate_limited_until.with(|map| {
+                                        map.insert(
+                                            acct_id.clone(),
+                                            Instant::now() + Duration::from_secs(180),
+                                        );
+                                    });
+                                }
+                                if !(is_periodic_fallback && is_rate_limited) {
+                                    store.account_sync_ok.update(|set| {
+                                        set.remove(&acct_id);
+                                    });
+                                    store.account_sync_errors.update(|m| {
+                                        m.insert(acct_id, SharedString::from(reason.clone()));
+                                    });
+                                    if first_error.is_none() {
+                                        first_error = Some((acct_email, reason));
+                                    }
+                                } else {
+                                    log::info!(
+                                        "quietly backing off periodic sync for {acct_email} after server rate limit"
+                                    );
                                 }
                             }
                         }
@@ -4807,39 +4863,96 @@ impl AppStore {
         let auto_flag = self.auto_sync_enabled.with(|flag| Arc::clone(flag));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<AccountId>>();
         let spawned = self.backend.with(|opt| {
-            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
-            for (acct, profile) in external_jobs {
+            let b = opt.as_ref()?;
+            let rt = b.sync_supervisor.runtime()?;
+            let pool = Arc::clone(&b.pool);
+            for (acct, _initial_profile) in external_jobs {
                 let tx_clone = tx.clone();
                 let auto_watch = Arc::clone(&auto_flag);
+                let pool_watch = Arc::clone(&pool);
                 rt.spawn(async move {
+                    // Stagger initial IDLE connection by 8 seconds so launch `check_mail()`
+                    // completes its first login without overlapping a second simultaneous login
+                    // (prevents Yahoo `[LIMIT] AUTHENTICATE Rate limit hit`).
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let mut consecutive_errors: u32 = 0;
                     loop {
                         if !auto_watch.load(Ordering::Relaxed) {
                             tokio::time::sleep(Duration::from_secs(5)).await;
                             continue;
                         }
-                        match watch_account_push_live(&acct, &profile, Duration::from_secs(240))
-                            .await
+                        // Reload the latest encrypted credentials from VaultPool on every
+                        // reconnect so password edits or refreshed tokens apply immediately, and
+                        // stop cleanly if the user removed the account.
+                        let live_acct = match pool_watch.list_accounts() {
+                            Ok(list) => match list.into_iter().find(|a| a.id == acct.id) {
+                                Some(found) => found,
+                                None => break,
+                            },
+                            Err(_) => acct.clone(),
+                        };
+                        let cred_opt = pool_watch
+                            .get_account_credentials(&live_acct.id)
+                            .ok()
+                            .flatten();
+                        let live_profile = AccountConnectionProfile::decode_from_vault_bytes(
+                            &live_acct.email,
+                            live_acct.provider,
+                            cred_opt.as_ref().map(|z| z.as_slice()),
+                        );
+                        match watch_account_push_live(
+                            &live_acct,
+                            &live_profile,
+                            Duration::from_secs(240),
+                        )
+                        .await
                         {
-                            Ok(true) => {
+                            PushWatchOutcome::Changed => {
+                                consecutive_errors = 0;
                                 if auto_watch.load(Ordering::Relaxed)
-                                    && tx_clone.send(Some(acct.id.clone())).is_err()
+                                    && tx_clone.send(Some(live_acct.id.clone())).is_err()
                                 {
                                     break;
                                 }
+                                tokio::time::sleep(Duration::from_secs(4)).await;
                             }
-                            Ok(false) => {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            PushWatchOutcome::IdleTimeout => {
+                                consecutive_errors = 0;
+                                tokio::time::sleep(Duration::from_secs(5)).await;
                             }
-                            Err(_) => {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            PushWatchOutcome::RateLimited { retry_after_secs } => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                let backoff = (retry_after_secs
+                                    .max(180)
+                                    .saturating_mul(1u64 << consecutive_errors.min(2)))
+                                .min(900);
+                                log::info!(
+                                    "push watcher for {} cooling down for {}s after server rate limit",
+                                    live_acct.email,
+                                    backoff
+                                );
+                                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                            }
+                            PushWatchOutcome::Error(err) => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                let backoff =
+                                    (60u64.saturating_mul(1u64 << (consecutive_errors - 1).min(3)))
+                                        .min(600);
+                                log::debug!(
+                                    "push watcher for {} backing off {}s after error: {err}",
+                                    live_acct.email,
+                                    backoff
+                                );
+                                tokio::time::sleep(Duration::from_secs(backoff)).await;
                             }
                         }
                     }
                 });
             }
             if start_periodic {
-                // Lightweight 5-minute periodic fallback wakeup so REST/POP3/Direct accounts also
-                // stay fresh even when IDLE/SSE push is unsupported.
+                // Lightweight 5-minute periodic fallback wakeup for non-push accounts (Proton
+                // Direct, Gmail REST, Microsoft Graph, POP3) so Proton sessions also rotate
+                // proactively before access-token expiry.
                 let tx_periodic = tx.clone();
                 let auto_periodic = Arc::clone(&auto_flag);
                 rt.spawn(async move {
@@ -4866,7 +4979,7 @@ impl AppStore {
                         }
                         match target {
                             Some(acct_id) => store.sync_single_account(&acct_id),
-                            None => store.check_mail(),
+                            None => store.check_mail_with_options(true),
                         }
                     }
                 });
@@ -4931,11 +5044,20 @@ impl AppStore {
         );
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<OAuthTokenSet>, String>>();
         let spawned = self.backend.with(|opt| {
-            let rt = opt.as_ref()?.sync_supervisor.runtime()?;
+            let b = opt.as_ref()?;
+            let rt = b.sync_supervisor.runtime()?;
+            let pool = Arc::clone(&b.pool);
             let acct_bg = acct.clone();
             let mut_bg = mutation.clone();
             rt.spawn(async move {
-                let res = push_remote_mutation_live(&acct_bg, &profile, &mut_bg).await;
+                let proton_hook = make_proton_persist_hook(pool, acct_bg.clone());
+                let res = push_remote_mutation_live_with_hooks(
+                    &acct_bg,
+                    &profile,
+                    &mut_bg,
+                    Some(proton_hook),
+                )
+                .await;
                 let _ = tx.send(res);
             });
             Some(())
@@ -9065,12 +9187,14 @@ impl AppStore {
                 let acct_id = account.id.clone();
                 let email = account.email.clone();
                 let known_uids = collect_known_remote_uids(&pool, &acct_id);
-                let res = match sync_account_live_with_known_uids(
+                let proton_hook = make_proton_persist_hook(Arc::clone(&pool), account.clone());
+                let res = match sync_account_live_with_known_uids_and_hooks(
                     &account,
                     &live_profile,
                     &cursors_snapshot,
                     &known_uids,
                     fetch_limit,
+                    Some(proton_hook),
                 )
                 .await
                 {
@@ -9126,6 +9250,9 @@ impl AppStore {
                             store.in_flight_sync_accounts.with(|set| {
                                 set.remove(&outcome.account_id);
                             });
+                            store.rate_limited_until.with(|map| {
+                                map.remove(&outcome.account_id);
+                            });
                             store.account_sync_errors.update(|m| {
                                 m.remove(&outcome.account_id);
                             });
@@ -9180,6 +9307,14 @@ impl AppStore {
                             store.in_flight_sync_accounts.with(|set| {
                                 set.remove(&acct_id);
                             });
+                            if is_rate_limit_error_message(&reason) {
+                                store.rate_limited_until.with(|map| {
+                                    map.insert(
+                                        acct_id.clone(),
+                                        Instant::now() + Duration::from_secs(180),
+                                    );
+                                });
+                            }
                             store.account_sync_ok.update(|set| {
                                 set.remove(&acct_id);
                             });
@@ -9262,11 +9397,11 @@ impl AppStore {
             acct.provider,
             cred_opt.as_ref().map(|z| z.as_slice()),
         );
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<ConnectionTestResult>();
         let spawned = self.backend.with(|opt| {
             let rt = opt.as_ref()?.sync_supervisor.runtime()?;
             rt.spawn(async move {
-                let _ = tx.send(test_account_connection(&acct, &profile).await);
+                let _ = tx.send(test_account_connection_detailed(&acct, &profile).await);
             });
             Some(())
         });
@@ -9276,7 +9411,16 @@ impl AppStore {
             self.root_owner.run(|| {
                 spawn(async move {
                     match rx.await {
-                        Ok(Ok(detail)) => {
+                        Ok(ConnectionTestResult::Connected {
+                            summary: detail,
+                            updated_proton_session,
+                        }) => {
+                            if let Some(sess) = updated_proton_session {
+                                store.persist_proton_session(&acct_id_done, &sess);
+                            }
+                            store.rate_limited_until.with(|map| {
+                                map.remove(&acct_id_done);
+                            });
                             store.account_sync_errors.update(|m| {
                                 m.remove(&acct_id_done);
                             });
@@ -9292,7 +9436,20 @@ impl AppStore {
                                 Duration::from_secs(4),
                             );
                         }
-                        Ok(Err(reason)) => {
+                        Ok(
+                            ConnectionTestResult::ProtonHumanVerification {
+                                message: reason, ..
+                            }
+                            | ConnectionTestResult::Failed(reason),
+                        ) => {
+                            if is_rate_limit_error_message(&reason) {
+                                store.rate_limited_until.with(|map| {
+                                    map.insert(
+                                        acct_id_done.clone(),
+                                        Instant::now() + Duration::from_secs(180),
+                                    );
+                                });
+                            }
                             store.account_sync_ok.update(|set| {
                                 set.remove(&acct_id_done);
                             });
@@ -14270,6 +14427,24 @@ fn fetch_remote_images_via_ohttp(
         return Err(err);
     }
     Ok(loaded)
+}
+
+/// Builds a thread-safe hook that persists a newly rotated Proton Direct session atomically to
+/// encrypted `VaultPool` storage immediately after `/auth/v4/refresh` succeeds so single-use
+/// refresh tokens are never lost even if a follow-up request fails.
+fn make_proton_persist_hook(pool: Arc<VaultPool>, acct: AccountRecord) -> ProtonSessionPersistHook {
+    Arc::new(move |session: &crate::mail_sync::StoredProtonSession| {
+        let existing = pool.get_account_credentials(&acct.id).ok().flatten();
+        let mut profile = AccountConnectionProfile::decode_from_vault_bytes(
+            &acct.email,
+            acct.provider,
+            existing.as_ref().map(|z| z.as_slice()),
+        );
+        profile.proton_session = Some(session.clone());
+        if let Some(encoded) = profile.encode_to_vault_bytes() {
+            let _ = pool.upsert_account(&acct, Some(encoded.as_slice()));
+        }
+    })
 }
 
 /// Builds a readable multi-line-ready message preview snippet by stripping newsletter browser-view
