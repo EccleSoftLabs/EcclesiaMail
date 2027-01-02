@@ -1159,6 +1159,12 @@ where
         }
     }
 
+    /// Retains only entries satisfying `predicate`, keeping recency order consistent.
+    pub fn retain(&mut self, mut predicate: impl FnMut(&K, &V) -> bool) {
+        self.map.retain(|k, v| predicate(k, v));
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
     /// Drops all cached entries.
     pub fn clear(&mut self) {
         self.map.clear();
@@ -8623,9 +8629,10 @@ impl AppStore {
         account: AccountRecord,
         live_profile: AccountConnectionProfile,
     ) {
+        let guard_acct_id = account.id.clone();
         let already_running = self
             .in_flight_sync_accounts
-            .with(|set| !set.insert(account.id.clone()));
+            .with(|set| !set.insert(guard_acct_id.clone()));
         if already_running {
             return;
         }
@@ -8694,12 +8701,12 @@ impl AppStore {
 
         if spawned.is_some() && self.root_owner.is_live() {
             let store = *self;
-            let guard_acct_id = account.id;
+            let guard_id = guard_acct_id.clone();
             self.root_owner.run(|| {
                 spawn(async move {
                     let Ok(res) = rx.await else {
                         store.in_flight_sync_accounts.with(|set| {
-                            set.remove(&guard_acct_id);
+                            set.remove(&guard_id);
                         });
                         store.sync_status.set(SyncStatus::Offline {
                             queued: store.pending_outbox.with_untracked(Vec::len),
@@ -8780,7 +8787,7 @@ impl AppStore {
             });
         } else {
             self.in_flight_sync_accounts.with(|set| {
-                set.remove(&account.id);
+                set.remove(&guard_acct_id);
             });
         }
     }
@@ -9814,9 +9821,11 @@ impl AppStore {
             let _ = b.pool.upsert_message_with_labels(&msg, &links);
             b.index_message_if_search_loaded(&msg, true);
             b.raw_messages.borrow_mut().insert(msg.id, raw);
-            b.rendered_cache
-                .borrow_mut()
-                .retain(|(t_key, _), _| t_key != &tid);
+            if let Ok(mut cache) = b.rendered_cache.lock() {
+                cache.retain(|(t_key, _), _| t_key != &tid);
+            }
+            b.bimi_cache.borrow_mut().remove(&tid);
+            b.crypto_report_cache.borrow_mut().remove(&tid);
             append_redacted_diagnostic(&b.support_dir, "inline reply appended to conversation");
         });
 
