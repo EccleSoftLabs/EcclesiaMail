@@ -14530,9 +14530,10 @@ mod tests {
     #[test]
     fn prepare_and_ingest_remote_batch_commits_chunked_and_deduplicates_blobs() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let pool =
-            VaultPool::open(&dir.path().join("vault.db"), &[0x42u8; 32]).expect("vault pool");
-        let blobs = BlobStore::open(&dir.path().join("blobs"), &[0x43u8; 32], 32 * 1024 * 1024)
+        let db_key = ecclesiamail_crypto::SecretKeyBytes::generate();
+        let blob_key = ecclesiamail_crypto::SecretKeyBytes::generate();
+        let pool = VaultPool::open(&dir.path().join("vault.db"), &db_key).expect("vault pool");
+        let blobs = BlobStore::open(&dir.path().join("blobs"), &blob_key, 32 * 1024 * 1024)
             .expect("blob store");
         let acc_id = AccountId::new("acc-fast-batch");
         pool.upsert_account(
