@@ -31,7 +31,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-win-x64
+          key: release-ci-test-win-x64-v1
           cache-on-failure: true
       - name: Configure Strawberry Perl for vendored OpenSSL/SQLCipher
         shell: pwsh
@@ -47,17 +47,19 @@ jobs:
           ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_ID: ${{ secrets.ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_ID }}
           ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_SECRET: ${{ secrets.ECCLESIAMAIL_YAHOO_OAUTH_CLIENT_SECRET }}
         run: cargo build --release --locked --bin ecclesiamail --bin ecclesiamail-cli
-      - run: cargo test --release --locked -p ecclesiamail-crypto --lib
-      - run: cargo test --release --locked -p ecclesiamail-protocols --lib
-      - run: cargo test --release --locked -p ecclesiamail-protocols --test discovery_and_adapters
-      - run: cargo test --release --locked -p ecclesiamail-protocols --test proton_bridgeless
-      - run: cargo test --release --locked -p ecclesiamail-store --lib
-      - run: cargo test --release --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
-      - run: cargo test --release --locked -p ecclesiamail-renderer --lib
-      - run: cargo test --release --locked -p ecclesiamail-renderer --test shield_and_grid_ast
-      - run: cargo test --release --locked -p ecclesiamail-platform --lib
-      - run: cargo test --release --locked -p ecclesiamail-app --lib -- bimi::tests updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
-      - run: cargo test --release --locked -p ecclesiamail-app --test persistence_and_audit --test boot --test viewport --test triage_and_palette --test composer_and_settings
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-crypto --lib
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-protocols --lib
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-protocols --test discovery_and_adapters
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-protocols --test proton_bridgeless
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-store --lib
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-store --test pool_multilabel_and_blobs
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-renderer --lib
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-renderer --test shield_and_grid_ast
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-platform --lib
+      - run: cargo test --profile ci-test --locked -p ecclesiamail-app --lib -- bimi::tests updater::tests cli_ipc::tests crypto_bridge::tests mail_sync::tests oauth_flow::tests persistence::tests sync_worker::tests state::tests viewport::attachment_preview::tests viewport::grid_view::tests viewport::shield_banner::tests
+      - env:
+          ECCLESIAMAIL_PSEUDO_LOCALE: "1"
+        run: cargo test --profile ci-test --locked -p ecclesiamail-app --test persistence_and_audit --test boot --test viewport --test triage_and_palette --test composer_and_settings
       - name: Build and verify Windows MSI
         shell: pwsh
         run: |

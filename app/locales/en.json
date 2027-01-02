@@ -1368,5 +1368,11 @@
   "settings.retention_apply_btn": "Apply & clean disk",
   "settings.retention_all_saved_toast": "Local storage set to save all emails on disk.",
   "settings.retention_pruned_toast": "Removed %{count} older local copies (freed %{size}, keeping last %{days} days).",
-  "settings.retention_up_to_date_toast": "Local disk storage already matches the last %{days} days policy."
+  "settings.retention_up_to_date_toast": "Local disk storage already matches the last %{days} days policy.",
+  "about.whats_new_v0105_title": "Release v0.10.5",
+  "about.whats_new_v0105_date": "Jan 2, 2027",
+  "about.whats_new_v0105_item_1": "Added Auto sync vs Manual sync mode and configurable Local Disk Storage retention (Save all emails on disk, 30/90/180/365 days, or custom days) under Settings -> Accounts with server-safe local disk cleanup and live encrypted vault size reporting",
+  "about.whats_new_v0105_item_2": "Added live RFC 8620 JMAP EventSource (SSE) push notifications, Gmail App Password IMAP IDLE push, off-main-thread chunked SQLite WAL ingestion with batched blob writes, and instant reading-pane rendering prefetch",
+  "about.whats_new_v0105_item_3": "Fixed Proton Mail Direct (bridgeless) SRP-6a authentication, 9001 Human Verification flow, Scope/2FA/Two-Password handling, and added EtherMail wallet login username support for custom aliases",
+  "about.whats_new_v0105_item_4": "Refined the reading-pane Trust Dock hover popovers, removed stray email body box borders, added Desktop Notifications toggle, full year dates on older messages, resizable left sidebar, configurable top/bottom Accounts placement, merged triage filter bar, and inline selection checkboxes"
 }

@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-ai"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "chrono",
  "ecclesiamail-core",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-app"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-cli"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-core"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-crypto"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-packs"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "aes",
  "argon2",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-platform"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "ecclesiamail-core",
  "flate2",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-protocols"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-renderer"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-store"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesiamail-sync"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -7356,7 +7356,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.10.4"
+version = "0.10.5"
 
 [[package]]
 name = "yoke"
