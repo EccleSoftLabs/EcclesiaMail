@@ -123,6 +123,14 @@ pub fn App() -> impl IntoElement {
                 }
                 store.schedule_startup_update_check();
                 store.wake_due_snoozed_threads();
+                // Listen for NSH 0.12 interactive native OS notification presses and action buttons
+                // ("Mark as Read", "Archive", "Reply", or opening the tapped conversation).
+                spawn(async move {
+                    loop {
+                        let press = next_notification_press().await;
+                        store.handle_notification_press(press);
+                    }
+                });
                 if store.sync_mode.get_untracked() == ecclesiamail_core::SyncMode::Auto {
                     store.start_background_push_watchers();
                     if data_dir().is_some() && store.has_connected_external_account() {
@@ -150,9 +158,8 @@ pub fn App() -> impl IntoElement {
                             store.close_to_tray.get(),
                         );
                     }
-                    ecclesiamail_platform::notifications::update_taskbar_unread_badge(
-                        store.inbox_unread_count.get(),
-                    );
+                    let unread = store.inbox_unread_count.get();
+                    set_badge(u32::try_from(unread).unwrap_or(u32::MAX));
                 });
 
                 workspace_shell(store)
@@ -161,9 +168,8 @@ pub fn App() -> impl IntoElement {
     }
 
     effect(move || {
-        ecclesiamail_platform::notifications::update_taskbar_unread_badge(
-            store.inbox_unread_count.get(),
-        );
+        let unread = store.inbox_unread_count.get();
+        set_badge(u32::try_from(unread).unwrap_or(u32::MAX));
     });
 
     workspace_shell(store).into_element()

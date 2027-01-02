@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AppIconStyle,
-    DecimalNumber, InboxViewMode, LocalMailRetention, ProviderBrand, ReadingWidthMode, SyncMode,
+    DecimalNumber, InboxViewMode, LinkInspectorPosition, LinkInspectorStyle, LocalMailRetention,
+    ProviderBrand, ReadingWidthMode, RichFormatGlyphStyle, RichToolbarStyle, SyncMode,
     UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
@@ -119,7 +120,7 @@ impl SettingsTab {
     const fn search_keywords(self) -> &'static str {
         match self {
             Self::Appearance => {
-                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane conversational chat bubble stacked thread sidebar accounts position placement top bottom"
+                "look style showcase classic nsh market soft crisp sharp editorial shadcn console radius corner control height menu accent icon icons color colored size scrollbar kubai line duotone layered animated bird dove swallow bluebird oriole badge theme contrast dark light system language arabic font fontsize zoom scale layout density focus pane conversational chat bubble stacked thread sidebar accounts position placement top bottom toolbar rich editor glyph sans serif vector selection link inspector hover capsule micro chip"
             }
             Self::Advanced => {
                 "advanced theme json tokens spacing sidebar width gap padding row card dialog menu button tabs border shadow elevation ring stroke motion duration scale tooltip delay toast placement conventions"
@@ -553,6 +554,22 @@ fn appearance_tab(store: AppStore) -> View {
     let reading_width_items: Vec<SelectItem> = ReadingWidthMode::ALL
         .iter()
         .map(|w| SelectItem::new(w.id(), t!(w.label_key())))
+        .collect();
+    let rich_toolbar_items: Vec<SelectItem> = RichToolbarStyle::ALL
+        .iter()
+        .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
+        .collect();
+    let rich_glyph_items: Vec<SelectItem> = RichFormatGlyphStyle::ALL
+        .iter()
+        .map(|g| SelectItem::new(g.id(), t!(g.label_key())))
+        .collect();
+    let link_inspector_style_items: Vec<SelectItem> = LinkInspectorStyle::ALL
+        .iter()
+        .map(|s| SelectItem::new(s.id(), t!(s.label_key())))
+        .collect();
+    let link_inspector_pos_items: Vec<SelectItem> = LinkInspectorPosition::ALL
+        .iter()
+        .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
         .collect();
     let font_items: Vec<SelectItem> = ReadingFont::ALL
         .iter()
@@ -1247,6 +1264,106 @@ fn appearance_tab(store: AppStore) -> View {
                             .test_id("settings-reading-width-custom-input"),
                         ))
                     },
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.rich_toolbar_style_title")),
+                    move || SharedString::from(t!("settings.rich_toolbar_style_desc")),
+                    ui_select(
+                        rich_toolbar_items,
+                        move || Some(SharedString::from(store.rich_toolbar_style.get().id())),
+                        move || SharedString::from(t!(store.rich_toolbar_style.get().label_key())),
+                        move || Some(SharedString::from(t!("settings.rich_toolbar_style_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store
+                                    .set_rich_toolbar_style(RichToolbarStyle::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-rich-toolbar-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.rich_glyph_style_title")),
+                    move || SharedString::from(t!("settings.rich_glyph_style_desc")),
+                    ui_select(
+                        rich_glyph_items,
+                        move || Some(SharedString::from(store.rich_format_glyph_style.get().id())),
+                        move || {
+                            SharedString::from(t!(store.rich_format_glyph_style.get().label_key()))
+                        },
+                        move || Some(SharedString::from(t!("settings.rich_glyph_style_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_rich_format_glyph_style(RichFormatGlyphStyle::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-rich-glyph-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.rich_bubble_menu_title")),
+                    move || SharedString::from(t!("settings.rich_bubble_menu_desc")),
+                    ui_switch(
+                        move || store.rich_bubble_menu_enabled.get(),
+                        move || Some(SharedString::from(t!("settings.rich_bubble_menu_title"))),
+                        move |on: &bool| store.set_rich_bubble_menu_enabled(*on),
+                    )
+                    .test_id("settings-rich-bubble-menu-switch"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.link_inspector_style_title")),
+                    move || SharedString::from(t!("settings.link_inspector_style_desc")),
+                    ui_select(
+                        link_inspector_style_items,
+                        move || Some(SharedString::from(store.link_inspector_style.get().id())),
+                        move || {
+                            SharedString::from(t!(store.link_inspector_style.get().label_key()))
+                        },
+                        move || {
+                            Some(SharedString::from(t!(
+                                "settings.link_inspector_style_title"
+                            )))
+                        },
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_link_inspector_style(LinkInspectorStyle::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-link-inspector-style-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.link_inspector_pos_title")),
+                    move || SharedString::from(t!("settings.link_inspector_pos_desc")),
+                    ui_select(
+                        link_inspector_pos_items,
+                        move || Some(SharedString::from(store.link_inspector_position.get().id())),
+                        move || {
+                            SharedString::from(t!(store.link_inspector_position.get().label_key()))
+                        },
+                        move || Some(SharedString::from(t!("settings.link_inspector_pos_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_link_inspector_position(LinkInspectorPosition::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(184.0))
+                    .test_id("settings-link-inspector-pos-select"),
                 ))
                 .child(ui_separator())
                 .child(setting_row(
@@ -4435,27 +4552,31 @@ fn setting_row(
     title: impl IntoReactive<SharedString>,
     subtitle: impl IntoReactive<SharedString>,
     control: impl IntoElement,
-) -> View {
-    view()
-        .flex_row()
+) -> impl IntoElement {
+    nsh_ui::field()
+        .orientation(nsh_ui::FieldOrientation::Horizontal)
         .items_center()
         .justify_between()
         .gap_4()
         .child(
-            view()
+            nsh_ui::field_content()
                 .flex_1()
                 .min_w(px(0.0))
                 .gap_0p5()
                 .child(
-                    text(title)
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
+                    nsh_ui::field_title().child(
+                        text(title)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().card_foreground),
+                    ),
                 )
                 .child(
-                    text(subtitle)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
+                    nsh_ui::field_description().child(
+                        text(subtitle)
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    ),
                 ),
         )
         .child(control)

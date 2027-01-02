@@ -10,14 +10,17 @@ pub mod slash;
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use ecclesiamail_core::{
-    DraftAttachment, LintCode, LintError, ProviderBrand, ProviderKind, build_and_lint_rfc5322,
+    DraftAttachment, LintCode, LintError, ProviderBrand, ProviderKind, RichToolbarStyle,
+    build_and_lint_rfc5322,
 };
 use nsh_base::rich_editor::view::{
     RichEditorChange, RichEditorPastedFiles, RichEditorSelection, rich_editor,
 };
 use nsh_base::{SelectItem, theme};
 use nsh_core::file_dialog::FileFilter;
+use nsh_core::picker::PickedStatus;
 use nsh_core::prelude::*;
 
 use crate::composer::rich_html::{
@@ -240,6 +243,143 @@ fn replace_domain_typo(current: &str, typed: &str, suggested: &str) -> String {
     current.replace(typed, suggested)
 }
 
+const MAX_DROPPED_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+/// Decodes a `data:image/...;base64,...` or `file://` clipboard image URL into `(filename, mime, bytes)`.
+fn decode_clipboard_image_url(raw_url: &str) -> Option<(String, String, Vec<u8>)> {
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((meta, payload)) = rest.split_once(";base64,")
+    {
+        let mime = meta.trim().to_ascii_lowercase();
+        let ext = match mime.as_str() {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()?;
+        if !bytes.is_empty() && bytes.len() <= MAX_DROPPED_ATTACHMENT_BYTES {
+            return Some((format!("clipboard-image.{ext}"), mime, bytes));
+        }
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && parsed.scheme().eq_ignore_ascii_case("file")
+        && let Ok(path) = parsed.to_file_path()
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= MAX_DROPPED_ATTACHMENT_BYTES as u64
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clipboard-image.png")
+            .to_owned();
+        let mime = guess_mime_from_ext(&fname);
+        return Some((fname, mime, bytes));
+    }
+    None
+}
+
+/// Attaches files dragged onto the Composer, supporting both NSH 0.12 Windows OLE promised files
+/// (`ev.files`) and standard Explorer/Finder `file://` drops (`ev.uris`, read off the UI thread).
+fn attach_dropped_files(store: AppStore, ev: &FileDropEvent) {
+    let mut immediate_count = 0usize;
+    for promised in &ev.files {
+        if promised.status == PickedStatus::Read
+            && !promised.data.is_empty()
+            && promised.data.len() <= MAX_DROPPED_ATTACHMENT_BYTES
+        {
+            let filename = if promised.name.trim().is_empty() {
+                "attachment.bin".to_owned()
+            } else {
+                promised.name.clone()
+            };
+            let content_type = if promised.mime.trim().is_empty() {
+                guess_mime_from_ext(&filename)
+            } else {
+                promised.mime.clone()
+            };
+            store.draft_attachments.update(|list| {
+                list.push(DraftAttachment {
+                    filename,
+                    content_type,
+                    bytes: promised.data.to_vec(),
+                });
+            });
+            immediate_count += 1;
+        }
+    }
+    if immediate_count > 0 {
+        store.toasts.push(
+            t!(
+                "composer.dropped_files_toast",
+                count = immediate_count.to_string()
+            ),
+            Duration::from_secs(3),
+        );
+    }
+
+    let paths: Vec<std::path::PathBuf> = ev
+        .uris
+        .iter()
+        .filter_map(|raw| url::Url::parse(raw).ok()?.to_file_path().ok())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<DraftAttachment>>();
+    let _ = std::thread::Builder::new()
+        .name("ecclesiamail-drop-read".to_owned())
+        .spawn(move || {
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file()
+                    || meta.len() == 0
+                    || meta.len() > MAX_DROPPED_ATTACHMENT_BYTES as u64
+                {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_owned();
+                    let content_type = guess_mime_from_ext(&filename);
+                    out.push(DraftAttachment {
+                        filename,
+                        content_type,
+                        bytes,
+                    });
+                }
+            }
+            let _ = tx.send(out);
+        });
+
+    spawn(async move {
+        if let Ok(loaded) = rx.await
+            && !loaded.is_empty()
+        {
+            let count = loaded.len();
+            store.draft_attachments.update(|list| list.extend(loaded));
+            store.toasts.push(
+                t!("composer.dropped_files_toast", count = count.to_string()),
+                Duration::from_secs(3),
+            );
+        }
+    });
+}
+
 fn attach_files_dialog(store: AppStore) {
     spawn(async move {
         if let Ok(paths) = file_dialog().open_files().await {
@@ -385,8 +525,10 @@ fn composer_surface(
     let rich_handle_for_view = rich_handle.clone();
     let rich_handle_for_change = rich_handle.clone();
     let rich_handle_for_paste = rich_handle.clone();
+    let rich_handle_for_clip_btn = rich_handle.clone();
     let rich_handle_for_bubble = rich_handle.clone();
     let rich_handle_for_discard = rich_handle;
+    let file_drag_active = signal(false);
 
     let base = if docked {
         view().w_full().min_w(px(0.0)).relative()
@@ -400,6 +542,20 @@ fn composer_surface(
 
     base.test_id("composer-modal")
         .bg(move || theme().popover)
+        .outline(px(2.0))
+        .outline_color(move || {
+            if file_drag_active.get() {
+                theme().primary
+            } else {
+                theme().background.opacity(0.0)
+            }
+        })
+        .on_file_drag_enter(move |_: &FileDragEvent| file_drag_active.set(true))
+        .on_file_drag_leave(move |_: &()| file_drag_active.set(false))
+        .on_file_drop(move |ev: &FileDropEvent| {
+            file_drag_active.set(false);
+            attach_dropped_files(store, ev);
+        })
         .child(dialog_close_button(close_autosave))
         .child(
             dialog_header(
@@ -889,12 +1045,33 @@ fn composer_surface(
                 let paste_ed = rich_handle_for_paste.clone();
                 let bubble_ed = rich_handle_for_bubble.clone();
                 let img_ed = rich_handle_for_img.clone();
+                let has_selection = signal(false);
+                let is_attached = move || {
+                    store.rich_toolbar_style.get() == RichToolbarStyle::AttachedCard
+                };
                 view()
                     .w_full()
                     .min_w(px(0.0))
-                    .gap_2()
+                    .gap(move || if is_attached() { px(0.0) } else { px(8.0) })
+                    .rounded(move || if is_attached() { px(10.0) } else { px(0.0) })
+                    .border_1()
+                    .border_color(move || {
+                        if is_attached() {
+                            theme().input
+                        } else {
+                            theme().background.opacity(0.0)
+                        }
+                    })
+                    .bg(move || {
+                        if is_attached() {
+                            theme().background
+                        } else {
+                            theme().background.opacity(0.0)
+                        }
+                    })
                     .child(rich_formatting_toolbar(
                         toolbar_ed,
+                        store,
                         rich_rev,
                         docked,
                         move || {
@@ -928,9 +1105,16 @@ fn composer_surface(
                             .w_full()
                             .min_w(px(0.0))
                             .h(px(if docked { 200.0 } else { 260.0 }))
-                            .rounded(px(10.0))
+                            .rounded(move || if is_attached() { px(0.0) } else { px(10.0) })
+                            .rounded_b(px(10.0))
                             .border_1()
-                            .border_color(move || theme().input)
+                            .border_color(move || {
+                                if is_attached() {
+                                    theme().background.opacity(0.0)
+                                } else {
+                                    theme().input
+                                }
+                            })
                             .bg(move || theme().background)
                             .p_2p5()
                             .child(
@@ -944,13 +1128,19 @@ fn composer_surface(
                                         "composer.title"
                                     ))))
                                     .auto_correct(true)
-                                    .bubble_menu(rich_bubble_menu(bubble_ed, rich_rev))
+                                    .bubble_menu(rich_bubble_menu(
+                                        bubble_ed,
+                                        store,
+                                        rich_rev,
+                                        has_selection,
+                                    ))
                                     .on_change(move |_: &RichEditorChange| {
                                         store.draft_html.set(chg_ed.to_html());
                                         store.draft_body.set(chg_ed.to_plain_text());
                                         rich_rev.update(|n| *n += 1);
                                     })
-                                    .on_selection_change(move |_: &RichEditorSelection| {
+                                    .on_selection_change(move |sel: &RichEditorSelection| {
+                                        has_selection.set(!sel.empty);
                                         rich_rev.update(|n| *n += 1);
                                     })
                                     .on_paste_files(move |pasted: &RichEditorPastedFiles| {
@@ -1078,6 +1268,44 @@ fn composer_surface(
                             Some(UiIcon::Paperclip),
                             move || attach_files_dialog(store),
                         ))
+                        .child(
+                            ui_icon_button(
+                                UiIcon::Copy,
+                                move || Some(SharedString::from(t!("composer.paste_image"))),
+                                ControlSize::Md,
+                                || false,
+                                move || {
+                                    let ed = rich_handle_for_clip_btn.clone();
+                                    spawn(async move {
+                                        if let Some(clip) = clipboard_image().await
+                                            && let Some((fname, mime, bytes)) =
+                                                decode_clipboard_image_url(&clip.url)
+                                        {
+                                            if rich_mode.get_untracked() {
+                                                ed.insert_image_bytes(&mime, &bytes, &fname);
+                                                store.draft_html.set(ed.to_html());
+                                                store.draft_body.set(ed.to_plain_text());
+                                                rich_rev.update(|n| *n += 1);
+                                            } else {
+                                                store.draft_attachments.update(|list| {
+                                                    list.push(DraftAttachment {
+                                                        filename: fname,
+                                                        content_type: mime,
+                                                        bytes,
+                                                    });
+                                                });
+                                            }
+                                        } else {
+                                            store.toasts.push(
+                                                t!("composer.paste_image_empty"),
+                                                Duration::from_secs(3),
+                                            );
+                                        }
+                                    });
+                                },
+                            )
+                            .test_id("composer-paste-image-btn"),
+                        )
                         .child(send_later_menu(store))
                         .child(ui_button(
                             move || SharedString::from(t!("composer.discard")),

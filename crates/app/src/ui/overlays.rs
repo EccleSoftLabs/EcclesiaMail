@@ -116,6 +116,7 @@ pub fn ui_color_menu_item(
     let t = nsh_ui_theme();
     with_row_motion(
         menu_item()
+            .close_on_select(false)
             .on_select(on_select)
             .w_full()
             .px(move || t.length(MENU_ITEM_PADDING_X))

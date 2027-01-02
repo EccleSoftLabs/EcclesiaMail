@@ -50,17 +50,32 @@ fn main() -> ExitCode {
         }
     }
 
-    // When launched by `nsh_core::restart::spawn_after_exit()` after an in-app update, wait for
-    // the replaced parent process to exit completely BEFORE checking single-instance ownership.
-    // Otherwise on Windows this restarted process sees the dying parent's mutex and named pipe,
-    // forwards `FocusWindow` into the exiting process, and exits immediately without relaunching.
-    wait_for_restarted_parent_exit();
+    // Forward NSH 0.12's Windows uninstall cleanup flag directly to `platform::run_app` without
+    // acquiring or forwarding through the single-instance lock so registered notifications, links,
+    // and file types are cleanly removed on uninstall.
+    #[cfg(target_os = "windows")]
+    let is_nsh_unregister = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG);
+    #[cfg(not(target_os = "windows"))]
+    let is_nsh_unregister = false;
 
-    // Single-instance check: forward `mailto:` / `.eml` / `.mbox` / `.ics` / `--view` to the
-    // already running window and exit immediately rather than competing on the encrypted vault.
-    let _instance_guard = match acquire_or_forward(&intents) {
-        SingleInstanceStatus::Primary(guard) => guard,
-        SingleInstanceStatus::ForwardedToExisting => return ExitCode::SUCCESS,
+    let _instance_guard = if is_nsh_unregister {
+        None
+    } else {
+        // When launched by `nsh_core::restart::spawn_after_exit()` after an in-app update, wait
+        // for the replaced parent process to exit completely BEFORE checking single-instance
+        // ownership. Otherwise on Windows this restarted process sees the dying parent's mutex and
+        // named pipe, forwards `FocusWindow` into the exiting process, and exits immediately
+        // without relaunching.
+        wait_for_restarted_parent_exit();
+
+        // Single-instance check: forward `mailto:` / `.eml` / `.mbox` / `.ics` / `--view` to the
+        // already running window and exit immediately rather than competing on the encrypted vault.
+        match acquire_or_forward(&intents) {
+            SingleInstanceStatus::Primary(guard) => Some(guard),
+            SingleInstanceStatus::ForwardedToExisting => return ExitCode::SUCCESS,
+        }
     };
 
     let support_dir = desktop_support_dir();
@@ -71,6 +86,24 @@ fn main() -> ExitCode {
             (p.bounds.size.height.0.round() as i32).clamp(560, 2160),
         )
     });
+
+    // Materialize the chosen app `.ico` so Windows 11 Notification Center toasts show EcclesiaMail's
+    // crisp icon rather than a blank placeholder.
+    #[cfg(target_os = "windows")]
+    let app_icon_path = {
+        let icon_file = support_dir.join("ecclesiamail-toast-icon.ico");
+        let _ = std::fs::create_dir_all(&support_dir);
+        if std::fs::write(
+            &icon_file,
+            ecclesiamail_app::app_icon::ico_bytes(saved.app_icon),
+        )
+        .is_ok()
+        {
+            Some(icon_file)
+        } else {
+            None
+        }
+    };
 
     // Run orphan `.noindex` scrubbing and diagnostic append off the cold-start critical path.
     let bg_support = support_dir;
@@ -87,6 +120,8 @@ fn main() -> ExitCode {
             title: "EcclesiaMail".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: ecclesiamail_app::APP_ID.to_owned(),
+            #[cfg(target_os = "windows")]
+            icon: app_icon_path,
             size: initial_size,
             ..Default::default()
         },

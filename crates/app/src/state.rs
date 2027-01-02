@@ -28,9 +28,10 @@ use ecclesiamail_core::{
     AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition,
     AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine, BlobHash,
     CanonicalMessageId, ComposedDraft, DecimalNumber, DraftAttachment, EmailAddress, FocusedTab,
-    FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LintError, LocalMailRetention,
-    MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
-    MutationId, ProviderBrand, ProviderKind, ReadingWidthMode, Rule, RuleAction, RuleCondition,
+    FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LinkInspectorPosition,
+    LinkInspectorStyle, LintError, LocalMailRetention, MailboxId, MailboxLink, MailboxRecord,
+    MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId, ProviderBrand, ProviderKind,
+    ReadingWidthMode, RichFormatGlyphStyle, RichToolbarStyle, Rule, RuleAction, RuleCondition,
     RuleId, RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel,
     StreamCategory, SyncMode, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
 };
@@ -58,6 +59,8 @@ use ecclesiamail_sync::ics::{IcsAttendee, IcsEvent, RsvpStatus, parse_ics};
 use ecclesiamail_sync::outbox::UndoSendQueue;
 use ecclesiamail_sync::unsubscribe::{execute_one_click_unsubscribe, parse_rfc8058_one_click};
 use nsh_core::desktop::WindowPlacement;
+use nsh_core::element::ImageSrc;
+use nsh_core::notifications::{Notification, NotificationPress};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -2419,6 +2422,9 @@ pub struct AppStore {
     pub reading_font_size: Signal<f32>,
     /// Link currently displayed in the anchored URL safety hover pill.
     pub hovered_link: Signal<Option<InspectedUrl>>,
+    /// Live element reference of the hovered link so the Link Inspector anchors right next to it
+    /// when `link_inspector_position == LinkInspectorPosition::NearLink`.
+    pub hovered_link_anchor: Stored<Option<ElementRef>>,
     /// Phishing link awaiting explicit high-friction confirmation before external launch.
     pub pending_phish_confirm: Signal<Option<InspectedUrl>>,
     /// Attachment currently open in the in-memory preview sheet.
@@ -2536,6 +2542,16 @@ pub struct AppStore {
     pub reading_width: Signal<ReadingWidthMode>,
     /// Custom reading-pane content max width in logical points (`520..=1600`).
     pub reading_width_custom_px: Signal<f32>,
+    /// Rich-text formatting glyph style (`ModernSans` default, `PrecisionVector`, `EditorialSerif`).
+    pub rich_format_glyph_style: Signal<RichFormatGlyphStyle>,
+    /// Rich-text formatting toolbar layout (`UnifiedBar` default, `OutlinePills`, `AttachedCard`).
+    pub rich_toolbar_style: Signal<RichToolbarStyle>,
+    /// Whether the floating contextual Selection Bubble Menu appears when highlighting text.
+    pub rich_bubble_menu_enabled: Signal<bool>,
+    /// Link Inspector visual card style (`MinimalMicroChip` default, `CompactCapsule` optional).
+    pub link_inspector_style: Signal<LinkInspectorStyle>,
+    /// Link Inspector placement (`NearLink` default, `Bottom` of reading pane optional).
+    pub link_inspector_position: Signal<LinkInspectorPosition>,
     /// Whether live app-icon changes also synchronize Start Menu, Desktop, and Taskbar shortcuts.
     pub sync_shell_icon_shortcuts: Signal<bool>,
     /// Current interface language.
@@ -3046,6 +3062,11 @@ impl AppStore {
             ReadingWidthMode::MIN_CUSTOM_PX,
             ReadingWidthMode::MAX_CUSTOM_PX,
         );
+        let initial_rich_format_glyph_style = loaded_settings.rich_format_glyph_style;
+        let initial_rich_toolbar_style = loaded_settings.rich_toolbar_style;
+        let initial_rich_bubble_menu_enabled = loaded_settings.rich_bubble_menu_enabled;
+        let initial_link_inspector_style = loaded_settings.link_inspector_style;
+        let initial_link_inspector_position = loaded_settings.link_inspector_position;
         let initial_local_storage_bytes = backend_rc
             .as_ref()
             .map_or(0, |b| b.local_vault_storage_bytes());
@@ -3094,6 +3115,7 @@ impl AppStore {
             reading_font: signal(initial_font),
             reading_font_size: signal(initial_font_size),
             hovered_link: signal(None),
+            hovered_link_anchor: stored(None),
             pending_phish_confirm: signal(None),
             preview_attachment: signal(None),
             raw_source_open: signal(false),
@@ -3152,6 +3174,11 @@ impl AppStore {
             sender_icon_rev: signal(0),
             reading_width: signal(initial_reading_width),
             reading_width_custom_px: signal(initial_reading_width_custom_px),
+            rich_format_glyph_style: signal(initial_rich_format_glyph_style),
+            rich_toolbar_style: signal(initial_rich_toolbar_style),
+            rich_bubble_menu_enabled: signal(initial_rich_bubble_menu_enabled),
+            link_inspector_style: signal(initial_link_inspector_style),
+            link_inspector_position: signal(initial_link_inspector_position),
             sync_shell_icon_shortcuts: signal(initial_sync_shell_icon_shortcuts),
             language: signal(initial_lang),
             ui_zoom: signal(initial_zoom),
@@ -5782,7 +5809,9 @@ impl AppStore {
         });
         batch(|| {
             self.selected_thread_id.set(Some(thread_id.clone()));
+            self.hovered_link_anchor.with(|slot| *slot = None);
             self.hovered_link.set(None);
+            close_notification(format!("thread:{}", thread_id.as_str()));
             self.team_notes.set(notes);
             if marked_any_read {
                 let mut decremented_inbox = false;
@@ -8674,6 +8703,51 @@ impl AppStore {
         self.update_and_persist_settings(|s| s.reading_width_custom_px = clamped);
     }
 
+    /// Sets or clears the inspected hovered link together with its optional [`ElementRef`] anchor.
+    pub fn set_hovered_link(&self, inspected: Option<InspectedUrl>, anchor: Option<ElementRef>) {
+        self.hovered_link_anchor.with(|slot| *slot = anchor);
+        self.hovered_link.set(inspected);
+    }
+
+    /// Updates the rich-text formatting glyph style (`ModernSans`, `PrecisionVector`, or
+    /// `EditorialSerif`) and persists to `settings.toml`.
+    pub fn set_rich_format_glyph_style(&self, style: RichFormatGlyphStyle) {
+        self.rich_format_glyph_style.set(style);
+        self.update_and_persist_settings(|s| s.rich_format_glyph_style = style);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the rich-text formatting toolbar style (`UnifiedBar`, `OutlinePills`, or
+    /// `AttachedCard`) and persists to `settings.toml`.
+    pub fn set_rich_toolbar_style(&self, style: RichToolbarStyle) {
+        self.rich_toolbar_style.set(style);
+        self.update_and_persist_settings(|s| s.rich_toolbar_style = style);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Toggles the contextual floating Selection Bubble Menu on text selection and persists.
+    pub fn set_rich_bubble_menu_enabled(&self, enabled: bool) {
+        self.rich_bubble_menu_enabled.set(enabled);
+        self.update_and_persist_settings(|s| s.rich_bubble_menu_enabled = enabled);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the reading-pane Link Inspector visual style (`MinimalMicroChip` default or
+    /// `CompactCapsule` optional) and persists to `settings.toml`.
+    pub fn set_link_inspector_style(&self, style: LinkInspectorStyle) {
+        self.link_inspector_style.set(style);
+        self.update_and_persist_settings(|s| s.link_inspector_style = style);
+        self.cues.play(CueKind::Toggle);
+    }
+
+    /// Updates the reading-pane Link Inspector placement (`NearLink` default or `Bottom`) and
+    /// persists to `settings.toml`.
+    pub fn set_link_inspector_position(&self, position: LinkInspectorPosition) {
+        self.link_inspector_position.set(position);
+        self.update_and_persist_settings(|s| s.link_inspector_position = position);
+        self.cues.play(CueKind::Toggle);
+    }
+
     /// Resolves the effective maximum reading width in logical points (`None` = preserve sender
     /// template width and standard `680pt` editorial measure).
     #[must_use]
@@ -9934,14 +10008,14 @@ impl AppStore {
                 BatchNotificationPlan::None => {}
                 BatchNotificationPlan::Individual(alerts) => {
                     for alert in alerts {
-                        let payload = ecclesiamail_platform::notifications::NotificationPayload {
-                            title: alert.sender,
-                            body: alert.subject,
-                            thread_id: Some(alert.thread_id),
-                        };
-                        let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
-                            &payload,
-                            &quiet,
+                        let tid = ThreadId::new(alert.thread_id.clone());
+                        let notif_id = format!("thread:{}", alert.thread_id);
+                        self.dispatch_native_notification(
+                            notif_id,
+                            alert.sender,
+                            alert.subject,
+                            Some(tid),
+                            quiet,
                             hour,
                             alert.is_vip,
                         );
@@ -9953,20 +10027,23 @@ impl AppStore {
                     latest_subject,
                     any_vip,
                 } => {
-                    let payload = ecclesiamail_platform::notifications::NotificationPayload {
-                        title: t!(
-                            "notifications.batch_summary_title",
-                            count = count.to_string()
-                        ),
-                        body: t!(
-                            "notifications.batch_summary_body",
-                            sender = latest_sender.as_str(),
-                            subject = latest_subject.as_str()
-                        ),
-                        thread_id: None,
-                    };
-                    let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
-                        &payload, &quiet, hour, any_vip,
+                    let title = t!(
+                        "notifications.batch_summary_title",
+                        count = count.to_string()
+                    );
+                    let body = t!(
+                        "notifications.batch_summary_body",
+                        sender = latest_sender.as_str(),
+                        subject = latest_subject.as_str()
+                    );
+                    self.dispatch_native_notification(
+                        "ecclesiamail:batch-summary".to_owned(),
+                        title,
+                        body,
+                        None,
+                        quiet,
+                        hour,
+                        any_vip,
                     );
                 }
             }
@@ -10677,14 +10754,20 @@ impl AppStore {
                     vip_only: self.quiet_hours_vip_only.get_untracked(),
                 };
                 let hour = u8::try_from(Local::now().hour()).unwrap_or(12);
-                for subj in woken_subjects {
-                    let payload = ecclesiamail_platform::notifications::NotificationPayload {
-                        title: t!("triage.snooze_woke_title"),
-                        body: subj,
-                        thread_id: None,
-                    };
-                    let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
-                        &payload, &quiet, hour, true,
+                for (idx, subj) in woken_subjects.into_iter().enumerate() {
+                    let tid = due_ids.get(idx).cloned();
+                    let notif_id = tid
+                        .as_ref()
+                        .map(|t| format!("thread:{}", t.as_str()))
+                        .unwrap_or_else(|| format!("snooze:{idx}"));
+                    self.dispatch_native_notification(
+                        notif_id,
+                        t!("triage.snooze_woke_title"),
+                        subj,
+                        tid,
+                        quiet,
+                        hour,
+                        true,
                     );
                 }
             }
@@ -12045,6 +12128,7 @@ impl AppStore {
 
     /// Saves desktop notification and quiet-hours preferences to `settings.toml`.
     pub fn save_notification_preferences(&self, enabled: bool, quiet: bool, vip_only: bool) {
+        let was_enabled = self.notifications_enabled.get_untracked();
         batch(|| {
             self.notifications_enabled.set(enabled);
             self.quiet_hours_enabled.set(quiet);
@@ -12055,6 +12139,177 @@ impl AppStore {
             s.quiet_hours_enabled = quiet;
             s.quiet_hours_vip_only = vip_only;
         });
+        if enabled && !was_enabled && os().is_desktop() {
+            spawn(async move {
+                let _ = request_notification_permission().await;
+            });
+        } else if !enabled {
+            close_all_notifications();
+        }
+    }
+
+    /// Dispatches an NSH 0.12 rich native OS notification with cached sender/app icon and
+    /// interactive action buttons (`Mark as Read`, `Archive`, `Reply`), falling back cleanly to
+    /// the platform tray balloon only if the native NSH notification backend declines or is
+    /// unavailable (zero duplicate OS toasts).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal notification helper carries quiet-hours policy alongside thread metadata"
+    )]
+    fn dispatch_native_notification(
+        &self,
+        id: String,
+        title: String,
+        body: String,
+        thread_id: Option<ThreadId>,
+        quiet: ecclesiamail_platform::notifications::QuietHours,
+        hour: u8,
+        is_vip: bool,
+    ) {
+        if quiet.should_suppress(hour, is_vip) {
+            return;
+        }
+        if title.trim().is_empty() && body.trim().is_empty() {
+            return;
+        }
+
+        // Only attach already-local/cached icons (BIMI data URI or app bird icon) so OS
+        // notifications never trigger external network fetches or sender open-tracking.
+        let icon_uri: SharedString = thread_id
+            .as_ref()
+            .and_then(|tid| {
+                self.bimi_badge_for_thread(tid)
+                    .map(|b| b.to_data_uri_shared())
+            })
+            .unwrap_or_else(|| {
+                SharedString::from(crate::app_icon::preview_data_uri(
+                    self.app_icon.get_untracked(),
+                ))
+            });
+
+        let mut notif =
+            Notification::new(id, title.clone(), body.clone()).icon(ImageSrc::from(icon_uri));
+        if thread_id.is_some() {
+            notif = notif
+                .action("mark_read", t!("notifications.action_mark_read"))
+                .action("archive", t!("notifications.action_archive"))
+                .action("reply", t!("notifications.action_reply"));
+        }
+
+        let fallback_payload = ecclesiamail_platform::notifications::NotificationPayload {
+            title,
+            body,
+            thread_id: thread_id.map(|t| t.as_str().to_owned()),
+        };
+
+        spawn(async move {
+            let shown = show_notification(notif).await;
+            if !shown {
+                let _ = ecclesiamail_platform::notifications::dispatch_desktop_notification(
+                    &fallback_payload,
+                    &quiet,
+                    hour,
+                    is_vip,
+                );
+            }
+        });
+    }
+
+    /// Handles a click or interactive action button press from an NSH 0.12 OS notification.
+    pub fn handle_notification_press(&self, press: NotificationPress) {
+        let _ = ecclesiamail_platform::notifications::restore_main_window_from_tray();
+        self.workspace_section.set(WorkspaceSection::Mail);
+        let Some(tid_str) = press.id.strip_prefix("thread:") else {
+            return;
+        };
+        if tid_str.trim().is_empty() {
+            return;
+        }
+        let tid = ThreadId::new(tid_str);
+        close_notification(press.id);
+        match press.action.as_deref() {
+            Some("mark_read") => self.mark_thread_read_by_id(&tid),
+            Some("archive") => self.archive_thread_by_id(&tid),
+            Some("reply") => {
+                self.select_thread(tid);
+                self.open_composer(ComposerOpenMode::Reply);
+            }
+            _ => self.select_thread(tid),
+        }
+    }
+
+    /// Marks every message in `thread_id` as read locally and pushes the flag change to the remote
+    /// server without disturbing the user's current selection.
+    pub fn mark_thread_read_by_id(&self, thread_id: &ThreadId) {
+        self.backend.with(|opt| {
+            if let Some(b) = opt.as_ref() {
+                for msg in b.pool.get_thread_messages(thread_id).unwrap_or_default() {
+                    let _ = b.pool.ui_update_message_flags(
+                        &msg.id,
+                        MessageFlags::SEEN,
+                        MessageFlags::empty(),
+                    );
+                }
+            }
+        });
+        self.push_thread_flags_remote(thread_id, Some(true), None);
+        self.reload_threads();
+    }
+
+    /// Archives `thread_id` directly (invoked from interactive OS notification actions).
+    pub fn archive_thread_by_id(&self, thread_id: &ThreadId) {
+        self.select_thread(thread_id.clone());
+        self.move_selected_thread(MailboxRole::Archive);
+    }
+
+    /// Opens the Reply composer pre-filled with a clean blockquote of the user's selected reading
+    /// pane text (invoked from the NSH 0.12 native selection context menu).
+    pub fn open_reply_with_quote(&self, selected: &str) {
+        let trimmed = selected.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.open_composer(ComposerOpenMode::Reply);
+        let quoted_plain: String = trimmed
+            .lines()
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let existing_plain = self.draft_body.get_untracked();
+        let next_plain = if existing_plain.trim().is_empty() {
+            format!("{quoted_plain}\n\n")
+        } else {
+            format!("{quoted_plain}\n\n{existing_plain}")
+        };
+        let escaped = trimmed
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br>");
+        let existing_html = self.draft_html.get_untracked();
+        let next_html = if existing_html.trim().is_empty() {
+            format!("<blockquote><p>{escaped}</p></blockquote><p></p>")
+        } else {
+            format!("<blockquote><p>{escaped}</p></blockquote><p></p>{existing_html}")
+        };
+        batch(|| {
+            self.draft_body.set(next_plain);
+            self.draft_html.set(next_html);
+        });
+    }
+
+    /// Searches the local vault for `query` and switches to the Mail workspace cleanly.
+    pub fn search_vault_for(&self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped: String = trimmed.chars().take(120).collect();
+        batch(|| {
+            self.workspace_section.set(WorkspaceSection::Mail);
+            self.search_query.set(clipped);
+        });
+        self.reload_threads();
     }
 
     /// Toggles desktop notifications on or off live, persists the setting, and displays a concise

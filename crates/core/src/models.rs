@@ -1878,6 +1878,194 @@ impl ReadingWidthMode {
     }
 }
 
+/// Visual glyph family used for rich-text formatting buttons (`B`, `I`, `U`, `S`, code, color,
+/// highlight) in the Composer and Signature Builder toolbars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RichFormatGlyphStyle {
+    /// Clean modern humanist sans letterforms and balanced icons (default).
+    #[default]
+    ModernSans,
+    /// Precision-crafted filled geometric vector letterforms identical across OSes.
+    PrecisionVector,
+    /// Refined light-contrast editorial serif letterforms.
+    EditorialSerif,
+}
+
+impl RichFormatGlyphStyle {
+    /// All selectable format glyph styles in Settings display order.
+    pub const ALL: [Self; 3] = [
+        Self::ModernSans,
+        Self::PrecisionVector,
+        Self::EditorialSerif,
+    ];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ModernSans => "modern_sans",
+            Self::PrecisionVector => "precision_vector",
+            Self::EditorialSerif => "editorial_serif",
+        }
+    }
+
+    /// Parses a persisted format glyph style identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "precision_vector" => Self::PrecisionVector,
+            "editorial_serif" => Self::EditorialSerif,
+            _ => Self::ModernSans,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::ModernSans => "settings.rich_glyph_modern_sans",
+            Self::PrecisionVector => "settings.rich_glyph_precision_vector",
+            Self::EditorialSerif => "settings.rich_glyph_editorial_serif",
+        }
+    }
+}
+
+/// Layout presentation style for the `nsh-ui` rich-text formatting toolbar in Composer and
+/// Signature Builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RichToolbarStyle {
+    /// Option 1: Compact unified segmented bar with 3px inset and tight spacing (default).
+    #[default]
+    UnifiedBar,
+    /// Option 2: Distinct joined outline pill clusters separated cleanly above the editor.
+    OutlinePills,
+    /// Option 3: Attached editor card joining toolbar and writing surface in one unified frame.
+    AttachedCard,
+}
+
+impl RichToolbarStyle {
+    /// All selectable rich toolbar styles in Settings display order.
+    pub const ALL: [Self; 3] = [Self::UnifiedBar, Self::OutlinePills, Self::AttachedCard];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::UnifiedBar => "unified_bar",
+            Self::OutlinePills => "outline_pills",
+            Self::AttachedCard => "attached_card",
+        }
+    }
+
+    /// Parses a persisted rich toolbar style identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "outline_pills" => Self::OutlinePills,
+            "attached_card" => Self::AttachedCard,
+            _ => Self::UnifiedBar,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::UnifiedBar => "settings.rich_toolbar_unified",
+            Self::OutlinePills => "settings.rich_toolbar_outline_pills",
+            Self::AttachedCard => "settings.rich_toolbar_attached_card",
+        }
+    }
+}
+
+/// Visual card presentation style for the reading-pane Link Inspector popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkInspectorStyle {
+    /// Ultra-compact 26pt minimal glass micro chip with right-aligned micro icons (default).
+    #[default]
+    MinimalMicroChip,
+    /// Slim 31pt single-line capsule with right-aligned icon-only actions (optional).
+    CompactCapsule,
+}
+
+impl LinkInspectorStyle {
+    /// All selectable link inspector styles in Settings display order.
+    pub const ALL: [Self; 2] = [Self::MinimalMicroChip, Self::CompactCapsule];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::MinimalMicroChip => "minimal_micro_chip",
+            Self::CompactCapsule => "compact_capsule",
+        }
+    }
+
+    /// Parses a persisted link inspector style identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "compact_capsule" => Self::CompactCapsule,
+            _ => Self::MinimalMicroChip,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::MinimalMicroChip => "settings.link_inspector_micro",
+            Self::CompactCapsule => "settings.link_inspector_capsule",
+        }
+    }
+}
+
+/// Placement policy for the reading-pane Link Inspector popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkInspectorPosition {
+    /// Anchored directly next to the hovered link inside the reading pane (default).
+    #[default]
+    NearLink,
+    /// Docked cleanly along the bottom edge of the reading pane.
+    Bottom,
+}
+
+impl LinkInspectorPosition {
+    /// All selectable link inspector placements in Settings display order.
+    pub const ALL: [Self; 2] = [Self::NearLink, Self::Bottom];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::NearLink => "near_link",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    /// Parses a persisted link inspector placement identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "bottom" => Self::Bottom,
+            _ => Self::NearLink,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::NearLink => "settings.link_inspector_pos_near",
+            Self::Bottom => "settings.link_inspector_pos_bottom",
+        }
+    }
+}
+
 /// Email synchronization schedule mode controlling automatic background sync vs manual sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

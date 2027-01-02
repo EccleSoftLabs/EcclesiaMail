@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use ecclesiamail_core::{MailboxRole, ProviderBrand, ReadingWidthMode, ThreadId};
 use ecclesiamail_renderer::{SurfaceHint, SurfaceMode};
 use ecclesiamail_sync::dossier::RelationshipCadence;
-use nsh_base::theme;
+use nsh_base::{EditorLineNumbers, editor as nsh_code_editor, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -554,14 +554,7 @@ pub fn email_viewport(store: AppStore) -> impl IntoElement {
                     })),
             ),
     )
-    .child(
-        view()
-            .w_full()
-            .min_w(px(0.0))
-            .px_4()
-            .pb_3()
-            .child(url_hover_pill(store)),
-    )
+    .child(url_hover_pill(store))
     .child(attachment_preview_sheet(store))
     .child(raw_source_modal(store))
 }
@@ -1937,19 +1930,34 @@ fn raw_source_modal(store: AppStore) -> impl IntoElement {
                         ))
                         .child(ui_separator())
                         .child(
-                            scroll().w_full().h(px(420.0)).child(
-                                dialog_body().child(
-                                    text(move || {
-                                        store
-                                            .raw_source_for_selected()
-                                            .unwrap_or_else(|| t!("viewport.empty_body"))
-                                    })
-                                    .selectable(true)
-                                    .font_family("JetBrains Mono, Consolas, monospace")
-                                    .text_xs()
-                                    .text_color(move || theme().foreground),
+                            view()
+                                .w_full()
+                                .h(px(420.0))
+                                .p_2()
+                                .bg(move || theme().background)
+                                .child(
+                                    nsh_code_editor()
+                                        .w_full()
+                                        .flex_1()
+                                        .read_only(true)
+                                        .line_numbers(EditorLineNumbers::Lines)
+                                        .soft_wrap(true)
+                                        .folding(false)
+                                        .active_line(false)
+                                        .indent_guides(false)
+                                        .font_family(Some(SharedString::from(
+                                            "JetBrains Mono, Consolas, monospace",
+                                        )))
+                                        .font_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .value(move || {
+                                            Some(SharedString::from(
+                                                store
+                                                    .raw_source_for_selected()
+                                                    .unwrap_or_else(|| t!("viewport.empty_body")),
+                                            ))
+                                        }),
                                 ),
-                            ),
                         ),
                 ),
             )

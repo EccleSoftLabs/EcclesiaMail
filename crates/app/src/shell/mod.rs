@@ -7,11 +7,11 @@
 pub mod app_menu;
 pub mod sidebar;
 
-use nsh_base::theme;
-use nsh_core::element::desktop::{
-    current_window as desktop_current_window, title_bar as desktop_title_bar_insets,
-};
+use nsh_base::{theme, title_bar as nsh_title_bar};
+use nsh_core::element::desktop::current_window as desktop_current_window;
+use nsh_core::geometry::Axis;
 use nsh_core::prelude::*;
+use nsh_core::{AccessibilityActionDef, AccessibilityValue};
 
 use crate::about_ui::{about_view, update_release_dialog};
 use crate::calendar_ui::calendar_view;
@@ -698,6 +698,19 @@ fn mail_workspace(
         }))
 }
 
+fn splitter_actions() -> Vec<AccessibilityActionDef> {
+    vec![
+        AccessibilityActionDef {
+            name: "increment".into(),
+            label: None,
+        },
+        AccessibilityActionDef {
+            name: "decrement".into(),
+            label: None,
+        },
+    ]
+}
+
 fn sidebar_resize_divider(store: AppStore) -> impl IntoElement {
     let dragging = signal(false);
     let hovered = signal(false);
@@ -712,6 +725,27 @@ fn sidebar_resize_divider(store: AppStore) -> impl IntoElement {
         .justify_center()
         .cursor(Cursor::ColResize)
         .focusable(true)
+        .role(AccessibilityRole::Splitter)
+        .accessibility_orientation(Some(Axis::Vertical))
+        .accessibility_value(move || {
+            let now = store.sidebar_width.get();
+            Some(AccessibilityValue {
+                min: Some(160.0),
+                max: Some(380.0),
+                now: Some(now),
+                text: Some(format!("{} px", now.round() as i32).into()),
+                ..Default::default()
+            })
+        })
+        .accessibility_actions(splitter_actions())
+        .on_accessibility_action(move |action: &str| {
+            let cur = store.sidebar_width.get_untracked();
+            match action {
+                "increment" => store.set_sidebar_width((cur + 16.0).clamp(160.0, 380.0)),
+                "decrement" => store.set_sidebar_width((cur - 16.0).clamp(160.0, 380.0)),
+                _ => {}
+            }
+        })
         .label(move || SharedString::from(t!("settings.advanced_sidebar_width")))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -781,6 +815,27 @@ fn vertical_pane_divider(store: AppStore) -> impl IntoElement {
         .justify_center()
         .cursor(Cursor::ColResize)
         .focusable(true)
+        .role(AccessibilityRole::Splitter)
+        .accessibility_orientation(Some(Axis::Vertical))
+        .accessibility_value(move || {
+            let now = store.list_pane_width.get();
+            Some(AccessibilityValue {
+                min: Some(260.0),
+                max: Some(520.0),
+                now: Some(now),
+                text: Some(format!("{} px", now.round() as i32).into()),
+                ..Default::default()
+            })
+        })
+        .accessibility_actions(splitter_actions())
+        .on_accessibility_action(move |action: &str| {
+            let cur = store.list_pane_width.get_untracked();
+            match action {
+                "increment" => store.set_list_pane_width((cur + 16.0).clamp(260.0, 520.0)),
+                "decrement" => store.set_list_pane_width((cur - 16.0).clamp(260.0, 520.0)),
+                _ => {}
+            }
+        })
         .label(move || SharedString::from(t!("settings.layout_title")))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -849,6 +904,30 @@ fn horizontal_pane_divider(list_height: Signal<f32>) -> impl IntoElement {
         .items_center()
         .justify_center()
         .cursor(Cursor::RowResize)
+        .focusable(true)
+        .role(AccessibilityRole::Splitter)
+        .accessibility_orientation(Some(Axis::Horizontal))
+        .accessibility_value(move || {
+            let now = list_height.get();
+            Some(AccessibilityValue {
+                min: Some(180.0),
+                max: Some(520.0),
+                now: Some(now),
+                text: Some(format!("{} px", now.round() as i32).into()),
+                ..Default::default()
+            })
+        })
+        .accessibility_actions(splitter_actions())
+        .on_accessibility_action(move |action: &str| {
+            let cur = list_height.get_untracked();
+            match action {
+                "increment" => list_height.set((cur + 16.0).clamp(180.0, 520.0)),
+                "decrement" => list_height.set((cur - 16.0).clamp(180.0, 520.0)),
+                _ => {}
+            }
+        })
+        .label(move || SharedString::from(t!("settings.layout_title")))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .claim_touches(TouchClaim::on_start())
@@ -1108,23 +1187,15 @@ fn notifications_toggle_button(store: AppStore) -> impl IntoElement {
 }
 
 fn custom_title_bar(store: AppStore) -> impl IntoElement {
-    let insets = move || desktop_title_bar_insets();
-
-    view()
+    nsh_title_bar()
         .w_full()
-        .min_h(move || {
-            let h = insets().top.0;
-            px(if h > 36.0 { h } else { 42.0 })
-        })
-        .pl(move || px(2.0 + insets().left.0))
-        .pr(move || px(6.0 + insets().right.0))
+        .min_h(px(42.0))
+        .pl(px(2.0))
+        .pr(px(6.0))
         .py_1p5()
-        .flex_row()
-        .items_center()
         .justify_between()
         .gap_3()
         .bg(move || theme().sidebar)
-        .window_drag(true)
         .child(
             view()
                 .flex_row()

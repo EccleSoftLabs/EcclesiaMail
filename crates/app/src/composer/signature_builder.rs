@@ -4,6 +4,7 @@
 //! signatures effortlessly using NSH's pure-Rust ProseMirror/Tiptap WYSIWYG editor, one-click
 //! starter templates, inline logo/image picker, and an optional raw HTML source toggle.
 
+use ecclesiamail_core::RichToolbarStyle;
 use nsh_base::rich_editor::view::{RichEditorChange, RichEditorSelection, rich_editor};
 use nsh_base::{SelectItem, theme};
 use nsh_core::file_dialog::FileFilter;
@@ -454,10 +455,31 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                 let bubble_ed = ed_for_bubble.clone();
                 let logo_ed = ed_for_logo.clone();
                 let logo_prev = prev_for_logo.clone();
+                let has_selection = signal(false);
+                let is_attached = move || {
+                    store.rich_toolbar_style.get() == RichToolbarStyle::AttachedCard
+                };
                 view()
-                    .gap_2()
+                    .gap(move || if is_attached() { px(0.0) } else { px(8.0) })
+                    .rounded(move || if is_attached() { px(9.0) } else { px(0.0) })
+                    .border_1()
+                    .border_color(move || {
+                        if is_attached() {
+                            theme().input
+                        } else {
+                            theme().background.opacity(0.0)
+                        }
+                    })
+                    .bg(move || {
+                        if is_attached() {
+                            theme().background
+                        } else {
+                            theme().background.opacity(0.0)
+                        }
+                    })
                     .child(rich_formatting_toolbar(
                         toolbar_ed,
+                        store,
                         rev,
                         true,
                         move || {
@@ -493,9 +515,16 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                             .w_full()
                             .min_w(px(0.0))
                             .h(px(140.0))
-                            .rounded(px(8.0))
+                            .rounded(move || if is_attached() { px(0.0) } else { px(8.0) })
+                            .rounded_b(px(8.0))
                             .border_1()
-                            .border_color(move || theme().input)
+                            .border_color(move || {
+                                if is_attached() {
+                                    theme().background.opacity(0.0)
+                                } else {
+                                    theme().input
+                                }
+                            })
                             .bg(move || theme().background)
                             .p_2p5()
                             .child(
@@ -507,14 +536,20 @@ pub fn html_signature_builder_card(store: AppStore) -> impl IntoElement {
                                     .accessibility_label(Some(SharedString::from(t!(
                                         "signature.builder_title"
                                     ))))
-                                    .bubble_menu(rich_bubble_menu(bubble_ed, rev))
+                                    .bubble_menu(rich_bubble_menu(
+                                        bubble_ed,
+                                        store,
+                                        rev,
+                                        has_selection,
+                                    ))
                                     .on_change(move |_: &RichEditorChange| {
                                         let html = on_chg_ed.to_html();
                                         html_source_input.set(html.clone());
                                         on_chg_prev.set_html(&html);
                                         rev.update(|n| *n += 1);
                                     })
-                                    .on_selection_change(move |_: &RichEditorSelection| {
+                                    .on_selection_change(move |sel: &RichEditorSelection| {
+                                        has_selection.set(!sel.empty);
                                         rev.update(|n| *n += 1);
                                     })
                                     .flex_1(),

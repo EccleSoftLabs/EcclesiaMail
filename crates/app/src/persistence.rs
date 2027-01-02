@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AdvancedThemeOverrides,
-    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, LocalMailRetention,
-    ReadingWidthMode, SidebarAlias, SidebarColor, SidebarLabel, SyncMode, UiControlHeight,
+    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, LinkInspectorPosition,
+    LinkInspectorStyle, LocalMailRetention, ReadingWidthMode, RichFormatGlyphStyle,
+    RichToolbarStyle, SidebarAlias, SidebarColor, SidebarLabel, SyncMode, UiControlHeight,
     UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
@@ -232,6 +233,16 @@ pub struct AppSettings {
     pub reading_width: ReadingWidthMode,
     /// Custom maximum reading-pane content width in logical points when `reading_width == Custom`.
     pub reading_width_custom_px: f32,
+    /// Rich-text formatting glyph style (`ModernSans` default, `PrecisionVector`, `EditorialSerif`).
+    pub rich_format_glyph_style: RichFormatGlyphStyle,
+    /// Rich-text formatting toolbar layout (`UnifiedBar` default, `OutlinePills`, `AttachedCard`).
+    pub rich_toolbar_style: RichToolbarStyle,
+    /// Whether the floating contextual Selection Bubble Menu appears when highlighting text.
+    pub rich_bubble_menu_enabled: bool,
+    /// Link Inspector visual style (`MinimalMicroChip` default, `CompactCapsule` optional).
+    pub link_inspector_style: LinkInspectorStyle,
+    /// Link Inspector placement (`NearLink` default, `Bottom` of reading pane optional).
+    pub link_inspector_position: LinkInspectorPosition,
 }
 
 impl Default for AppSettings {
@@ -339,6 +350,11 @@ impl Default for AppSettings {
             fetch_sender_icons: true,
             reading_width: ReadingWidthMode::Standard,
             reading_width_custom_px: ReadingWidthMode::DEFAULT_CUSTOM_PX,
+            rich_format_glyph_style: RichFormatGlyphStyle::ModernSans,
+            rich_toolbar_style: RichToolbarStyle::UnifiedBar,
+            rich_bubble_menu_enabled: true,
+            link_inspector_style: LinkInspectorStyle::MinimalMicroChip,
+            link_inspector_position: LinkInspectorPosition::NearLink,
         }
     }
 }
@@ -971,6 +987,11 @@ mod tests {
             fetch_sender_icons: false,
             reading_width: ReadingWidthMode::Wide,
             reading_width_custom_px: 920.0,
+            rich_format_glyph_style: RichFormatGlyphStyle::EditorialSerif,
+            rich_toolbar_style: RichToolbarStyle::AttachedCard,
+            rich_bubble_menu_enabled: false,
+            link_inspector_style: LinkInspectorStyle::CompactCapsule,
+            link_inspector_position: LinkInspectorPosition::Bottom,
             sync_shell_icon_shortcuts: false,
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
@@ -1030,6 +1051,20 @@ mod tests {
         assert!(!loaded.fetch_sender_icons);
         assert_eq!(loaded.reading_width, ReadingWidthMode::Wide);
         assert!((loaded.reading_width_custom_px - 920.0).abs() < 0.001);
+        assert_eq!(
+            loaded.rich_format_glyph_style,
+            RichFormatGlyphStyle::EditorialSerif
+        );
+        assert_eq!(loaded.rich_toolbar_style, RichToolbarStyle::AttachedCard);
+        assert!(!loaded.rich_bubble_menu_enabled);
+        assert_eq!(
+            loaded.link_inspector_style,
+            LinkInspectorStyle::CompactCapsule
+        );
+        assert_eq!(
+            loaded.link_inspector_position,
+            LinkInspectorPosition::Bottom
+        );
         assert_eq!(loaded.list_density, "compact");
         assert!(loaded.focus_mode);
         assert!(loaded.welcome_dismissed);

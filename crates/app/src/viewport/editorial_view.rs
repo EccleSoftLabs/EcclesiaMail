@@ -6,6 +6,8 @@
 use ecclesiamail_core::ReadingWidthMode;
 use ecclesiamail_renderer::{EditorialBlock, EditorialDoc, SurfaceMode};
 use nsh_base::{SelectItem, TextViewLinkPressEvent, text_view, theme};
+use nsh_core::desktop::MenuRole;
+use nsh_core::element::desktop::MenuItem;
 use nsh_core::prelude::*;
 
 use crate::state::{AppStore, InspectedUrl};
@@ -15,6 +17,7 @@ use crate::ui::{ControlSize, clean_f32_to_f64, ui_number_input, ui_select, ui_se
 /// Renders the Mode B `680pt` Editorial Reader surface and its typography toolbar.
 pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: SurfaceMode) -> View {
     let markdown: SharedString = editorial_to_markdown(doc).into();
+    let selected_text = signal(String::new());
     let minutes = doc.estimated_reading_minutes.to_string();
     let words = doc.word_count.to_string();
     let default_measure = doc.measure_pt;
@@ -113,6 +116,34 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
                 .min_w(px(0.0))
                 .max_w(measure)
                 .gap_3()
+                .selectable(true)
+                .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                    selected_text.set(ev.text.clone());
+                })
+                .context_menu(move || {
+                    let has_sel = selected_text.with(|s| !s.trim().is_empty());
+                    Some(vec![
+                        MenuItem::role(MenuRole::Copy),
+                        MenuItem::role(MenuRole::SelectAll),
+                        MenuItem::separator(),
+                        MenuItem::new(t!("viewport.ctx_reply_quote"))
+                            .disabled(!has_sel)
+                            .on_select(move || {
+                                let sel = selected_text.get_untracked();
+                                if !sel.trim().is_empty() {
+                                    store.open_reply_with_quote(&sel);
+                                }
+                            }),
+                        MenuItem::new(t!("viewport.ctx_search_selection"))
+                            .disabled(!has_sel)
+                            .on_select(move || {
+                                let sel = selected_text.get_untracked();
+                                if !sel.trim().is_empty() {
+                                    store.search_vault_for(&sel);
+                                }
+                            }),
+                    ])
+                })
                 .child(
                     text_view()
                         .w_full()
@@ -121,10 +152,13 @@ pub fn editorial_reader_view(store: AppStore, doc: &EditorialDoc, surface: Surfa
                         .selectable(true)
                         .on_link_press(move |ev: &TextViewLinkPressEvent| {
                             let alert = ecclesiamail_renderer::analyze_url_phishing(&ev.url, None);
-                            store.hovered_link.set(Some(InspectedUrl {
-                                url: ev.url.clone(),
-                                alert,
-                            }));
+                            store.set_hovered_link(
+                                Some(InspectedUrl {
+                                    url: ev.url.clone(),
+                                    alert,
+                                }),
+                                None,
+                            );
                         })
                         .gap_3()
                         .font_family(move || store.reading_font.get().family_stack())

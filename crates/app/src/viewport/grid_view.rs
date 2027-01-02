@@ -197,27 +197,37 @@ fn render_node(
             let href_press = href.clone();
             let alert_hover = phishing_alert.clone();
             let alert_press = phishing_alert.clone();
+            let link_ref = element_ref();
             // Wrap inside an auto-sized view so `ui_email_cta_button`'s internal `.self_start()`
             // does not override parent `<td align="center">` centering.
             view()
-                .child(ui_email_cta_button(
-                    label.clone(),
-                    bg,
-                    fg,
-                    *border_radius_px,
-                    move || {
-                        store.hovered_link.set(Some(InspectedUrl {
-                            url: href_hover.clone().into(),
-                            alert: alert_hover.clone(),
-                        }));
-                    },
-                    move || {
-                        store.hovered_link.set(Some(InspectedUrl {
-                            url: href_press.clone().into(),
-                            alert: alert_press.clone(),
-                        }));
-                    },
-                ))
+                .child(
+                    ui_email_cta_button(
+                        label.clone(),
+                        bg,
+                        fg,
+                        *border_radius_px,
+                        move || {
+                            store.set_hovered_link(
+                                Some(InspectedUrl {
+                                    url: href_hover.clone().into(),
+                                    alert: alert_hover.clone(),
+                                }),
+                                Some(link_ref),
+                            );
+                        },
+                        move || {
+                            store.set_hovered_link(
+                                Some(InspectedUrl {
+                                    url: href_press.clone().into(),
+                                    alert: alert_press.clone(),
+                                }),
+                                Some(link_ref),
+                            );
+                        },
+                    )
+                    .element_ref(&link_ref),
+                )
                 .into_element()
         }
         NshEmailNode::BlobImage {
@@ -610,18 +620,26 @@ fn apply_link_presentation_and_events(
     let href_press = href.to_owned();
     let alert_hover = phishing_alert.clone();
     let alert_press = phishing_alert;
-    t.cursor(Cursor::Pointer)
+    let link_ref = element_ref();
+    t.element_ref(&link_ref)
+        .cursor(Cursor::Pointer)
         .on_mouse_enter(move |_: &MouseEvent| {
-            store.hovered_link.set(Some(InspectedUrl {
-                url: href_hover.clone().into(),
-                alert: alert_hover.clone(),
-            }));
+            store.set_hovered_link(
+                Some(InspectedUrl {
+                    url: href_hover.clone().into(),
+                    alert: alert_hover.clone(),
+                }),
+                Some(link_ref),
+            );
         })
         .on_press(move || {
-            store.hovered_link.set(Some(InspectedUrl {
-                url: href_press.clone().into(),
-                alert: alert_press.clone(),
-            }));
+            store.set_hovered_link(
+                Some(InspectedUrl {
+                    url: href_press.clone().into(),
+                    alert: alert_press.clone(),
+                }),
+                Some(link_ref),
+            );
         })
 }
 
@@ -837,20 +855,28 @@ fn render_blob_image(
                 let href_press = href.to_owned();
                 let alert_hover = ecclesiamail_renderer::analyze_url_phishing(href, None);
                 let alert_press = alert_hover.clone();
+                let link_ref = element_ref();
                 frame = frame
+                    .element_ref(&link_ref)
                     .cursor(Cursor::Pointer)
                     .label(SharedString::from(t!("url_hover.inspect_link", url = href)))
                     .on_mouse_enter(move |_: &MouseEvent| {
-                        store.hovered_link.set(Some(InspectedUrl {
-                            url: href_hover.clone().into(),
-                            alert: alert_hover.clone(),
-                        }));
+                        store.set_hovered_link(
+                            Some(InspectedUrl {
+                                url: href_hover.clone().into(),
+                                alert: alert_hover.clone(),
+                            }),
+                            Some(link_ref),
+                        );
                     })
                     .on_press(move || {
-                        store.hovered_link.set(Some(InspectedUrl {
-                            url: href_press.clone().into(),
-                            alert: alert_press.clone(),
-                        }));
+                        store.set_hovered_link(
+                            Some(InspectedUrl {
+                                url: href_press.clone().into(),
+                                alert: alert_press.clone(),
+                            }),
+                            Some(link_ref),
+                        );
                     });
             }
             frame

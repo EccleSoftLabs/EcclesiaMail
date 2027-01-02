@@ -9,6 +9,7 @@
   "capabilities": {
     "openUrl": true,
     "clipboard": true,
+    "notifications": true,
     "windows": {
       "kinds": [
         "normal",
