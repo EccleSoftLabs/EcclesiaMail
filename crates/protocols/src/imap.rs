@@ -1464,13 +1464,43 @@ where
         }
     }
 
-    async fn authenticate_plain(
+    async fn read_continuation_or_tagged(
+        &mut self,
+        tag: &str,
+        context: &str,
+    ) -> ProtocolResult<Result<Vec<ImapResponseItem>, ImapCommandResponse>> {
+        let tag_prefix = format!("{tag} ");
+        let mut untagged = Vec::new();
+        loop {
+            let Some(line) = self.read_line_opt(context).await? else {
+                return Err(ProtocolError::Transport(format!(
+                    "imap connection closed during {context}"
+                )));
+            };
+            if line.starts_with('+') {
+                return Ok(Ok(untagged));
+            }
+            if line.starts_with(&tag_prefix) {
+                return Ok(Err(ImapCommandResponse {
+                    untagged,
+                    tagged_line: line,
+                }));
+            }
+            untagged.push(ImapResponseItem {
+                line,
+                literals: Vec::new(),
+            });
+        }
+    }
+
+    async fn authenticate_plain_mode(
         &mut self,
         username: &str,
         password: &str,
+        use_sasl_ir: bool,
     ) -> ProtocolResult<(String, ImapCommandResponse)> {
         let auth_tag = self.next_tag();
-        if self.caps.sasl_ir {
+        if use_sasl_ir {
             let auth_cmd = encode_plain_authenticate(&auth_tag, username, password)?;
             self.write_all_timeout(auth_cmd.as_bytes(), "imap AUTHENTICATE PLAIN write")
                 .await?;
@@ -1483,18 +1513,11 @@ where
         self.write_all_timeout(start_cmd.as_bytes(), "imap AUTHENTICATE PLAIN start")
             .await?;
 
-        let tag_prefix = format!("{auth_tag} ");
-        let mut untagged = Vec::new();
-        loop {
-            let Some(line) = self
-                .read_line_opt("imap AUTHENTICATE PLAIN continuation")
-                .await?
-            else {
-                return Err(ProtocolError::Transport(
-                    "imap connection closed during AUTHENTICATE PLAIN".to_owned(),
-                ));
-            };
-            if line.starts_with('+') {
+        match self
+            .read_continuation_or_tagged(&auth_tag, "AUTHENTICATE PLAIN continuation")
+            .await?
+        {
+            Ok(mut untagged) => {
                 let payload_line = Zeroizing::new(format!("{}\r\n", b64.as_str()));
                 self.write_all_timeout(payload_line.as_bytes(), "imap AUTHENTICATE PLAIN payload")
                     .await?;
@@ -1503,21 +1526,156 @@ where
                     untagged.extend(resp.untagged);
                     resp.untagged = untagged;
                 }
-                return Ok((auth_tag, resp));
+                Ok((auth_tag, resp))
             }
-            if line.starts_with(&tag_prefix) {
-                return Ok((
-                    auth_tag,
-                    ImapCommandResponse {
-                        untagged,
-                        tagged_line: line,
-                    },
-                ));
+            Err(early_resp) => Ok((auth_tag, early_resp)),
+        }
+    }
+
+    async fn login_command(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> ProtocolResult<(String, ImapCommandResponse)> {
+        validate_no_control_chars(username, "imap login username")?;
+        validate_no_control_chars(password, "imap login password")?;
+        if username.is_empty() || password.is_empty() {
+            return Err(ProtocolError::InvalidInput(
+                "imap username and password must not be empty".to_owned(),
+            ));
+        }
+
+        let tag = self.next_tag();
+        if username.is_ascii() && password.is_ascii() {
+            let login_cmd = Zeroizing::new(format!(
+                "{tag} LOGIN {} {}\r\n",
+                quote_imap_string(username)?,
+                quote_imap_string(password)?
+            ));
+            self.write_all_timeout(login_cmd.as_bytes(), "imap login write")
+                .await?;
+            let resp = self.read_response(&tag).await?;
+            return Ok((tag, resp));
+        }
+
+        // RFC 3501 synchronizing literals support arbitrary UTF-8 usernames/passwords safely.
+        let mut untagged = Vec::new();
+        if username.is_ascii() {
+            let start = format!(
+                "{tag} LOGIN {} {{{}}}\r\n",
+                quote_imap_string(username)?,
+                password.len()
+            );
+            self.write_all_timeout(start.as_bytes(), "imap literal login start")
+                .await?;
+            match self
+                .read_continuation_or_tagged(&tag, "LOGIN password literal continuation")
+                .await?
+            {
+                Ok(pre) => untagged.extend(pre),
+                Err(early_resp) => return Ok((tag, early_resp)),
             }
-            untagged.push(ImapResponseItem {
-                line,
-                literals: Vec::new(),
-            });
+        } else {
+            let start = format!("{tag} LOGIN {{{}}}\r\n", username.len());
+            self.write_all_timeout(start.as_bytes(), "imap literal login user start")
+                .await?;
+            match self
+                .read_continuation_or_tagged(&tag, "LOGIN username literal continuation")
+                .await?
+            {
+                Ok(pre) => untagged.extend(pre),
+                Err(early_resp) => return Ok((tag, early_resp)),
+            }
+            let mid = format!("{username} {{{}}}\r\n", password.len());
+            self.write_all_timeout(mid.as_bytes(), "imap literal login password start")
+                .await?;
+            match self
+                .read_continuation_or_tagged(&tag, "LOGIN password literal continuation")
+                .await?
+            {
+                Ok(pre) => untagged.extend(pre),
+                Err(mut early_resp) => {
+                    if !untagged.is_empty() {
+                        untagged.extend(early_resp.untagged);
+                        early_resp.untagged = untagged;
+                    }
+                    return Ok((tag, early_resp));
+                }
+            }
+        }
+
+        let pw_wire = Zeroizing::new(format!("{password}\r\n"));
+        self.write_all_timeout(pw_wire.as_bytes(), "imap literal login password payload")
+            .await?;
+        let mut resp = self.read_response(&tag).await?;
+        if !untagged.is_empty() {
+            untagged.extend(resp.untagged);
+            resp.untagged = untagged;
+        }
+        Ok((tag, resp))
+    }
+
+    async fn authenticate_password(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> ProtocolResult<(String, ImapCommandResponse)> {
+        let prefer_plain = self.caps.login_disabled
+            || (self.caps.auth_plain && self.caps.sasl_ir)
+            || (self.caps.auth_plain && !password.is_ascii());
+        if prefer_plain {
+            let (mut best_tag, mut best_resp) = self
+                .authenticate_plain_mode(username, password, self.caps.sasl_ir)
+                .await?;
+            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line) {
+                return Ok((best_tag, best_resp));
+            }
+            // Fallback 1: If SASL-IR AUTHENTICATE PLAIN was rejected, try 2-step AUTHENTICATE PLAIN.
+            if self.caps.sasl_ir
+                && let Ok((fb_tag, fb_resp)) = self
+                    .authenticate_plain_mode(username, password, false)
+                    .await
+            {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                    return Ok((fb_tag, fb_resp));
+                }
+                if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
+                    best_tag = fb_tag;
+                    best_resp = fb_resp;
+                }
+            }
+            // Fallback 2: If AUTHENTICATE PLAIN failed and LOGIN is allowed, try classic LOGIN.
+            if !self.caps.login_disabled
+                && let Ok((fb_tag, fb_resp)) = self.login_command(username, password).await
+            {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                    return Ok((fb_tag, fb_resp));
+                }
+                if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
+                    best_tag = fb_tag;
+                    best_resp = fb_resp;
+                }
+            }
+            Ok((best_tag, best_resp))
+        } else {
+            let (mut best_tag, mut best_resp) = self.login_command(username, password).await?;
+            if is_imap_tagged_ok(&best_tag, &best_resp.tagged_line) {
+                return Ok((best_tag, best_resp));
+            }
+            if self.caps.auth_plain
+                && let Ok((fb_tag, fb_resp)) = self
+                    .authenticate_plain_mode(username, password, self.caps.sasl_ir)
+                    .await
+            {
+                if is_imap_tagged_ok(&fb_tag, &fb_resp.tagged_line) {
+                    return Ok((fb_tag, fb_resp));
+                }
+                if is_imap_tagged_bad(&best_tag, &best_resp.tagged_line) {
+                    best_tag = fb_tag;
+                    best_resp = fb_resp;
+                }
+            }
+            Ok((best_tag, best_resp))
         }
     }
 
@@ -1538,6 +1696,20 @@ fn trailing_imap_literal_len(line: &str) -> Option<usize> {
         return None;
     }
     digits.parse::<usize>().ok()
+}
+
+fn is_imap_tagged_ok(tag: &str, tagged_line: &str) -> bool {
+    tagged_line
+        .strip_prefix(tag)
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("OK"))
+}
+
+fn is_imap_tagged_bad(tag: &str, tagged_line: &str) -> bool {
+    tagged_line
+        .strip_prefix(tag)
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"))
 }
 
 fn check_imap_tagged_ok(tag: &str, tagged_line: &str) -> ProtocolResult<()> {
@@ -2167,57 +2339,9 @@ impl ImapAdapter {
         let mut saw_post_auth_caps = false;
         let (auth_tag, auth_resp) = match &self.config.auth {
             ImapAuth::Login { username, password } => {
-                let prefer_plain = session.caps.login_disabled
-                    || (session.caps.auth_plain && session.caps.sasl_ir)
-                    || (session.caps.auth_plain && !password.is_ascii());
-                if prefer_plain {
-                    let (tag, resp) = session
-                        .authenticate_plain(username, password.as_str())
-                        .await?;
-                    let is_bad = resp
-                        .tagged_line
-                        .strip_prefix(&tag)
-                        .map(str::trim_start)
-                        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"));
-                    if is_bad && !session.caps.login_disabled {
-                        let fallback_tag = session.next_tag();
-                        let login_cmd = Zeroizing::new(format!(
-                            "{fallback_tag} LOGIN {} {}\r\n",
-                            quote_imap_string(username)?,
-                            quote_imap_string(password.as_str())?
-                        ));
-                        session
-                            .write_all_timeout(login_cmd.as_bytes(), "imap login fallback write")
-                            .await?;
-                        let login_resp = session.read_response(&fallback_tag).await?;
-                        (fallback_tag, login_resp)
-                    } else {
-                        (tag, resp)
-                    }
-                } else {
-                    let tag = session.next_tag();
-                    let login_cmd = Zeroizing::new(format!(
-                        "{tag} LOGIN {} {}\r\n",
-                        quote_imap_string(username)?,
-                        quote_imap_string(password.as_str())?
-                    ));
-                    session
-                        .write_all_timeout(login_cmd.as_bytes(), "imap login write")
-                        .await?;
-                    let resp = session.read_response(&tag).await?;
-                    let is_bad = resp
-                        .tagged_line
-                        .strip_prefix(&tag)
-                        .map(str::trim_start)
-                        .is_some_and(|rest| rest.to_ascii_uppercase().starts_with("BAD"));
-                    if is_bad && session.caps.auth_plain {
-                        session
-                            .authenticate_plain(username, password.as_str())
-                            .await?
-                    } else {
-                        (tag, resp)
-                    }
-                }
+                session
+                    .authenticate_password(username, password.as_str())
+                    .await?
             }
             ImapAuth::XOAuth2 {
                 email,
@@ -2955,5 +3079,114 @@ mod tests {
             &non_condstore_cursor,
             &non_condstore_new
         ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_password_falls_back_from_plain_no_to_login_and_preserves_eof_errors() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        // Case 1: Server rejects SASL-IR and 2-step AUTHENTICATE PLAIN with NO, then accepts LOGIN.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+
+            let l1 = lines.next_line().await.expect("l1").expect("some");
+            assert!(l1.starts_with("E0001 AUTHENTICATE PLAIN "));
+            sw.write_all(b"E0001 NO [AUTHENTICATIONFAILED] SASL-IR rejected\r\n")
+                .await
+                .expect("w1");
+
+            let l2 = lines.next_line().await.expect("l2").expect("some");
+            assert_eq!(l2, "E0002 AUTHENTICATE PLAIN");
+            sw.write_all(b"+ \r\n").await.expect("w2a");
+            let _b64 = lines.next_line().await.expect("l2b").expect("some");
+            sw.write_all(b"E0002 NO [AUTHENTICATIONFAILED] 2-step rejected\r\n")
+                .await
+                .expect("w2b");
+
+            let l3 = lines.next_line().await.expect("l3").expect("some");
+            assert_eq!(l3, "E0003 LOGIN \"alias@ethermail.io\" \" My Pass! \"");
+            sw.write_all(b"E0003 OK LOGIN completed\r\n")
+                .await
+                .expect("w3");
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut session = ImapWireSession {
+            reader: BufReader::new(cr),
+            writer: cw,
+            io_timeout: Duration::from_secs(5),
+            tag_seq: 0,
+            caps: ImapCapabilities::parse("* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR"),
+        };
+        let (tag, resp) = session
+            .authenticate_password("alias@ethermail.io", " My Pass! ")
+            .await
+            .expect("fallback succeeds");
+        assert!(is_imap_tagged_ok(&tag, &resp.tagged_line));
+        server_task.await.expect("server task");
+
+        // Case 2: Server rejects AUTHENTICATE PLAIN with NO and immediately drops the connection.
+        let (client_io2, server_io2) = tokio::io::duplex(4096);
+        let server_task2 = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io2);
+            let mut lines = BufReader::new(sr).lines();
+            let _l1 = lines.next_line().await.expect("l1").expect("some");
+            sw.write_all(b"E0001 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")
+                .await
+                .expect("w1");
+            // Drop socket immediately to verify original NO error is preserved instead of EOF.
+        });
+        let (cr2, cw2) = tokio::io::split(client_io2);
+        let mut session2 = ImapWireSession {
+            reader: BufReader::new(cr2),
+            writer: cw2,
+            io_timeout: Duration::from_secs(5),
+            tag_seq: 0,
+            caps: ImapCapabilities::parse("* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR"),
+        };
+        let (tag2, resp2) = session2
+            .authenticate_password("alias@ethermail.io", "wrong")
+            .await
+            .expect("original NO preserved");
+        assert_eq!(tag2, "E0001");
+        assert!(resp2.tagged_line.contains("AUTHENTICATIONFAILED"));
+        server_task2.await.expect("server task 2");
+
+        // Case 3: Non-ASCII UTF-8 password uses RFC 3501 synchronizing literal over LOGIN.
+        let (client_io3, server_io3) = tokio::io::duplex(4096);
+        let server_task3 = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io3);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("l1");
+            let pw = "p@ss-π-123";
+            assert_eq!(
+                line,
+                format!("E0001 LOGIN \"alias@ethermail.io\" {{{}}}\r\n", pw.len())
+            );
+            sw.write_all(b"+ ready\r\n").await.expect("cont");
+            let mut pw_line = String::new();
+            reader.read_line(&mut pw_line).await.expect("pw");
+            assert_eq!(pw_line, format!("{pw}\r\n"));
+            sw.write_all(b"E0001 OK LOGIN completed\r\n")
+                .await
+                .expect("ok");
+        });
+        let (cr3, cw3) = tokio::io::split(client_io3);
+        let mut session3 = ImapWireSession {
+            reader: BufReader::new(cr3),
+            writer: cw3,
+            io_timeout: Duration::from_secs(5),
+            tag_seq: 0,
+            caps: ImapCapabilities::parse("* CAPABILITY IMAP4rev1"),
+        };
+        let (tag3, resp3) = session3
+            .authenticate_password("alias@ethermail.io", "p@ss-π-123")
+            .await
+            .expect("utf8 literal login succeeds");
+        assert!(is_imap_tagged_ok(&tag3, &resp3.tagged_line));
+        server_task3.await.expect("server task 3");
     }
 }

@@ -412,8 +412,7 @@ impl AccountConnectionProfile {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|u| {
-                let u_dom = extract_domain(u).unwrap_or("");
-                if u_dom == "ethermail.io" || u.starts_with("0x") || u.starts_with("0X") {
+                if u.starts_with("0x") || u.starts_with("0X") {
                     u.to_ascii_lowercase()
                 } else {
                     u.to_owned()
@@ -439,7 +438,7 @@ impl AccountConnectionProfile {
                 .as_ref()
                 .map(|t| t.access_token.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| secret.trim().to_owned()),
+                .unwrap_or_else(|| secret.trim_matches(['\r', '\n']).to_owned()),
             mailbox_password: overrides
                 .mailbox_password
                 .as_deref()
@@ -877,8 +876,7 @@ impl AccountConnectionProfile {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(self.email.trim());
-        let domain = extract_domain(raw).unwrap_or("");
-        if domain == "ethermail.io" || raw.starts_with("0x") || raw.starts_with("0X") {
+        if raw.starts_with("0x") || raw.starts_with("0X") {
             raw.to_ascii_lowercase()
         } else {
             raw.to_owned()
@@ -1092,13 +1090,8 @@ fn provider_auth_hint(profile: &AccountConnectionProfile) -> Option<&'static str
         );
     }
     if domain == "ethermail.io" {
-        if !profile.effective_username().starts_with("0x") {
-            return Some(
-                "Tip: EtherMail IMAP/SMTP (mail.ethermail.io:993) requires your lowercase 0x...@ethermail.io wallet address in the 'EtherMail wallet login username' field (not a custom alias), plus default encryption turned Off and a personal IMAP password set at https://ethermail.io -> Settings -> Email Preferences -> Email Encryption.",
-            );
-        }
         return Some(
-            "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993 / 587 STARTTLS), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, set your personal IMAP password, and sign in with your lowercase 0x...@ethermail.io address.",
+            "Tip: For EtherMail IMAP/SMTP (mail.ethermail.io:993 / 587 STARTTLS), log into https://ethermail.io, open Settings -> Email Preferences -> Email Encryption, turn default encryption Off, set your personal IMAP password, and sign in with your full @ethermail.io address (alias or 0x wallet address).",
         );
     }
     if matches!(
@@ -3507,7 +3500,26 @@ mod tests {
             "ephemeral Proton HV token must never persist to disk"
         );
 
-        // EtherMail custom alias keeps alias as email while authenticating IMAP/SMTP with lowercase 0x wallet login username.
+        // EtherMail custom alias works directly as login username without requiring a 0x override,
+        // and preserves intentional spaces inside IMAP passwords while stripping CR/LF.
+        let eth_alias_direct = AccountConnectionProfile::build(
+            "operator@ethermail.io",
+            ProviderKind::Imap,
+            None,
+            " My Custom Pass! \r\n",
+            &ManualServerOverrides::default(),
+        );
+        assert_eq!(eth_alias_direct.email, "operator@ethermail.io");
+        assert_eq!(
+            eth_alias_direct.effective_username(),
+            "operator@ethermail.io"
+        );
+        assert_eq!(
+            eth_alias_direct.normalized_imap_smtp_password().as_str(),
+            " My Custom Pass! "
+        );
+
+        // Optional explicit 0x wallet login override still lowercases EIP-55 mixed-case hex cleanly.
         let eth_alias = AccountConnectionProfile::build(
             "operator@ethermail.io",
             ProviderKind::Imap,

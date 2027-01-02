@@ -16,9 +16,8 @@ use ecclesiamail_protocols::aster_direct::{
     AsterPairingPollStatus, DEFAULT_ASTER_API_BASE, build_aster_device_pairing,
 };
 use ecclesiamail_protocols::discovery::{
-    DiscoveredAccountConfig, DiscoveredTransport, DiscoveryOptions, IspdbKind, OAuthClientOverride,
-    PkceChallenge, SystemDnsLookup, discover_account, extract_domain, lookup_ispdb,
-    probe_local_bridge_ports,
+    DiscoveredAccountConfig, DiscoveredTransport, DiscoveryOptions, IspdbKind, SystemDnsLookup,
+    discover_account, extract_domain, lookup_ispdb, probe_local_bridge_ports,
 };
 use nsh_base::{SelectItem, button, collapsible, theme};
 use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
@@ -56,13 +55,10 @@ use crate::ui::{
 #[derive(Clone, PartialEq, Eq)]
 struct DiscoveryPreview {
     provider_name: SharedString,
-    tier_label: SharedString,
     provider_kind: ProviderKind,
-    brand: ProviderBrand,
     is_proton: bool,
     is_aster: bool,
     is_expack: bool,
-    pkce_badge: Option<SharedString>,
     discovered_config: Option<DiscoveredAccountConfig>,
 }
 
@@ -492,13 +488,10 @@ fn onboarding_body(
         let is_aster = acct.provider == ProviderKind::AsterPack || brand == ProviderBrand::Aster;
         let prev = DiscoveryPreview {
             provider_name: SharedString::from(acct.display_name.clone()),
-            tier_label: SharedString::from(crate::mail_sync::provider_display_label(acct.provider)),
             provider_kind: acct.provider,
-            brand,
             is_proton,
             is_aster,
             is_expack: acct.provider == ProviderKind::TutaPack,
-            pkce_badge: None,
             discovered_config: None,
         };
         (
@@ -591,7 +584,6 @@ fn onboarding_body(
     let verifying = signal(false);
     let verify_error = signal(None::<SharedString>);
     let preview = signal(init_preview);
-    let pkce_state: Stored<Option<PkceChallenge>> = stored(None);
     let proton_handoff_shown = signal(false);
     let proton_hv_url = signal(None::<String>);
     let proton_hv_token_type = signal(None::<String>);
@@ -646,7 +638,6 @@ fn onboarding_body(
     let apply_preview =
         move |trimmed: String,
               provider_name: String,
-              tier_label: String,
               provider_kind: ProviderKind,
               is_proton: bool,
               is_aster: bool,
@@ -739,34 +730,13 @@ fn onboarding_body(
                 smtp_port_input.set("465".to_owned());
             }
 
-            let custom_client = byo_client_id.get_untracked();
-            let pkce_badge = if !custom_client.trim().is_empty()
-                || matches!(
-                    provider_kind,
-                    ProviderKind::Gmail | ProviderKind::MicrosoftGraph
-                ) {
-                let pkce = OAuthClientOverride::generate_pkce_s256();
-                let badge = SharedString::from(format!(
-                    "PKCE S256: {}...",
-                    &pkce.challenge[..pkce.challenge.len().min(12)]
-                ));
-                pkce_state.with(|slot| *slot = Some(pkce));
-                Some(badge)
-            } else {
-                pkce_state.with(|slot| *slot = None);
-                None
-            };
-
             proton_handoff_shown.set(false);
             preview.set(Some(DiscoveryPreview {
                 provider_name: provider_name.into(),
-                tier_label: tier_label.into(),
                 provider_kind,
-                brand,
                 is_proton,
                 is_aster,
                 is_expack,
-                pkce_badge,
                 discovered_config,
             }));
         };
@@ -795,7 +765,6 @@ fn onboarding_body(
             apply_preview(
                 trimmed,
                 "Proton Mail".to_owned(),
-                "Direct or Bridge".to_owned(),
                 ProviderKind::ProtonDirect,
                 true,
                 false,
@@ -808,7 +777,6 @@ fn onboarding_body(
             apply_preview(
                 trimmed,
                 "Aster Mail".to_owned(),
-                "Direct or Bridge".to_owned(),
                 ProviderKind::AsterPack,
                 false,
                 true,
@@ -821,7 +789,6 @@ fn onboarding_body(
             apply_preview(
                 trimmed,
                 "Tuta".to_owned(),
-                "Proprietary protocol".to_owned(),
                 ProviderKind::TutaPack,
                 false,
                 false,
@@ -842,7 +809,6 @@ fn onboarding_body(
             apply_preview(
                 trimmed,
                 entry.provider_name.to_owned(),
-                "Auto-detected".to_owned(),
                 kind,
                 false,
                 false,
@@ -891,7 +857,6 @@ fn onboarding_body(
                         apply_preview(
                             email_owned,
                             name,
-                            "Auto-detected".to_owned(),
                             kind,
                             kind == ProviderKind::ProtonDirect,
                             false,
@@ -902,7 +867,6 @@ fn onboarding_body(
                         apply_preview(
                             email_owned,
                             format!("IMAP + TLS ({domain_owned})"),
-                            "Manual / Default".to_owned(),
                             ProviderKind::Imap,
                             false,
                             false,
@@ -919,7 +883,6 @@ fn onboarding_body(
         apply_preview(
             trimmed,
             format!("IMAP + TLS ({domain})"),
-            "Auto-detected".to_owned(),
             ProviderKind::Imap,
             false,
             false,
@@ -1499,15 +1462,6 @@ fn onboarding_body(
         )
     };
 
-    let is_ethermail_alias = move || -> bool {
-        let em = email_input.get();
-        let trimmed = em.trim();
-        let dom = extract_domain(trimmed).unwrap_or("");
-        let is_eth =
-            selected_brand.get() == Some(ProviderBrand::EtherMail) || dom == "ethermail.io";
-        is_eth && !trimmed.starts_with("0x") && !trimmed.starts_with("0X")
-    };
-
     let clear_chevron_style =
         |s: StyleRefinement| s.text_color(move || theme().foreground.opacity(0.82));
 
@@ -1841,36 +1795,6 @@ fn onboarding_body(
                                     .collect::<nsh_ui::FieldErrors>()
                             })),
                     )
-                    // 2a. EtherMail Wallet Login Username (auto-surfaced when using a custom @ethermail.io alias)
-                    .child(when(is_ethermail_alias, move || {
-                        nsh_ui::field()
-                            .child(nsh_ui::field_label().child(text(move || {
-                                SharedString::from(t!("onboarding.ethermail_login_label"))
-                            })))
-                            .child(
-                                ui_input(
-                                    login_username_input,
-                                    move || {
-                                        SharedString::from(t!(
-                                            "onboarding.ethermail_login_placeholder"
-                                        ))
-                                    },
-                                    ControlSize::Md,
-                                )
-                                .auto_correct(Some(false))
-                                .auto_capitalize(Some(AutoCapitalize::None))
-                                .accessibility_label(move || {
-                                    Some(SharedString::from(t!(
-                                        "onboarding.ethermail_login_label"
-                                    )))
-                                })
-                                .test_id("onboarding-ethermail-login-input")
-                                .w_full(),
-                            )
-                            .child(nsh_ui::field_description().child(text(move || {
-                                SharedString::from(t!("onboarding.ethermail_login_help"))
-                            })))
-                    }))
                     // 2b. Optional custom Account Name (shown on Line 1 in the sidebar above email)
                     .child(
                         nsh_ui::field()
@@ -2339,85 +2263,16 @@ fn onboarding_body(
                                 SharedString::from(t!("onboarding.credential_help"))
                             }))),
                     )
-                    // 4. Discovered Account Card (Proton Direct/Bridge, Aster Direct/Bridge, PKCE)
+                    // 4. Provider-Specific Connection Panel (Proton Direct/Bridge, Aster Direct/Bridge, Tuta)
                     .child(when(
-                        move || preview.with(Option::is_some) || is_proton_context(),
+                        move || {
+                            is_proton_context()
+                                || preview.with(|p| {
+                                    p.as_ref().is_some_and(|x| x.is_aster || x.is_expack)
+                                })
+                        },
                         move || {
                             ui_card()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .child(dynamic(move || {
-                                                    let b = preview.with(|p| {
-                                                        p.as_ref().map(|x| x.brand)
-                                                    }).unwrap_or_else(|| {
-                                                        if is_proton_context() {
-                                                            ProviderBrand::Proton
-                                                        } else {
-                                                            ProviderBrand::CustomImap
-                                                        }
-                                                    });
-                                                    provider_logo(b, 26.0).into_element()
-                                                }))
-                                                .child(
-                                                    text(move || {
-                                                        preview
-                                                            .get()
-                                                            .map(|p| {
-                                                                t!(
-                                                                    "onboarding.tier_result",
-                                                                    provider =
-                                                                        p.provider_name.as_ref(),
-                                                                    tier = p.tier_label.as_ref()
-                                                                )
-                                                            })
-                                                            .unwrap_or_else(|| {
-                                                                t!(
-                                                                    "onboarding.tier_result",
-                                                                    provider = "Proton Mail",
-                                                                    tier = "Direct or Bridge"
-                                                                )
-                                                            })
-                                                    })
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || theme().card_foreground),
-                                                ),
-                                        )
-                                        .child(when(
-                                            move || {
-                                                preview.with(|p| {
-                                                    p.as_ref()
-                                                        .and_then(|x| x.pkce_badge.as_ref())
-                                                        .is_some()
-                                                })
-                                            },
-                                            move || {
-                                                ui_badge(
-                                                    move || {
-                                                        preview
-                                                            .get()
-                                                            .and_then(|x| x.pkce_badge)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    BadgeTone::Encrypted,
-                                                    Some(UiIcon::Lock),
-                                                )
-                                            },
-                                        )),
-                                )
                                 .child(when(
                                     is_proton_context,
                                     move || {
