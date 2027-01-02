@@ -73,17 +73,20 @@ impl AppLanguage {
 
 static TRANSLATIONS: OnceLock<Translations> = OnceLock::new();
 
-/// Returns the app's startup translations containing English, Arabic, and debug `en-XA`.
+/// Returns the app's startup translations containing English, Arabic, and debug/test `en-XA`.
 #[must_use]
 pub fn translations() -> Translations {
     TRANSLATIONS
         .get_or_init(|| {
+            let include_pseudo = cfg!(debug_assertions)
+                || cfg!(test)
+                || std::env::var_os("ECCLESIAMAIL_PSEUDO_LOCALE").is_some();
             let mut map: HashMap<String, HashMap<String, String>> =
-                HashMap::with_capacity(LOCALES.len() + usize::from(cfg!(debug_assertions)));
+                HashMap::with_capacity(LOCALES.len() + usize::from(include_pseudo));
             for &(tag, raw) in LOCALES {
                 match parse_locale(raw) {
                     Ok(entries) => {
-                        if cfg!(debug_assertions) && tag == "en" {
+                        if include_pseudo && tag == "en" {
                             let pseudo_entries = entries
                                 .iter()
                                 .map(|(k, v)| (k.clone(), pseudo(v)))

@@ -97,6 +97,23 @@ fn settings_tabs_packs_portability_and_intelligence_work() -> Result<(), String>
     app.wait_for("Desktop notifications")?;
     assert!(app.screen().shows("Subtle sound and haptic cues"));
 
+    // Accounts tab exposes Email sync mode (Auto / Manual) and Local disk storage retention controls.
+    app.press("id:settings-tab-accounts")?;
+    app.wait_for("Email sync & local disk storage")?;
+    assert!(app.screen().id("id:sync-storage-settings-card").is_ok());
+    assert!(app.screen().id("id:settings-sync-mode-select").is_ok());
+    assert!(app.screen().id("id:settings-retention-mode-select").is_ok());
+    app.press("id:settings-sync-mode-select")?;
+    app.wait_for("Manual sync only")?;
+    app.press("Manual sync only")?;
+    app.wait_for("Manual sync mode enabled. Click Check mail whenever you want to sync.")?;
+    app.press("id:settings-retention-mode-select")?;
+    app.wait_for("Custom period (days)")?;
+    app.press("Custom period (days)")?;
+    app.wait_for("Custom storage period")?;
+    assert!(app.screen().id("id:settings-retention-days-input").is_ok());
+    assert!(app.screen().id("id:settings-retention-clean-btn").is_ok());
+
     // Advanced tab exposes live sidebar spacing and theme.json token controls.
     app.press("Advanced")?;
     app.wait_for("Advanced theme tokens")?;

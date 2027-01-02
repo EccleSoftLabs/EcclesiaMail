@@ -396,6 +396,10 @@ fn settings_content(
                                         active_tab.set(tab);
                                     },
                                 )
+                                .test_id(format!(
+                                    "settings-tab-{}",
+                                    tab.label_key().trim_start_matches("settings.")
+                                ))
                             },
                         ))),
                 ),
