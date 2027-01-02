@@ -608,11 +608,138 @@ fn check_jmap_status(status: u16, context: &str) -> ProtocolResult<()> {
     }
 }
 
+/// Maximum buffered bytes allowed for a single JMAP SSE push event frame (`64 KiB`).
+const MAX_JMAP_SSE_FRAME_BYTES: usize = 64 * 1024;
+
+/// Expands an RFC 8620 §7.3 JMAP `eventSourceUrl` URI template (`{types}`, `{closeafter}`,
+/// `{ping}`), falling back cleanly when the server supplies an already-expanded URL.
+#[must_use]
+pub fn expand_jmap_event_source_url(
+    template: &str,
+    types: &str,
+    closeafter: &str,
+    ping_secs: u64,
+) -> String {
+    let trimmed = template.trim();
+    if trimmed.contains("{types}") || trimmed.contains("{closeafter}") || trimmed.contains("{ping}")
+    {
+        return trimmed
+            .replace("{types}", types)
+            .replace("{closeafter}", closeafter)
+            .replace("{ping}", &ping_secs.to_string());
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let has_types = parsed.query_pairs().any(|(k, _)| k == "types");
+        if !has_types {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("types", types);
+            pairs.append_pair("closeafter", closeafter);
+            pairs.append_pair("ping", &ping_secs.to_string());
+        }
+        return parsed.into();
+    }
+    trimmed.to_owned()
+}
+
+/// Evaluates a parsed RFC 8620 §7.3 Server-Sent Event (`event_name`, `data`) and returns `true`
+/// when it reports a mail-relevant JMAP `StateChange` (`Email` or `Mailbox`) for
+/// `target_account_id` (or any account when `target_account_id` is `None`).
+///
+/// Keepalive pings (`event: ping`), empty frames, and non-mail updates (e.g. `CalendarEvent`
+/// only) return `false` so idle watchers do not trigger redundant mail syncs.
+#[must_use]
+pub fn parse_jmap_sse_state_change(
+    event_name: &str,
+    data: &str,
+    target_account_id: Option<&str>,
+) -> bool {
+    let trimmed_event = event_name.trim();
+    let trimmed_data = data.trim();
+    if trimmed_event.eq_ignore_ascii_case("ping") || trimmed_data.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed_data) else {
+        return false;
+    };
+    let is_state_event =
+        trimmed_event.eq_ignore_ascii_case("state") || val["@type"].as_str() == Some("StateChange");
+    if !is_state_event {
+        return false;
+    }
+    let Some(changed) = val["changed"].as_object() else {
+        return trimmed_event.eq_ignore_ascii_case("state");
+    };
+    if changed.is_empty() {
+        return false;
+    }
+    for (acct_id, type_map) in changed {
+        if let Some(target) = target_account_id
+            && acct_id != target
+        {
+            continue;
+        }
+        let Some(obj) = type_map.as_object() else {
+            continue;
+        };
+        if obj.contains_key("Email") || obj.contains_key("Mailbox") {
+            return true;
+        }
+    }
+    false
+}
+
+fn process_sse_lines(
+    pending: &mut String,
+    current_event: &mut String,
+    current_data: &mut String,
+    target_account_id: Option<&str>,
+) -> bool {
+    while let Some(nl_pos) = pending.find('\n') {
+        let line = pending[..nl_pos].trim_end_matches('\r').to_owned();
+        pending.drain(..=nl_pos);
+
+        if line.is_empty() {
+            let triggered =
+                parse_jmap_sse_state_change(current_event, current_data, target_account_id);
+            current_event.clear();
+            current_data.clear();
+            if triggered {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, raw_val) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line.as_str(), ""),
+        };
+        match field {
+            "event" => {
+                current_event.clear();
+                current_event.push_str(raw_val);
+            }
+            "data" => {
+                if current_data.len().saturating_add(raw_val.len()) <= MAX_JMAP_SSE_FRAME_BYTES {
+                    if !current_data.is_empty() {
+                        current_data.push('\n');
+                    }
+                    current_data.push_str(raw_val);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// JMAP (RFC 8620/8621) [`EmailProvider`] implementation over HTTPS JSON-RPC.
 #[derive(Clone)]
 pub struct JmapAdapter {
     config: JmapConfig,
     http: reqwest::Client,
+    sse_http: reqwest::Client,
 }
 
 impl std::fmt::Debug for JmapAdapter {
@@ -630,7 +757,12 @@ impl JmapAdapter {
     /// Returns [`ProtocolError::Transport`] if the HTTP client cannot be initialized.
     pub fn new(config: JmapConfig) -> ProtocolResult<Self> {
         let http = crate::discovery::shared_http_client()?;
-        Ok(Self { config, http })
+        let sse_http = crate::discovery::shared_sse_http_client()?;
+        Ok(Self {
+            config,
+            http,
+            sse_http,
+        })
     }
 
     /// Creates a [`JmapAdapter`] strictly for a localhost desktop bridge (`127.0.0.1`, `::1`, or
@@ -656,7 +788,17 @@ impl JmapAdapter {
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(|err| ProtocolError::Transport(format!("jmap bridge http init: {err}")))?;
-        Ok(Self { config, http })
+        let sse_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .danger_accept_invalid_certs(true)
+            .build()
+            .map_err(|err| ProtocolError::Transport(format!("jmap bridge sse init: {err}")))?;
+        Ok(Self {
+            config,
+            http,
+            sse_http,
+        })
     }
 
     fn session_cache_key(&self) -> String {
@@ -1220,12 +1362,125 @@ impl EmailProvider for JmapAdapter {
 
     fn idle_watch(
         &self,
-        _mailbox_id: &str,
+        mailbox_id: &str,
         watch_timeout: Duration,
     ) -> BoxFuture<'_, ProtocolResult<IdleEvent>> {
+        let mailbox_id = mailbox_id.to_owned();
         Box::pin(async move {
-            tokio::time::sleep(watch_timeout).await;
-            Ok(IdleEvent::Timeout)
+            let session = self.cached_session().await?;
+            if session.event_source_url.trim().is_empty() {
+                tokio::time::sleep(watch_timeout).await;
+                return Ok(IdleEvent::Timeout);
+            }
+
+            let ping_secs = watch_timeout.as_secs().clamp(15, 60);
+            let event_url = expand_jmap_event_source_url(
+                &session.event_source_url,
+                "Email,Mailbox",
+                "state",
+                ping_secs,
+            );
+            validate_same_origin_url(&event_url, &self.config.session_url)?;
+
+            let target_account_id = self
+                .config
+                .account_id
+                .as_deref()
+                .unwrap_or(&session.primary_mail_account_id)
+                .to_owned();
+            let target_opt = (!target_account_id.is_empty()).then_some(target_account_id.as_str());
+
+            let deadline = tokio::time::Instant::now() + watch_timeout;
+            let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+
+            let connect_wait = remaining();
+            if connect_wait.is_zero() {
+                return Ok(IdleEvent::Timeout);
+            }
+            let Ok(resp_res) = tokio::time::timeout(
+                connect_wait,
+                self.sse_http
+                    .get(&event_url)
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .header(reqwest::header::CACHE_CONTROL, "no-cache")
+                    .bearer_auth(self.config.bearer_token.as_str())
+                    .send(),
+            )
+            .await
+            else {
+                return Ok(IdleEvent::Timeout);
+            };
+            let mut resp = resp_res
+                .map_err(|err| ProtocolError::Transport(format!("jmap event source GET: {err}")))?;
+            if let Err(err) = check_jmap_status(resp.status().as_u16(), "jmap event source") {
+                if matches!(err, ProtocolError::AuthenticationFailed(_)) {
+                    self.invalidate_cached_session();
+                }
+                return Err(err);
+            }
+
+            let mut pending = String::new();
+            let mut current_event = String::new();
+            let mut current_data = String::new();
+
+            loop {
+                let wait = remaining();
+                if wait.is_zero() {
+                    return Ok(IdleEvent::Timeout);
+                }
+                let Ok(chunk_res) = tokio::time::timeout(wait, resp.chunk()).await else {
+                    return Ok(IdleEvent::Timeout);
+                };
+                let chunk_opt = chunk_res.map_err(|err| {
+                    ProtocolError::Transport(format!("jmap event source stream: {err}"))
+                })?;
+                let Some(chunk) = chunk_opt else {
+                    // Stream ended cleanly; flush any trailing frame without a final blank line.
+                    if !pending.is_empty() {
+                        pending.push('\n');
+                        if process_sse_lines(
+                            &mut pending,
+                            &mut current_event,
+                            &mut current_data,
+                            target_opt,
+                        ) {
+                            return Ok(IdleEvent::MailboxUpdated {
+                                mailbox_id,
+                                exists_count: None,
+                                uid_next: None,
+                            });
+                        }
+                    }
+                    if parse_jmap_sse_state_change(&current_event, &current_data, target_opt) {
+                        return Ok(IdleEvent::MailboxUpdated {
+                            mailbox_id,
+                            exists_count: None,
+                            uid_next: None,
+                        });
+                    }
+                    return Ok(IdleEvent::Timeout);
+                };
+
+                if pending.len().saturating_add(chunk.len()) > MAX_JMAP_SSE_FRAME_BYTES * 2 {
+                    pending.clear();
+                    current_event.clear();
+                    current_data.clear();
+                }
+                pending.push_str(&String::from_utf8_lossy(&chunk));
+
+                if process_sse_lines(
+                    &mut pending,
+                    &mut current_event,
+                    &mut current_data,
+                    target_opt,
+                ) {
+                    return Ok(IdleEvent::MailboxUpdated {
+                        mailbox_id,
+                        exists_count: None,
+                        uid_next: None,
+                    });
+                }
+            }
         })
     }
 }
@@ -1288,5 +1543,136 @@ mod tests {
                 .expect("cache lock")
                 .contains_key(&key)
         );
+    }
+
+    #[test]
+    fn jmap_event_source_url_expands_rfc6570_templates_and_bare_urls() {
+        let fastmail = expand_jmap_event_source_url(
+            "https://api.fastmail.com/jmap/event/?types={types}&closeafter={closeafter}&ping={ping}",
+            "Email,Mailbox",
+            "state",
+            60,
+        );
+        assert_eq!(
+            fastmail,
+            "https://api.fastmail.com/jmap/event/?types=Email,Mailbox&closeafter=state&ping=60"
+        );
+
+        let bare = expand_jmap_event_source_url(
+            "https://mail.example.org/jmap/events",
+            "Email,Mailbox",
+            "state",
+            45,
+        );
+        assert!(bare.starts_with("https://mail.example.org/jmap/events?"));
+        assert!(bare.contains("closeafter=state"));
+        assert!(bare.contains("ping=45"));
+    }
+
+    #[test]
+    fn jmap_sse_state_change_parser_distinguishes_mail_state_from_pings_and_calendar() {
+        assert!(!parse_jmap_sse_state_change(
+            "ping",
+            r#"{"interval":60}"#,
+            Some("u1")
+        ));
+        assert!(!parse_jmap_sse_state_change("state", "", Some("u1")));
+        assert!(!parse_jmap_sse_state_change(
+            "state",
+            r#"{"@type":"StateChange","changed":{"u1":{"CalendarEvent":"c9"}}}"#,
+            Some("u1"),
+        ));
+        assert!(!parse_jmap_sse_state_change(
+            "state",
+            r#"{"@type":"StateChange","changed":{"other-acct":{"Email":"e9"}}}"#,
+            Some("u1"),
+        ));
+        assert!(parse_jmap_sse_state_change(
+            "state",
+            r#"{"@type":"StateChange","changed":{"u1":{"Email":"e9"}}}"#,
+            Some("u1"),
+        ));
+        assert!(parse_jmap_sse_state_change(
+            "message",
+            r#"{"@type":"StateChange","changed":{"u1":{"Mailbox":"m4"}}}"#,
+            Some("u1"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn jmap_idle_watch_receives_live_sse_state_push_immediately() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let session_url = format!("http://127.0.0.1:{port}/.well-known/jmap");
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /.well-known/jmap ") {
+                    let body = json!({
+                        "username": "ada@example.org",
+                        "apiUrl": format!("http://127.0.0.1:{port}/jmap/api"),
+                        "downloadUrl": format!("http://127.0.0.1:{port}/jmap/dl/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("http://127.0.0.1:{port}/jmap/up/{{accountId}}"),
+                        "eventSourceUrl": format!("http://127.0.0.1:{port}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
+                        "primaryAccounts": { JMAP_CAP_MAIL: "u1" },
+                        "accounts": { "u1": { "name": "ada@example.org", "isPersonal": true } },
+                        "capabilities": { JMAP_CAP_CORE: {}, JMAP_CAP_MAIL: {} }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /jmap/events?") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream
+                        .write_all(b": keepalive\n\nevent: ping\ndata: {\"interval\":60}\n\n")
+                        .await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = stream
+                        .write_all(b"event: state\ndata: {\"@type\":\"StateChange\",\"changed\":{\"u1\":{\"Email\":\"s-42\"}}}\n\n")
+                        .await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let adapter = JmapAdapter::new(JmapConfig {
+            session_url,
+            bearer_token: Zeroizing::new("sse-test-token".to_owned()),
+            account_id: Some("u1".to_owned()),
+        })
+        .expect("jmap adapter");
+
+        let started = tokio::time::Instant::now();
+        let event = adapter
+            .idle_watch("INBOX", Duration::from_secs(5))
+            .await
+            .expect("jmap sse push");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(event, IdleEvent::MailboxUpdated { ref mailbox_id, .. } if mailbox_id == "INBOX"),
+            "expected immediate MailboxUpdated from JMAP SSE push, got {event:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "SSE push should wake immediately instead of sleeping watch_timeout (took {elapsed:?})"
+        );
+        srv.await.expect("loopback sse server");
     }
 }

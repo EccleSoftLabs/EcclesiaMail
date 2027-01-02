@@ -479,6 +479,53 @@ impl BlobStore {
         Ok(existed)
     }
 
+    /// Securely scrubs and deletes multiple blobs in a single ledger transaction so retention
+    /// cleanup reclaims disk space with only one atomic `blob_ledger.enc` rewrite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on filesystem or ledger persistence failure.
+    pub fn delete_batch(&self, hashes: &[BlobHash]) -> Result<EvictionStats, StoreError> {
+        if hashes.is_empty() {
+            return Ok(EvictionStats::default());
+        }
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stats = EvictionStats::default();
+        let mut seen = HashSet::with_capacity(hashes.len());
+        let mut touched_any = false;
+
+        for hash in hashes {
+            if !seen.insert(hash.as_str()) {
+                continue;
+            }
+            if let Some(entry) = guard.ledger.entries.remove(hash.as_str()) {
+                stats.blobs_evicted += 1;
+                stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(entry.size_bytes);
+                touched_any = true;
+            }
+            let keyed_path = self.keyed_blob_path(hash.as_str())?;
+            if keyed_path.exists() {
+                zero_and_remove_file(&keyed_path)?;
+                touched_any = true;
+            }
+            let legacy_path = legacy_blob_path_for(&self.root_dir, hash.as_str());
+            if legacy_path.exists() {
+                zero_and_remove_file(&legacy_path)?;
+                touched_any = true;
+            }
+        }
+
+        if touched_any || guard.dirty {
+            save_ledger(
+                &self.root_dir.join(LEDGER_FILENAME),
+                &self.keys.ledger_aead_key,
+                &guard.ledger,
+            )?;
+            guard.dirty = false;
+        }
+        Ok(stats)
+    }
+
     fn keyed_blob_path(&self, hash: &str) -> Result<PathBuf, StoreError> {
         Ok(self.keyed_blob_path_and_shard(hash)?.0)
     }

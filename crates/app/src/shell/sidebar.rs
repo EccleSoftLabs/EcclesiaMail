@@ -2091,7 +2091,11 @@ pub fn compact_navigation_rail(store: AppStore) -> impl IntoElement {
                 SharedString::from(match store.sync_status.get() {
                     SyncStatus::Synced => {
                         let when_str = store.last_synced_label.get();
-                        t!("sync.up_to_date_when", when = when_str.as_ref())
+                        if store.sync_mode.get() == ecclesiamail_core::SyncMode::Manual {
+                            t!("sync.manual_mode_when", when = when_str.as_ref())
+                        } else {
+                            t!("sync.up_to_date_when", when = when_str.as_ref())
+                        }
                     }
                     SyncStatus::Syncing => t!("sync.syncing"),
                     SyncStatus::Offline { queued } => {
@@ -2971,7 +2975,11 @@ fn live_sync_status_footer(store: AppStore) -> impl IntoElement {
             SharedString::from(match store.sync_status.get() {
                 SyncStatus::Synced => {
                     let when_str = store.last_synced_label.get();
-                    t!("sync.up_to_date_when", when = when_str.as_ref())
+                    if store.sync_mode.get() == ecclesiamail_core::SyncMode::Manual {
+                        t!("sync.manual_mode_when", when = when_str.as_ref())
+                    } else {
+                        t!("sync.up_to_date_when", when = when_str.as_ref())
+                    }
                 }
                 SyncStatus::Syncing => t!("sync.syncing"),
                 SyncStatus::Offline { queued } => {
@@ -2998,7 +3006,11 @@ fn live_sync_status_footer(store: AppStore) -> impl IntoElement {
             text(move || match store.sync_status.get() {
                 SyncStatus::Synced => {
                     let when_str = store.last_synced_label.get();
-                    t!("sync.up_to_date_when", when = when_str.as_ref())
+                    if store.sync_mode.get() == ecclesiamail_core::SyncMode::Manual {
+                        t!("sync.manual_mode_when", when = when_str.as_ref())
+                    } else {
+                        t!("sync.up_to_date_when", when = when_str.as_ref())
+                    }
                 }
                 SyncStatus::Syncing => t!("sync.syncing"),
                 SyncStatus::Offline { queued } => {

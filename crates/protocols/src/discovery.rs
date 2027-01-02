@@ -2410,6 +2410,29 @@ pub fn shared_http_client() -> ProtocolResult<reqwest::Client> {
     Ok(SHARED_HTTP_CLIENT.get().map_or(built, Clone::clone))
 }
 
+/// Returns a process-wide [`reqwest::Client`] tuned for long-lived streaming HTTP/2 and
+/// Server-Sent Events (such as RFC 8620 JMAP `EventSource` push streams): shares the same
+/// `ring` TLS provider and connection pool without a 30-second total request timeout so caller
+/// `tokio::time::timeout` deadlines control idle watch lifetime cleanly.
+///
+/// # Errors
+/// Returns [`ProtocolError::Transport`] if the TLS/HTTP client cannot be initialized.
+pub fn shared_sse_http_client() -> ProtocolResult<reqwest::Client> {
+    static SHARED_SSE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(cached) = SHARED_SSE_CLIENT.get() {
+        return Ok(cached.clone());
+    }
+    ensure_rustls_ring_provider();
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|err| ProtocolError::Transport(format!("shared sse http client init: {err}")))?;
+    let _ = SHARED_SSE_CLIENT.set(built.clone());
+    Ok(SHARED_SSE_CLIENT.get().map_or(built, Clone::clone))
+}
+
 /// Probes a candidate host/port over TLS (for implicit TLS ports) or verifies the protocol
 /// greeting banner and `STARTTLS` advertisement (for STARTTLS ports such as SMTP 587).
 pub async fn probe_mail_port(

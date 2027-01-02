@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -28,11 +28,11 @@ use ecclesiamail_core::{
     AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition,
     AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta, AutomationEngine, BlobHash,
     CanonicalMessageId, ComposedDraft, DecimalNumber, DraftAttachment, EmailAddress, FocusedTab,
-    FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LintError, MailboxId,
-    MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
-    ProviderBrand, ProviderKind, Rule, RuleAction, RuleCondition, RuleId, RuleMatchMode,
-    SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory, ThreadId, UiIconPack,
-    build_and_lint_rfc5322_with_inline,
+    FolderSortOrder, GmailCategory, InboxViewMode, InlineImagePart, LintError, LocalMailRetention,
+    MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord,
+    MutationId, ProviderBrand, ProviderKind, Rule, RuleAction, RuleCondition, RuleId,
+    RuleMatchMode, SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory,
+    SyncMode, ThreadId, UiIconPack, build_and_lint_rfc5322_with_inline,
 };
 use ecclesiamail_crypto::{
     HybridKemKeypair, HybridKemPublicKey, armor_hybrid_ciphertext, generate_message_passphrase,
@@ -1544,6 +1544,37 @@ impl VaultBackend {
         }
     }
 
+    /// Deletes a batch of pruned messages from the live search tier in one Tantivy commit when
+    /// search is loaded, optionally flushing to the encrypted on-disk search vault.
+    pub fn delete_messages_batch_if_search_loaded(&self, message_ids: &[MessageId], flush: bool) {
+        if message_ids.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.search.lock()
+            && let Some(search) = guard.as_ref()
+        {
+            let _ = search.delete_documents_live_batch(message_ids);
+            if flush {
+                let _ = search.flush_live_to_vault();
+            }
+        }
+    }
+
+    /// Returns the total encrypted local vault size on disk in bytes (blobs + SQLite database + WAL).
+    #[must_use]
+    pub fn local_vault_storage_bytes(&self) -> u64 {
+        let blob_bytes = self.blobs.total_bytes();
+        let db_bytes = std::fs::metadata(self.vault_dir.join("vault.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let wal_bytes = std::fs::metadata(self.vault_dir.join("vault.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        blob_bytes
+            .saturating_add(db_bytes)
+            .saturating_add(wal_bytes)
+    }
+
     /// Flushes pending live Tantivy documents to the encrypted vault directory if search is loaded.
     pub fn flush_search_if_loaded(&self) {
         if let Ok(guard) = self.search.lock()
@@ -2606,8 +2637,20 @@ pub struct AppStore {
     pub close_to_tray: Signal<bool>,
     /// Persisted bidirectional incremental delta cursors and remote message references.
     sync_cursors: Stored<PersistedSyncCursors>,
-    /// Guards background IMAP IDLE / JMAP push watcher tasks.
-    push_watchers_started: Stored<bool>,
+    /// Tracks accounts that already have an active background IMAP IDLE / JMAP SSE push watcher.
+    watched_push_accounts: Stored<HashSet<AccountId>>,
+    /// Guards the single lightweight 5-minute periodic fallback wakeup timer.
+    periodic_fallback_started: Stored<bool>,
+    /// Email sync schedule mode (`Auto` push + background vs `Manual` on demand).
+    pub sync_mode: Signal<SyncMode>,
+    /// Shared atomic mirror of `sync_mode == SyncMode::Auto` read by background Tokio tasks.
+    auto_sync_enabled: Stored<Arc<AtomicBool>>,
+    /// Local disk storage retention policy (`All` vs bounded days window).
+    pub local_mail_retention: Signal<LocalMailRetention>,
+    /// Custom retention period in days when `local_mail_retention == LocalMailRetention::CustomDays`.
+    pub local_mail_retention_days: Signal<u32>,
+    /// Live encrypted local vault disk footprint in bytes (blobs + SQLite database).
+    pub local_storage_bytes: Signal<u64>,
     /// Per-sync pagination window (increased via "Load older messages").
     pub sync_fetch_limit: Signal<usize>,
     /// In-message `Ctrl+F` search bar state.
@@ -2961,6 +3004,16 @@ impl AppStore {
         let initial_auto_check_updates = loaded_settings.auto_check_updates;
         let initial_update_channel = UpdateChannel::from_id(&loaded_settings.update_channel);
         let initial_skipped_update = loaded_settings.skipped_update_version.clone();
+        let initial_sync_mode = loaded_settings.sync_mode;
+        let initial_auto_sync_flag = Arc::new(AtomicBool::new(initial_sync_mode == SyncMode::Auto));
+        let initial_local_mail_retention = loaded_settings.local_mail_retention;
+        let initial_local_mail_retention_days = loaded_settings.local_mail_retention_days.clamp(
+            LocalMailRetention::MIN_CUSTOM_DAYS,
+            LocalMailRetention::MAX_CUSTOM_DAYS,
+        );
+        let initial_local_storage_bytes = backend_rc
+            .as_ref()
+            .map_or(0, |b| b.local_vault_storage_bytes());
         ecclesiamail_platform::app_icon::set_active_icon_quiet(initial_app_icon);
         let initial_window_width = loaded_settings
             .window_placement
@@ -3122,7 +3175,13 @@ impl AppStore {
             snooze_watcher_active: stored(false),
             close_to_tray: signal(initial_close_to_tray),
             sync_cursors: stored(persisted_sync_cursors),
-            push_watchers_started: stored(false),
+            watched_push_accounts: stored(HashSet::new()),
+            periodic_fallback_started: stored(false),
+            sync_mode: signal(initial_sync_mode),
+            auto_sync_enabled: stored(initial_auto_sync_flag),
+            local_mail_retention: signal(initial_local_mail_retention),
+            local_mail_retention_days: signal(initial_local_mail_retention_days),
+            local_storage_bytes: signal(initial_local_storage_bytes),
             sync_fetch_limit: signal(DEFAULT_SYNC_FETCH_LIMIT),
             find_in_message: signal(FindInMessageState::new()),
             purge_confirm_target: signal(None),
@@ -3215,14 +3274,27 @@ impl AppStore {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(default_sender_gate_queue);
 
+        let unlocked_sync_mode = settings.sync_mode;
+        let unlocked_retention = settings.local_mail_retention;
+        let unlocked_retention_days = settings.local_mail_retention_days.clamp(
+            LocalMailRetention::MIN_CUSTOM_DAYS,
+            LocalMailRetention::MAX_CUSTOM_DAYS,
+        );
+        let unlocked_storage_bytes = backend.local_vault_storage_bytes();
         self.backend.with(|slot| *slot = Some(Rc::new(backend)));
         self.settings_cache.with(|s| *s = settings);
+        self.auto_sync_enabled
+            .with(|flag| flag.store(unlocked_sync_mode == SyncMode::Auto, Ordering::Relaxed));
         batch(|| {
             self.accounts.set(accounts);
             self.pending_outbox.set(restored_outbox);
             self.rules.set(rules);
             self.calendar_events.set(calendar);
             self.sender_gate_queue.set(gate);
+            self.sync_mode.set(unlocked_sync_mode);
+            self.local_mail_retention.set(unlocked_retention);
+            self.local_mail_retention_days.set(unlocked_retention_days);
+            self.local_storage_bytes.set(unlocked_storage_bytes);
             self.vault_lock_state.set(VaultLockState::Unlocked);
         });
         self.reload_threads();
@@ -4269,6 +4341,7 @@ impl AppStore {
             .max(DEFAULT_SYNC_FETCH_LIMIT);
         let active_rules = self.rules.get_untracked();
         let sender_gate_on = self.sender_gate_enabled.get_untracked();
+        let retention_cutoff_ms = self.local_mail_retention_cutoff_ms();
         let job_count = external_jobs.len();
 
         type SyncStreamItem =
@@ -4320,6 +4393,7 @@ impl AppStore {
                                         &fetched_ing,
                                         rules_one,
                                         sender_gate_on,
+                                        retention_cutoff_ms,
                                     )
                                 })
                                 .await
@@ -4405,6 +4479,11 @@ impl AppStore {
                         }
                     }
                     store.persist_sync_cursors();
+                    if store.local_mail_retention_cutoff_ms().is_some() {
+                        let _ = store.apply_local_mail_retention(false);
+                    } else {
+                        store.refresh_local_storage_bytes();
+                    }
                     store.last_synced_label.set(SharedString::from(
                         Local::now().format("%-I:%M %p").to_string(),
                     ));
@@ -4536,11 +4615,13 @@ impl AppStore {
         });
     }
 
-    /// Expands the remote sync pagination window by +30 messages and resets folder cursors so
-    /// older remote history loads smoothly into the local encrypted vault.
+    /// Expands the remote sync pagination window and resets folder cursors so older remote
+    /// history loads smoothly into the local encrypted vault.
     pub fn load_older_messages(&self) {
+        let save_all = self.local_mail_retention.get_untracked() == LocalMailRetention::All;
+        let (step, max_limit) = if save_all { (60, 5_000) } else { (30, 600) };
         self.sync_fetch_limit
-            .update(|limit| *limit = (*limit + 30).min(600));
+            .update(|limit| *limit = (*limit + step).min(max_limit));
         self.sync_cursors.with(|cur_store| {
             cur_store.cursors.clear();
         });
@@ -4613,18 +4694,16 @@ impl AppStore {
         });
     }
 
-    /// Launches event-driven background IMAP IDLE / JMAP push watchers for connected external
-    /// accounts on desktop without idle CPU polling.
+    /// Launches event-driven background IMAP IDLE / JMAP EventSource SSE push watchers for any
+    /// newly connected external accounts on desktop without idle CPU polling or duplicate tasks.
+    ///
+    /// Does nothing when [`SyncMode::Manual`] is active; switching back to [`SyncMode::Auto`]
+    /// immediately resumes live push watchers without restarting the app.
     pub fn start_background_push_watchers(&self) {
-        if data_dir().is_none() || !self.root_owner.is_live() {
-            return;
-        }
-        let already_started = self.push_watchers_started.with(|flag| {
-            let prev = *flag;
-            *flag = true;
-            prev
-        });
-        if already_started {
+        if data_dir().is_none()
+            || !self.root_owner.is_live()
+            || self.sync_mode.get_untracked() != SyncMode::Auto
+        {
             return;
         }
         let external_jobs: Vec<(AccountRecord, AccountConnectionProfile)> = self
@@ -4636,6 +4715,7 @@ impl AppStore {
                             a.provider,
                             ProviderKind::Imap
                                 | ProviderKind::Jmap
+                                | ProviderKind::Gmail
                                 | ProviderKind::ProtonDirect
                                 | ProviderKind::AsterPack
                         )
@@ -4644,7 +4724,13 @@ impl AppStore {
                     .collect::<Vec<_>>()
             })
             .into_iter()
-            .map(|acct| {
+            .filter_map(|acct| {
+                let already = self
+                    .watched_push_accounts
+                    .with(|set| set.contains(&acct.id));
+                if already {
+                    return None;
+                }
                 let cred_opt = self.backend.with(|opt| {
                     opt.as_ref()
                         .and_then(|b| b.pool.get_account_credentials(&acct.id).ok().flatten())
@@ -4654,29 +4740,60 @@ impl AppStore {
                     acct.provider,
                     cred_opt.as_ref().map(|z| z.as_slice()),
                 );
-                (acct, profile)
+                let supports_live_push = match acct.provider {
+                    ProviderKind::Imap | ProviderKind::Jmap | ProviderKind::AsterPack => true,
+                    ProviderKind::Gmail => !profile.use_xoauth2,
+                    ProviderKind::ProtonDirect => {
+                        profile.bridge_mode == ecclesiamail_core::BridgeTransportMode::ProtonBridge
+                    }
+                    _ => false,
+                };
+                supports_live_push.then_some((acct, profile))
             })
             .collect();
-        if external_jobs.is_empty() {
+
+        let start_periodic = self
+            .accounts
+            .with_untracked(|accs| accs.iter().any(|a| a.provider != ProviderKind::LocalOnly))
+            && !self.periodic_fallback_started.with(|flag| {
+                let prev = *flag;
+                *flag = true;
+                prev
+            });
+
+        if external_jobs.is_empty() && !start_periodic {
             return;
         }
+        self.watched_push_accounts.with(|set| {
+            for (acct, _) in &external_jobs {
+                set.insert(acct.id.clone());
+            }
+        });
+        let auto_flag = self.auto_sync_enabled.with(Arc::clone);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<AccountId>>();
         let spawned = self.backend.with(|opt| {
             let rt = opt.as_ref()?.sync_supervisor.runtime()?;
             for (acct, profile) in external_jobs {
                 let tx_clone = tx.clone();
+                let auto_watch = Arc::clone(&auto_flag);
                 rt.spawn(async move {
                     loop {
+                        if !auto_watch.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
                         match watch_account_push_live(&acct, &profile, Duration::from_secs(240))
                             .await
                         {
                             Ok(true) => {
-                                if tx_clone.send(Some(acct.id.clone())).is_err() {
+                                if auto_watch.load(Ordering::Relaxed)
+                                    && tx_clone.send(Some(acct.id.clone())).is_err()
+                                {
                                     break;
                                 }
                             }
                             Ok(false) => {
-                                tokio::time::sleep(Duration::from_secs(15)).await;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
                             }
                             Err(_) => {
                                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -4685,17 +4802,23 @@ impl AppStore {
                     }
                 });
             }
-            // Lightweight 5-minute periodic fallback wakeup so REST/POP3/Bridge accounts also
-            // stay fresh even when IDLE/push is unsupported.
-            let tx_periodic = tx.clone();
-            rt.spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(300)).await;
-                    if tx_periodic.send(None).is_err() {
-                        break;
+            if start_periodic {
+                // Lightweight 5-minute periodic fallback wakeup so REST/POP3/Direct accounts also
+                // stay fresh even when IDLE/SSE push is unsupported.
+                let tx_periodic = tx.clone();
+                let auto_periodic = Arc::clone(&auto_flag);
+                rt.spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                        if !auto_periodic.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if tx_periodic.send(None).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                });
+            }
             Some(())
         });
         if spawned.is_some() {
@@ -4703,6 +4826,9 @@ impl AppStore {
             self.root_owner.run(|| {
                 spawn(async move {
                     while let Some(target) = rx.recv().await {
+                        if store.sync_mode.get_untracked() != SyncMode::Auto {
+                            continue;
+                        }
                         match target {
                             Some(acct_id) => store.sync_single_account(&acct_id),
                             None => store.check_mail(),
@@ -8332,6 +8458,162 @@ impl AppStore {
         }
     }
 
+    /// Switches email synchronization between [`SyncMode::Auto`] (launch sync, live IMAP IDLE /
+    /// JMAP EventSource push, and quiet background fallback) and [`SyncMode::Manual`] (sync only
+    /// when requested by the user), persisting immediately to `settings.toml`.
+    pub fn set_sync_mode(&self, mode: SyncMode) {
+        self.sync_mode.set(mode);
+        self.auto_sync_enabled
+            .with(|flag| flag.store(mode == SyncMode::Auto, Ordering::Relaxed));
+        self.update_and_persist_settings(|s| s.sync_mode = mode);
+        if mode == SyncMode::Auto {
+            self.start_background_push_watchers();
+            self.toasts
+                .push(t!("settings.sync_mode_auto_toast"), Duration::from_secs(3));
+        } else {
+            self.toasts.push(
+                t!("settings.sync_mode_manual_toast"),
+                Duration::from_secs(3),
+            );
+        }
+    }
+
+    /// Returns the active Unix-millisecond local mail retention cutoff, or `None` when saving all
+    /// emails on disk ([`LocalMailRetention::All`]).
+    #[must_use]
+    pub fn local_mail_retention_cutoff_ms(&self) -> Option<i64> {
+        let mode = self.local_mail_retention.get_untracked();
+        let custom_days = self.local_mail_retention_days.get_untracked();
+        mode.cutoff_timestamp_ms(custom_days, Utc::now().timestamp_millis())
+    }
+
+    /// Recomputes and updates [`Self::local_storage_bytes`] from the encrypted vault directory.
+    pub fn refresh_local_storage_bytes(&self) {
+        let bytes = self
+            .backend
+            .with(|opt| opt.as_ref().map_or(0, |b| b.local_vault_storage_bytes()));
+        self.local_storage_bytes.set(bytes);
+    }
+
+    /// Updates the local disk storage retention mode (`All` vs bounded period) and persists to
+    /// `settings.toml`. Expanding the window clears cached sync cursors so the next sync can
+    /// backfill older history from the mail server; narrowing applies local cleanup cleanly.
+    pub fn set_local_mail_retention(&self, retention: LocalMailRetention) {
+        let prev_days = self
+            .local_mail_retention
+            .get_untracked()
+            .effective_days(self.local_mail_retention_days.get_untracked());
+        let next_days = retention.effective_days(self.local_mail_retention_days.get_untracked());
+        self.local_mail_retention.set(retention);
+        self.update_and_persist_settings(|s| s.local_mail_retention = retention);
+
+        let expanded = match (prev_days, next_days) {
+            (Some(_), None) => true,
+            (Some(old), Some(new)) => new > old,
+            _ => false,
+        };
+        if expanded {
+            self.sync_cursors.with(|cur| cur.cursors.clear());
+            self.persist_sync_cursors();
+        }
+        if retention == LocalMailRetention::All {
+            self.refresh_local_storage_bytes();
+            self.toasts.push(
+                t!("settings.retention_all_saved_toast"),
+                Duration::from_secs(3),
+            );
+        } else if retention != LocalMailRetention::CustomDays {
+            let _ = self.apply_local_mail_retention(true);
+        }
+    }
+
+    /// Updates the custom local disk retention period in days (`1..=36500`) and persists to
+    /// `settings.toml` without pruning mid-keystroke.
+    pub fn set_local_mail_retention_days(&self, days: u32) {
+        let clamped = days.clamp(
+            LocalMailRetention::MIN_CUSTOM_DAYS,
+            LocalMailRetention::MAX_CUSTOM_DAYS,
+        );
+        let prev_days = self.local_mail_retention_days.get_untracked();
+        self.local_mail_retention_days.set(clamped);
+        self.update_and_persist_settings(|s| s.local_mail_retention_days = clamped);
+        if self.local_mail_retention.get_untracked() == LocalMailRetention::CustomDays
+            && clamped > prev_days
+        {
+            self.sync_cursors.with(|cur| cur.cursors.clear());
+            self.persist_sync_cursors();
+        }
+    }
+
+    /// Applies the active finite local disk retention policy right now by removing locally cached
+    /// external-account messages older than the cutoff (preserving `LocalOnly` mail, starred
+    /// messages, drafts, and outbox items) and securely scrubbing unreferenced blobs. Never
+    /// deletes messages from remote mail servers.
+    ///
+    /// Returns `(pruned_message_count, bytes_reclaimed)`.
+    pub fn apply_local_mail_retention(&self, notify_toast: bool) -> (usize, u64) {
+        let Some(cutoff_ms) = self.local_mail_retention_cutoff_ms() else {
+            self.refresh_local_storage_bytes();
+            return (0, 0);
+        };
+        let outcome = self.backend.with(|opt| {
+            let b = opt.as_ref()?;
+            let report = b.pool.prune_external_messages_older_than(cutoff_ms).ok()?;
+            let pruned_count = report.pruned_message_ids.len();
+            if pruned_count > 0 {
+                {
+                    let mut raw_cache = b.raw_messages.borrow_mut();
+                    for mid in &report.pruned_message_ids {
+                        raw_cache.remove(mid);
+                    }
+                }
+                b.delete_messages_batch_if_search_loaded(&report.pruned_message_ids, true);
+            }
+            let reclaimed = if report.unreferenced_blob_hashes.is_empty() {
+                0
+            } else {
+                b.blobs
+                    .delete_batch(&report.unreferenced_blob_hashes)
+                    .map(|s| s.bytes_reclaimed)
+                    .unwrap_or(0)
+            };
+            Some((pruned_count, reclaimed))
+        });
+
+        let (pruned_count, reclaimed) = outcome.unwrap_or((0, 0));
+        self.refresh_local_storage_bytes();
+        if pruned_count > 0 {
+            self.reload_threads();
+        }
+        if notify_toast {
+            let days = self
+                .local_mail_retention
+                .get_untracked()
+                .effective_days(self.local_mail_retention_days.get_untracked())
+                .unwrap_or(LocalMailRetention::DEFAULT_CUSTOM_DAYS);
+            if pruned_count > 0 {
+                self.toasts.push(
+                    t!(
+                        "settings.retention_pruned_toast",
+                        count = pruned_count.to_string(),
+                        size = format_byte_size(reclaimed),
+                        days = days.to_string()
+                    ),
+                    Duration::from_secs(4),
+                );
+            } else {
+                self.toasts.push(
+                    t!(
+                        "settings.retention_up_to_date_toast",
+                        days = days.to_string()
+                    ),
+                    Duration::from_secs(3),
+                );
+            }
+        }
+        (pruned_count, reclaimed)
+    }
+
     /// Updates Editorial Reader font family and persists to disk.
     pub fn set_reading_font(&self, font: ReadingFont) {
         self.reading_font.set(font);
@@ -8442,6 +8724,7 @@ impl AppStore {
             .push(t!("onboarding.account_added_toast"), Duration::from_secs(3));
         if should_initial_sync {
             self.trigger_initial_account_sync(sync_record, profile.clone());
+            self.start_background_push_watchers();
         }
     }
 
@@ -8651,6 +8934,7 @@ impl AppStore {
             .max(DEFAULT_SYNC_FETCH_LIMIT);
         let active_rules = self.rules.get_untracked();
         let sender_gate_on = self.sender_gate_enabled.get_untracked();
+        let retention_cutoff_ms = self.local_mail_retention_cutoff_ms();
         let (tx, rx) = tokio::sync::oneshot::channel::<
             Result<(SyncAccountOutcome, IngestedBatchSummary), (AccountId, String, String)>,
         >();
@@ -8692,6 +8976,7 @@ impl AppStore {
                                     &fetched_ing,
                                     active_rules,
                                     sender_gate_on,
+                                    retention_cutoff_ms,
                                 )
                             })
                             .await
@@ -8752,6 +9037,11 @@ impl AppStore {
                                 &outcome.vanished_ids,
                             );
                             store.persist_sync_cursors();
+                            if store.local_mail_retention_cutoff_ms().is_some() {
+                                let _ = store.apply_local_mail_retention(false);
+                            } else {
+                                store.refresh_local_storage_bytes();
+                            }
                             store.last_synced_label.set(SharedString::from(
                                 Local::now().format("%-I:%M %p").to_string(),
                             ));
@@ -9302,9 +9592,11 @@ impl AppStore {
                     fetched,
                     active_rules,
                     sender_gate_on,
+                    None,
                 ))
             })
             .unwrap_or_default();
+        self.refresh_local_storage_bytes();
         self.apply_ingested_batch_ui(account_id, summary, true)
     }
 
@@ -13211,6 +13503,7 @@ fn prepare_and_ingest_remote_batch(
     fetched: &[FetchedRemoteMessage],
     active_rules: Vec<Rule>,
     sender_gate_on: bool,
+    retention_cutoff_ms: Option<i64>,
 ) -> IngestedBatchSummary {
     if fetched.is_empty() {
         return IngestedBatchSummary::default();
@@ -13243,11 +13536,35 @@ fn prepare_and_ingest_remote_batch(
     let mut sender_decision_cache: HashMap<String, SenderDecision> = HashMap::new();
     let now_ms = Utc::now().timestamp_millis();
 
+    let att_retention = if retention_cutoff_ms.is_none() {
+        BlobRetention::Pinned
+    } else {
+        BlobRetention::Cacheable
+    };
+
     for item in fetched {
         let raw = &item.raw_rfc5322;
         let Ok(mime) = parse_rfc5322(raw) else {
             continue;
         };
+        let parsed_date_ms = mime
+            .date_rfc3339
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(now_ms);
+
+        // Enforce local disk retention window before encrypting or storing any blobs on disk,
+        // while always keeping starred messages, drafts, and outbox items.
+        if let Some(cutoff_ms) = retention_cutoff_ms
+            && parsed_date_ms < cutoff_ms
+            && !item.flags.contains(MessageFlags::FLAGGED)
+            && !item.flags.contains(MessageFlags::DRAFT)
+            && !matches!(item.mailbox_role, MailboxRole::Drafts | MailboxRole::Outbox)
+        {
+            continue;
+        }
+
         let blob_hash = blobs.put_deferred(raw, BlobRetention::Pinned).ok();
 
         // Reuse the SHA-256 hex digest computed by `BlobStore::put_deferred` instead of hashing
@@ -13286,13 +13603,6 @@ fn prepare_and_ingest_remote_batch(
         let stable_hash = hex::encode(&Sha256::digest(scoped_identity.as_bytes())[..16]);
         let mid = MessageId::new(format!("msg-{stable_hash}"));
 
-        let parsed_date_ms = mime
-            .date_rfc3339
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(now_ms);
-
         let from_addr = mime
             .from
             .first()
@@ -13329,7 +13639,7 @@ fn prepare_and_ingest_remote_batch(
             .iter()
             .enumerate()
             .map(|(idx, att)| {
-                let att_hash = blobs.put_deferred(&att.data, BlobRetention::Cacheable).ok();
+                let att_hash = blobs.put_deferred(&att.data, att_retention).ok();
                 AttachmentMeta {
                     id: AttachmentId::new(format!("att-{stable_hash}-{idx}")),
                     message_id: mid.clone(),
@@ -14584,6 +14894,7 @@ mod tests {
             &fetched,
             Vec::new(),
             false,
+            None,
         );
         assert_eq!(summary.imported, 1);
         assert_eq!(summary.search_docs.len(), 1);
@@ -14594,6 +14905,122 @@ mod tests {
                 .get(&MailboxRole::Inbox)
                 .is_some_and(|set| set.contains(&501)),
             "ingested remote UID 501 must be returned by collect_known_remote_uids"
+        );
+    }
+
+    #[test]
+    fn prepare_and_ingest_remote_batch_enforces_retention_cutoff_and_keeps_starred() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_key = ecclesiamail_crypto::SecretKeyBytes::generate();
+        let blob_key = ecclesiamail_crypto::SecretKeyBytes::generate();
+        let pool = VaultPool::open(&dir.path().join("vault.db"), &db_key).expect("vault pool");
+        let blobs = BlobStore::open(&dir.path().join("blobs"), &blob_key, 32 * 1024 * 1024)
+            .expect("blob store");
+        let acc_id = AccountId::new("acc-retention");
+        pool.upsert_account(
+            &AccountRecord {
+                id: acc_id.clone(),
+                display_name: "Retention Test".to_owned(),
+                email: "ret@example.org".to_owned(),
+                provider: ProviderKind::Imap,
+                is_default: true,
+                created_at_ms: 1_760_000_000_000,
+            },
+            None,
+        )
+        .expect("upsert account");
+        let inbox_id = MailboxId::new("mb-ret-inbox");
+        pool.upsert_mailbox(&MailboxRecord {
+            id: inbox_id.clone(),
+            account_id: acc_id.clone(),
+            name: "Inbox".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            highest_mod_seq: None,
+            unread_count: 0,
+            total_count: 0,
+        })
+        .expect("upsert inbox");
+        let mut mailbox_ids = HashMap::new();
+        mailbox_ids.insert(MailboxRole::Inbox, inbox_id);
+
+        let cutoff_ms = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("cutoff")
+            .timestamp_millis();
+
+        let old_unstarred = FetchedRemoteMessage {
+            remote_id: "10".to_owned(),
+            remote_mailbox_id: "INBOX".to_owned(),
+            remote_uid: Some(10),
+            mailbox_role: MailboxRole::Inbox,
+            custom_folder_name: None,
+            canonical_msg_id: "old-unstarred@example.org".to_owned(),
+            flags: MessageFlags::empty(),
+            raw_rfc5322: b"From: Old <old@example.org>\r\nTo: ret@example.org\r\nSubject: Old Unstarred\r\nMessage-ID: <old-unstarred@example.org>\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nOld body.\r\n".to_vec(),
+        };
+        let old_starred = FetchedRemoteMessage {
+            remote_id: "11".to_owned(),
+            remote_mailbox_id: "INBOX".to_owned(),
+            remote_uid: Some(11),
+            mailbox_role: MailboxRole::Inbox,
+            custom_folder_name: None,
+            canonical_msg_id: "old-starred@example.org".to_owned(),
+            flags: MessageFlags::FLAGGED,
+            raw_rfc5322: b"From: Star <star@example.org>\r\nTo: ret@example.org\r\nSubject: Old Starred\r\nMessage-ID: <old-starred@example.org>\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nImportant old body.\r\n".to_vec(),
+        };
+        let recent_msg = FetchedRemoteMessage {
+            remote_id: "12".to_owned(),
+            remote_mailbox_id: "INBOX".to_owned(),
+            remote_uid: Some(12),
+            mailbox_role: MailboxRole::Inbox,
+            custom_folder_name: None,
+            canonical_msg_id: "recent-msg@example.org".to_owned(),
+            flags: MessageFlags::empty(),
+            raw_rfc5322: b"From: New <new@example.org>\r\nTo: ret@example.org\r\nSubject: Recent Mail\r\nMessage-ID: <recent-msg@example.org>\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\r\nRecent body.\r\n".to_vec(),
+        };
+
+        let summary = prepare_and_ingest_remote_batch(
+            &pool,
+            &blobs,
+            &acc_id,
+            &mailbox_ids,
+            &acc_id,
+            &[old_unstarred, old_starred, recent_msg],
+            Vec::new(),
+            false,
+            Some(cutoff_ms),
+        );
+        assert_eq!(summary.imported, 2);
+        let known = collect_known_remote_uids(&pool, &acc_id);
+        let inbox_uids = known.get(&MailboxRole::Inbox).expect("inbox uids");
+        assert!(
+            !inbox_uids.contains(&10),
+            "old unstarred message must be skipped before disk write"
+        );
+        assert!(
+            inbox_uids.contains(&11),
+            "old starred message must be preserved"
+        );
+        assert!(inbox_uids.contains(&12), "recent message must be stored");
+
+        // Verify cutoff helper math across all retention variants.
+        let now_ms = 1_750_000_000_000i64;
+        assert_eq!(
+            LocalMailRetention::All.cutoff_timestamp_ms(90, now_ms),
+            None
+        );
+        assert_eq!(
+            LocalMailRetention::Days30.cutoff_timestamp_ms(90, now_ms),
+            Some(now_ms - 30 * 86_400_000)
+        );
+        assert_eq!(
+            LocalMailRetention::CustomDays.cutoff_timestamp_ms(0, now_ms),
+            Some(now_ms - 86_400_000)
+        );
+        assert_eq!(
+            LocalMailRetention::CustomDays.cutoff_timestamp_ms(45, now_ms),
+            Some(now_ms - 45 * 86_400_000)
         );
     }
 }

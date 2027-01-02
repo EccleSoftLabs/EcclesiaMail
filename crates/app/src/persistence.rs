@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ecclesiamail_ai::AiPrivacyMode;
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AdvancedThemeOverrides,
-    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, SidebarAlias, SidebarColor,
-    SidebarLabel, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
-    UiStyle,
+    AppIconStyle, FolderSortOrder, GmailCategory, InboxViewMode, LocalMailRetention, SidebarAlias,
+    SidebarColor, SidebarLabel, SyncMode, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent,
+    UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_crypto::enclave::{
     VaultRecoveryKey, generate_recovery_key, unwrap_master_key_with_recovery,
@@ -217,6 +217,12 @@ pub struct AppSettings {
     pub update_channel: String,
     /// Optional semver release tag explicitly skipped by the user.
     pub skipped_update_version: String,
+    /// Email synchronization mode (`Auto` push + background by default, or `Manual` on demand).
+    pub sync_mode: SyncMode,
+    /// Local disk retention policy for synchronized external-account mail (`All` by default).
+    pub local_mail_retention: LocalMailRetention,
+    /// Custom retention period in days when `local_mail_retention == LocalMailRetention::CustomDays`.
+    pub local_mail_retention_days: u32,
 }
 
 impl Default for AppSettings {
@@ -317,6 +323,9 @@ impl Default for AppSettings {
             auto_check_updates: true,
             update_channel: "stable".to_owned(),
             skipped_update_version: String::new(),
+            sync_mode: SyncMode::Auto,
+            local_mail_retention: LocalMailRetention::All,
+            local_mail_retention_days: LocalMailRetention::DEFAULT_CUSTOM_DAYS,
         }
     }
 }
@@ -949,6 +958,9 @@ mod tests {
             auto_check_updates: false,
             update_channel: "beta".to_owned(),
             skipped_update_version: "0.2.0".to_owned(),
+            sync_mode: SyncMode::Manual,
+            local_mail_retention: LocalMailRetention::CustomDays,
+            local_mail_retention_days: 45,
             ..Default::default()
         };
         settings
@@ -1024,6 +1036,9 @@ mod tests {
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.update_channel, "beta");
         assert_eq!(loaded.skipped_update_version, "0.2.0");
+        assert_eq!(loaded.sync_mode, SyncMode::Manual);
+        assert_eq!(loaded.local_mail_retention, LocalMailRetention::CustomDays);
+        assert_eq!(loaded.local_mail_retention_days, 45);
         assert_eq!(
             loaded.custom_shortcuts.get("archive").map(String::as_str),
             Some("shift+e")

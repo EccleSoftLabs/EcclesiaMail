@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ecclesiamail_core::{
     AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition, AppIconStyle,
-    DecimalNumber, InboxViewMode, ProviderBrand, UiControlHeight, UiDensity, UiIconPack,
-    UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    DecimalNumber, InboxViewMode, LocalMailRetention, ProviderBrand, SyncMode, UiControlHeight,
+    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
 };
 use ecclesiamail_packs::verify::{PACKS_VERIFYING_KEY, PackVerifier};
 use ecclesiamail_renderer::ImageFetchPolicy;
@@ -34,7 +34,7 @@ use crate::composer::signature_builder::html_signature_builder_card;
 use crate::dav_sync::{DavAccountConfig, DavAuth, DavProviderPreset};
 use crate::i18n::{AppLanguage, current_direction};
 use crate::state::{
-    AppStore, ListDensity, ReadingPaneLayout, SidebarMode, ThreadStyle, toggle_contrast,
+    AppStore, ListDensity, ReadingPaneLayout, SidebarMode, SyncStatus, ThreadStyle, toggle_contrast,
 };
 use crate::theme::{
     Contrast, FAMILIES, LookConfig, ReadingFont, ThemeChoice, export_theme_json, find_family,
@@ -109,7 +109,7 @@ impl SettingsTab {
                 "advanced theme json tokens spacing sidebar width gap padding row card dialog menu button tabs border shadow elevation ring stroke motion duration scale tooltip delay toast placement conventions"
             }
             Self::Accounts => {
-                "account email imap jmap gmail proton alias oauth signature caldav carddav"
+                "account email imap jmap gmail proton alias oauth signature caldav carddav sync auto manual disk storage retention period days offline local"
             }
             Self::Notifications => {
                 "notification notifications alert alerts bell mute unmute desktop quiet hours schedule vip tray sound cues"
@@ -1372,6 +1372,14 @@ fn accounts_tab(store: AppStore) -> View {
         .iter()
         .map(|p| SelectItem::new(p.id(), t!(p.label_key())))
         .collect();
+    let sync_mode_items: Vec<SelectItem> = SyncMode::ALL
+        .iter()
+        .map(|m| SelectItem::new(m.id(), t!(m.label_key())))
+        .collect();
+    let retention_items: Vec<SelectItem> = LocalMailRetention::ALL
+        .iter()
+        .map(|r| SelectItem::new(r.id(), t!(r.label_key())))
+        .collect();
 
     view()
         .gap(px(10.0))
@@ -1670,6 +1678,185 @@ fn accounts_tab(store: AppStore) -> View {
                     Some(UiIcon::Plus),
                     move || store.open_onboarding(),
                 )),
+        )
+        .child(
+            ui_card()
+                .test_id("sync-storage-settings-card")
+                .gap_2p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .gap_0p5()
+                                .child(
+                                    text(move || t!("settings.sync_storage_title"))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(
+                                    text(move || t!("settings.sync_storage_desc"))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            ui_button(
+                                move || {
+                                    SharedString::from(
+                                        if matches!(store.sync_status.get(), SyncStatus::Syncing) {
+                                            t!("sync.syncing")
+                                        } else {
+                                            t!("settings.sync_now_btn")
+                                        },
+                                    )
+                                },
+                                ButtonVariant::Secondary,
+                                ControlSize::Md,
+                                Some(UiIcon::Refresh),
+                                move || store.check_mail(),
+                            )
+                            .disabled(move || matches!(store.sync_status.get(), SyncStatus::Syncing))
+                            .test_id("settings-sync-now-btn"),
+                        ),
+                )
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.sync_mode_title")),
+                    move || SharedString::from(t!("settings.sync_mode_desc")),
+                    ui_select(
+                        sync_mode_items,
+                        move || Some(SharedString::from(store.sync_mode.get().id())),
+                        move || SharedString::from(t!(store.sync_mode.get().label_key())),
+                        move || Some(SharedString::from(t!("settings.sync_mode_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_sync_mode(SyncMode::from_id(id.as_ref()));
+                            }
+                        },
+                    )
+                    .min_w(px(210.0))
+                    .test_id("settings-sync-mode-select"),
+                ))
+                .child(ui_separator())
+                .child(setting_row(
+                    move || SharedString::from(t!("settings.retention_title")),
+                    move || SharedString::from(t!("settings.retention_desc")),
+                    ui_select(
+                        retention_items,
+                        move || Some(SharedString::from(store.local_mail_retention.get().id())),
+                        move || {
+                            SharedString::from(t!(store.local_mail_retention.get().label_key()))
+                        },
+                        move || Some(SharedString::from(t!("settings.retention_title"))),
+                        move |next: &Option<SharedString>| {
+                            if let Some(id) = next {
+                                store.set_local_mail_retention(LocalMailRetention::from_id(
+                                    id.as_ref(),
+                                ));
+                            }
+                        },
+                    )
+                    .min_w(px(210.0))
+                    .test_id("settings-retention-mode-select"),
+                ))
+                .child(when(
+                    move || store.local_mail_retention.get() == LocalMailRetention::CustomDays,
+                    move || {
+                        view()
+                            .gap_2p5()
+                            .child(ui_separator())
+                            .child(setting_row(
+                                move || {
+                                    SharedString::from(t!("settings.retention_custom_days_title"))
+                                },
+                                move || {
+                                    SharedString::from(t!("settings.retention_custom_days_desc"))
+                                },
+                                ui_number_input(
+                                    move || Some(f64::from(store.local_mail_retention_days.get())),
+                                    f64::from(LocalMailRetention::MIN_CUSTOM_DAYS),
+                                    f64::from(LocalMailRetention::MAX_CUSTOM_DAYS),
+                                    1.0,
+                                    Some("days"),
+                                    None,
+                                    ControlSize::Md,
+                                    move || {
+                                        Some(SharedString::from(t!(
+                                            "settings.retention_custom_days_title"
+                                        )))
+                                    },
+                                    move |val| {
+                                        let rounded = val.round().clamp(
+                                            f64::from(LocalMailRetention::MIN_CUSTOM_DAYS),
+                                            f64::from(LocalMailRetention::MAX_CUSTOM_DAYS),
+                                        ) as u32;
+                                        store.set_local_mail_retention_days(rounded);
+                                    },
+                                )
+                                .w(px(164.0))
+                                .test_id("settings-retention-days-input"),
+                            ))
+                    },
+                ))
+                .child(ui_separator())
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .gap_0p5()
+                                .child(
+                                    text(move || {
+                                        t!(
+                                            "settings.retention_disk_usage",
+                                            size = format_byte_size(store.local_storage_bytes.get())
+                                        )
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().card_foreground),
+                                )
+                                .child(when(
+                                    move || {
+                                        store.local_mail_retention.get() != LocalMailRetention::All
+                                    },
+                                    move || {
+                                        text(move || t!("settings.retention_server_safe_note"))
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground)
+                                    },
+                                )),
+                        )
+                        .child(when(
+                            move || store.local_mail_retention.get() != LocalMailRetention::All,
+                            move || {
+                                ui_button(
+                                    move || SharedString::from(t!("settings.retention_apply_btn")),
+                                    ButtonVariant::Outline,
+                                    ControlSize::Md,
+                                    Some(UiIcon::Trash),
+                                    move || {
+                                        let _ = store.apply_local_mail_retention(true);
+                                    },
+                                )
+                                .test_id("settings-retention-clean-btn")
+                            },
+                        )),
+                ),
         )
         .child(html_signature_builder_card(store))
         .child(

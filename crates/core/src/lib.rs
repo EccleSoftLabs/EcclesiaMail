@@ -47,11 +47,12 @@ pub use models::{
     AccountId, AccountRecord, AccountsBadgeFormat, AccountsHoverCardStyle, AccountsSidebarPosition,
     AdvancedThemeOverrides, AppIconStyle, AttachmentId, AttachmentMeta, BlobHash,
     BridgeTransportMode, CanonicalMessageId, ContactId, DecimalNumber, EmailAddress, EventId,
-    FocusedTab, FolderSortOrder, GmailCategory, ICON_VARIANT_COUNT, InboxViewMode, MailboxId,
-    MailboxLink, MailboxRecord, MailboxRole, MessageFlags, MessageId, MessageRecord, MutationId,
-    ParseEnumError, ProviderBrand, ProviderKind, RuleId, SenderDecision, SidebarAlias,
-    SidebarColor, SidebarLabel, StreamCategory, ThreadId, ThreadSummary, UiControlHeight,
-    UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius, UiStyle,
+    FocusedTab, FolderSortOrder, GmailCategory, ICON_VARIANT_COUNT, InboxViewMode,
+    LocalMailRetention, MailboxId, MailboxLink, MailboxRecord, MailboxRole, MessageFlags,
+    MessageId, MessageRecord, MutationId, ParseEnumError, ProviderBrand, ProviderKind, RuleId,
+    SenderDecision, SidebarAlias, SidebarColor, SidebarLabel, StreamCategory, SyncMode, ThreadId,
+    ThreadSummary, UiControlHeight, UiDensity, UiIconPack, UiMenuAccent, UiMenuStyle, UiRadius,
+    UiStyle,
 };
 pub use rules::{
     AutomationEngine, MAX_RULES_PER_EVALUATION, Rule, RuleAction, RuleCondition, RuleEvalOutcome,

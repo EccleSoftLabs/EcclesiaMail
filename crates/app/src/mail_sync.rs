@@ -2476,6 +2476,10 @@ pub async fn watch_account_push_live(
             let adapter = build_imap_adapter(&effective_profile)?;
             Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
         }
+        ProviderKind::Gmail if !effective_profile.use_xoauth2 => {
+            let adapter = build_imap_adapter(&effective_profile)?;
+            Ok(watch_provider_push(&adapter, "INBOX", watch_timeout).await)
+        }
         ProviderKind::Jmap => {
             if is_fastmail_app_password_profile(&effective_profile) {
                 let imap_profile = fastmail_imap_fallback_profile(&effective_profile);

@@ -1803,6 +1803,157 @@ impl AccountsSidebarPosition {
     }
 }
 
+/// Email synchronization schedule mode controlling automatic background sync vs manual sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Automatically sync on launch, listen for instant push (IMAP IDLE / JMAP EventSource),
+    /// and run quiet periodic background fallback checks (default).
+    #[default]
+    Auto,
+    /// Only sync when the user explicitly triggers Check mail, Sync this account, or Load older messages.
+    Manual,
+}
+
+impl SyncMode {
+    /// All selectable sync modes in Settings display order.
+    pub const ALL: [Self; 2] = [Self::Auto, Self::Manual];
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Parses a persisted sync mode identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "manual" => Self::Manual,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Auto => "settings.sync_mode_auto",
+            Self::Manual => "settings.sync_mode_manual",
+        }
+    }
+}
+
+/// Local disk storage retention window for synchronized external-account mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMailRetention {
+    /// Save all synchronized emails on disk with no age cutoff (default).
+    #[default]
+    All,
+    /// Keep emails from the last 30 days on disk.
+    Days30,
+    /// Keep emails from the last 90 days (3 months) on disk.
+    Days90,
+    /// Keep emails from the last 180 days (6 months) on disk.
+    Days180,
+    /// Keep emails from the last 365 days (1 year) on disk.
+    Days365,
+    /// Keep emails from a custom user-defined number of days on disk.
+    CustomDays,
+}
+
+impl LocalMailRetention {
+    /// All selectable local disk retention modes in Settings display order.
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Days30,
+        Self::Days90,
+        Self::Days180,
+        Self::Days365,
+        Self::CustomDays,
+    ];
+
+    /// Minimum allowed custom retention window in days.
+    pub const MIN_CUSTOM_DAYS: u32 = 1;
+    /// Maximum allowed custom retention window in days (100 years).
+    pub const MAX_CUSTOM_DAYS: u32 = 36_500;
+    /// Default custom retention window in days when switching to [`Self::CustomDays`].
+    pub const DEFAULT_CUSTOM_DAYS: u32 = 90;
+
+    /// Stable identifier used in settings and select controls.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Days30 => "days_30",
+            Self::Days90 => "days_90",
+            Self::Days180 => "days_180",
+            Self::Days365 => "days_365",
+            Self::CustomDays => "custom_days",
+        }
+    }
+
+    /// Parses a persisted local retention mode identifier.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "days_30" => Self::Days30,
+            "days_90" => Self::Days90,
+            "days_180" => Self::Days180,
+            "days_365" => Self::Days365,
+            "custom_days" => Self::CustomDays,
+            _ => Self::All,
+        }
+    }
+
+    /// Localization key for Settings labels.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "settings.retention_all",
+            Self::Days30 => "settings.retention_30d",
+            Self::Days90 => "settings.retention_90d",
+            Self::Days180 => "settings.retention_180d",
+            Self::Days365 => "settings.retention_365d",
+            Self::CustomDays => "settings.retention_custom",
+        }
+    }
+
+    /// Returns the active retention window in days, or `None` when saving all emails on disk.
+    #[must_use]
+    pub const fn effective_days(self, custom_days: u32) -> Option<u32> {
+        match self {
+            Self::All => None,
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Days180 => Some(180),
+            Self::Days365 => Some(365),
+            Self::CustomDays => Some(if custom_days < Self::MIN_CUSTOM_DAYS {
+                Self::MIN_CUSTOM_DAYS
+            } else if custom_days > Self::MAX_CUSTOM_DAYS {
+                Self::MAX_CUSTOM_DAYS
+            } else {
+                custom_days
+            }),
+        }
+    }
+
+    /// Computes the inclusive Unix-millisecond cutoff timestamp for `now_ms`, or `None` when
+    /// saving all emails on disk.
+    #[must_use]
+    pub const fn cutoff_timestamp_ms(self, custom_days: u32, now_ms: i64) -> Option<i64> {
+        const MS_PER_DAY: i64 = 86_400_000;
+        match self.effective_days(custom_days) {
+            Some(days) => Some(now_ms.saturating_sub((days as i64).saturating_mul(MS_PER_DAY))),
+            None => None,
+        }
+    }
+}
+
 /// Power-user overrides for `nsh-ui` `theme.json` tokens and main navigation sidebar geometry.
 ///
 /// Every `Option<T>` field defaults to `None`, inheriting the active [`UiStyle`] and color theme

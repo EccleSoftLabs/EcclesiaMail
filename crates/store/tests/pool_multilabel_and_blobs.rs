@@ -1487,3 +1487,273 @@ fn fast_mailbox_queries_batch_summaries_mark_thread_read_and_batched_messages() 
         .ok();
     assert_eq!(idx_exists.as_deref(), Some("idx_threads_unread"));
 }
+
+#[test]
+fn prune_external_messages_older_than_preserves_local_starred_drafts_and_reclaims_unreferenced_blobs()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_key = SecretKeyBytes::generate();
+    let blob_key = SecretKeyBytes::generate();
+    let pool = VaultPool::open(dir.path().join("vault.db"), &db_key).expect("open vault");
+    let blobs =
+        BlobStore::open(dir.path().join("blobs"), &blob_key, 64 * 1024 * 1024).expect("open blobs");
+
+    let mut local_acct = sample_account("acct-local");
+    local_acct.provider = ProviderKind::LocalOnly;
+    pool.upsert_account(&local_acct, None)
+        .expect("upsert local account");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-local-inbox",
+        "acct-local",
+        "Inbox",
+        MailboxRole::Inbox,
+    ))
+    .expect("local inbox");
+
+    pool.upsert_account(&sample_account("acct-ext"), None)
+        .expect("upsert external account");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-ext-inbox",
+        "acct-ext",
+        "INBOX",
+        MailboxRole::Inbox,
+    ))
+    .expect("ext inbox");
+    pool.upsert_mailbox(&sample_mailbox(
+        "mb-ext-drafts",
+        "acct-ext",
+        "Drafts",
+        MailboxRole::Drafts,
+    ))
+    .expect("ext drafts");
+
+    let cutoff_ms = 1_750_000_000_000i64;
+    let old_ms = cutoff_ms - (45 * 86_400_000);
+    let recent_ms = cutoff_ms + (5 * 86_400_000);
+
+    let old_unique_raw = blobs
+        .put(b"raw old external email payload", BlobRetention::Pinned)
+        .expect("put old raw");
+    let old_unique_att = blobs
+        .put(b"old unique pdf attachment bytes", BlobRetention::Pinned)
+        .expect("put old att");
+    let shared_blob = blobs
+        .put(
+            b"shared payload referenced by new mail",
+            BlobRetention::Pinned,
+        )
+        .expect("put shared blob");
+
+    // 1. Old unstarred external message -> SHOULD BE PRUNED (along with its thread & unique blobs).
+    let mut old_prune = sample_message(
+        "msg-old-prune",
+        "acct-ext",
+        "thr-old-prune",
+        "old-prune@example.org",
+        "Old Newsletter",
+        "Should be pruned locally",
+        old_ms,
+    );
+    old_prune.raw_blob_hash = Some(old_unique_raw.clone());
+    old_prune.attachments.push(AttachmentMeta {
+        id: AttachmentId::new("att-old-unique"),
+        message_id: old_prune.id.clone(),
+        filename: "old.pdf".to_owned(),
+        content_type: "application/pdf".to_owned(),
+        content_id: None,
+        size_bytes: 31,
+        is_inline: false,
+        blob_hash: Some(old_unique_att.clone()),
+    });
+    pool.upsert_message_with_labels(
+        &old_prune,
+        &[MailboxLink {
+            message_id: old_prune.id.clone(),
+            mailbox_id: MailboxId::new("mb-ext-inbox"),
+            remote_uid: Some(10),
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert old_prune");
+
+    // 2. Mixed thread: 1 old message referencing shared_blob + 1 recent message referencing shared_blob.
+    let mut old_mixed = sample_message(
+        "msg-mixed-old",
+        "acct-ext",
+        "thr-mixed",
+        "mixed-old@example.org",
+        "Project Thread",
+        "Older reply",
+        old_ms,
+    );
+    old_mixed.raw_blob_hash = Some(shared_blob.clone());
+    pool.upsert_message_with_labels(
+        &old_mixed,
+        &[MailboxLink {
+            message_id: old_mixed.id.clone(),
+            mailbox_id: MailboxId::new("mb-ext-inbox"),
+            remote_uid: Some(11),
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert old_mixed");
+
+    let mut recent_mixed = sample_message(
+        "msg-mixed-new",
+        "acct-ext",
+        "thr-mixed",
+        "mixed-new@example.org",
+        "Project Thread",
+        "Recent reply",
+        recent_ms,
+    );
+    recent_mixed.raw_blob_hash = Some(shared_blob.clone());
+    pool.upsert_message_with_labels(
+        &recent_mixed,
+        &[MailboxLink {
+            message_id: recent_mixed.id.clone(),
+            mailbox_id: MailboxId::new("mb-ext-inbox"),
+            remote_uid: Some(12),
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert recent_mixed");
+
+    // 3. Old STARRED external message -> MUST BE PRESERVED.
+    let mut old_starred = sample_message(
+        "msg-old-starred",
+        "acct-ext",
+        "thr-starred",
+        "starred@example.org",
+        "Important Contract",
+        "Keep starred locally",
+        old_ms,
+    );
+    old_starred.flags = MessageFlags::FLAGGED;
+    pool.upsert_message_with_labels(
+        &old_starred,
+        &[MailboxLink {
+            message_id: old_starred.id.clone(),
+            mailbox_id: MailboxId::new("mb-ext-inbox"),
+            remote_uid: Some(13),
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert starred");
+
+    // 4. Old DRAFT external message -> MUST BE PRESERVED.
+    let old_draft = sample_message(
+        "msg-old-draft",
+        "acct-ext",
+        "thr-draft",
+        "draft@example.org",
+        "Unsent Draft",
+        "Keep draft locally",
+        old_ms,
+    );
+    pool.upsert_message_with_labels(
+        &old_draft,
+        &[MailboxLink {
+            message_id: old_draft.id.clone(),
+            mailbox_id: MailboxId::new("mb-ext-drafts"),
+            remote_uid: Some(14),
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert draft");
+
+    // 5. Old LocalOnly message -> MUST BE PRESERVED.
+    let old_local = sample_message(
+        "msg-old-local",
+        "acct-local",
+        "thr-local",
+        "local@ecclesiamail.local",
+        "Sovereign Local Note",
+        "Never prune LocalOnly",
+        old_ms,
+    );
+    pool.upsert_message_with_labels(
+        &old_local,
+        &[MailboxLink {
+            message_id: old_local.id.clone(),
+            mailbox_id: MailboxId::new("mb-local-inbox"),
+            remote_uid: None,
+            mod_seq: None,
+        }],
+    )
+    .expect("upsert local");
+
+    let report = pool
+        .prune_external_messages_older_than(cutoff_ms)
+        .expect("prune old mail");
+    assert_eq!(report.pruned_message_ids.len(), 2);
+    assert!(
+        report
+            .pruned_message_ids
+            .contains(&MessageId::new("msg-old-prune"))
+    );
+    assert!(
+        report
+            .pruned_message_ids
+            .contains(&MessageId::new("msg-mixed-old"))
+    );
+    assert_eq!(report.pruned_thread_count, 1);
+    assert!(report.unreferenced_blob_hashes.contains(&old_unique_raw));
+    assert!(report.unreferenced_blob_hashes.contains(&old_unique_att));
+    assert!(
+        !report.unreferenced_blob_hashes.contains(&shared_blob),
+        "shared blob still referenced by recent message must NOT be scheduled for deletion"
+    );
+
+    let stats = blobs
+        .delete_batch(&report.unreferenced_blob_hashes)
+        .expect("scrub unreferenced blobs");
+    assert_eq!(stats.blobs_evicted, 2);
+    assert!(stats.bytes_reclaimed > 0);
+    assert!(!blobs.contains(&old_unique_raw));
+    assert!(!blobs.contains(&old_unique_att));
+    assert!(blobs.contains(&shared_blob));
+
+    // Verify preserved messages and recomputed mixed thread summary.
+    assert!(
+        pool.get_message(&MessageId::new("msg-old-prune"))
+            .expect("get msg-old-prune")
+            .is_none()
+    );
+    assert!(
+        pool.get_message(&MessageId::new("msg-mixed-old"))
+            .expect("get msg-mixed-old")
+            .is_none()
+    );
+    assert!(
+        pool.get_message(&MessageId::new("msg-mixed-new"))
+            .expect("get msg-mixed-new")
+            .is_some()
+    );
+    assert!(
+        pool.get_message(&MessageId::new("msg-old-starred"))
+            .expect("get msg-old-starred")
+            .is_some()
+    );
+    assert!(
+        pool.get_message(&MessageId::new("msg-old-draft"))
+            .expect("get msg-old-draft")
+            .is_some()
+    );
+    assert!(
+        pool.get_message(&MessageId::new("msg-old-local"))
+            .expect("get msg-old-local")
+            .is_some()
+    );
+
+    let mixed_summary = pool
+        .get_thread_summaries_by_ids(&[ThreadId::new("thr-mixed")])
+        .expect("mixed summary");
+    assert_eq!(mixed_summary.len(), 1);
+    assert_eq!(mixed_summary[0].message_count, 1);
+    assert!(
+        pool.get_thread_summaries_by_ids(&[ThreadId::new("thr-old-prune")])
+            .expect("pruned thread summary")
+            .is_empty()
+    );
+}

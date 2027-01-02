@@ -39,8 +39,8 @@ pub mod vault_dir;
 pub use blobs::{BlobRetention, BlobStore, EphemeralFileGuard, EvictionStats};
 pub use pool::{
     CalendarEventRecord, ContactRecord, DEFAULT_TOMBSTONE_TTL_MS, DraftRecord,
-    INGESTION_CHUNK_MAX_MS, INGESTION_CHUNK_MAX_ROWS, IngestStats, QueuedMutation, SnippetRecord,
-    TeamNoteRecord, ThreadListQuery, TombstoneKind, VaultPool,
+    INGESTION_CHUNK_MAX_MS, INGESTION_CHUNK_MAX_ROWS, IngestStats, LocalRetentionPruneReport,
+    QueuedMutation, SnippetRecord, TeamNoteRecord, ThreadListQuery, TombstoneKind, VaultPool,
 };
 pub use schema::{
     MigrationReport, SCHEMA_VERSION, StoreError, apply_connection_pragmas, initialize_vault_schema,

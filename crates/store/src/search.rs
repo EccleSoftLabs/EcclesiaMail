@@ -416,6 +416,39 @@ impl DualTierSearch {
         Ok(())
     }
 
+    /// Marks a batch of `message_ids` deleted in the live tier using a single Tantivy writer
+    /// transaction and schedules their vault-tier removal on flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if committing the batched live deletions fails.
+    pub fn delete_documents_live_batch(&self, message_ids: &[MessageId]) -> Result<(), StoreError> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut live = self
+            .live_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        {
+            let mut writer: IndexWriter<TantivyDocument> = self
+                .live_index
+                .writer_with_num_threads(1, LIVE_WRITER_HEAP_BYTES)?;
+            for message_id in message_ids {
+                live.pending_docs.remove(message_id);
+                live.deleted_ids.insert(message_id.clone());
+                let term = Term::from_field_text(self.fields.message_id, message_id.as_str());
+                writer.delete_term(term);
+            }
+            writer.commit()?;
+        }
+        live.last_write_at = Some(Instant::now());
+        drop(live);
+
+        self.live_reader.reload()?;
+        Ok(())
+    }
+
     /// Returns `true` if pending live changes have waited at least the configured debounce interval.
     ///
     /// # Panics

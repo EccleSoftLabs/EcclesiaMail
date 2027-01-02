@@ -52,6 +52,17 @@ pub struct IngestStats {
     pub preemption_yields: usize,
 }
 
+/// Summary returned by [`VaultPool::prune_external_messages_older_than`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalRetentionPruneReport {
+    /// Local message identifiers removed from SQLite.
+    pub pruned_message_ids: Vec<MessageId>,
+    /// Number of threads that became empty and were deleted.
+    pub pruned_thread_count: usize,
+    /// Content-addressed blob hashes no longer referenced by any message or attachment.
+    pub unreferenced_blob_hashes: Vec<BlobHash>,
+}
+
 /// Paginated query specification for virtualized thread lists (`120Hz` scrolling).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListQuery {
@@ -941,6 +952,142 @@ impl VaultPool {
         )?;
         tx.commit()?;
         Ok(removed > 0)
+    }
+
+    /// Prunes locally cached external-account messages older than `cutoff_ms` from SQLite while
+    /// preserving all `LocalOnly` account mail, starred (`FLAGGED`) messages, drafts, and outbox
+    /// messages. Never modifies remote mail servers.
+    ///
+    /// Empty threads are removed cleanly and partially pruned threads have their summaries
+    /// recomputed atomically. Returns the deleted [`MessageId`]s and any now-unreferenced
+    /// [`BlobHash`]es ready for batched scrubbing from [`crate::BlobStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on database or column re-encryption failure.
+    pub fn prune_external_messages_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<LocalRetentionPruneReport, StoreError> {
+        let _preempt = self.gate.enter_ui();
+        let mut conn = self
+            .ui_writer
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let protected_flags = i64::from((MessageFlags::FLAGGED | MessageFlags::DRAFT).bits());
+        let candidates: Vec<(String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.thread_id, m.raw_blob_hash
+                 FROM messages m
+                 INNER JOIN accounts a ON a.id = m.account_id
+                 WHERE a.provider != 'local_only'
+                   AND m.date_ms < ?1
+                   AND (m.flags & ?2) = 0
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM message_mailboxes mm
+                       INNER JOIN mailboxes mb ON mb.id = mm.mailbox_id
+                       WHERE mm.message_id = m.id
+                         AND mb.role IN ('drafts', 'outbox')
+                   )",
+            )?;
+            let mapped = stmt.query_map(params![cutoff_ms, protected_flags], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+
+        if candidates.is_empty() {
+            tx.commit()?;
+            return Ok(LocalRetentionPruneReport::default());
+        }
+
+        let mut candidate_blobs: HashSet<String> = HashSet::new();
+        let mut affected_threads: HashSet<String> = HashSet::new();
+        let mut pruned_message_ids: Vec<MessageId> = Vec::with_capacity(candidates.len());
+
+        {
+            let mut att_blob_stmt = tx.prepare(
+                "SELECT blob_hash FROM attachments WHERE message_id = ?1 AND blob_hash IS NOT NULL",
+            )?;
+            let mut del_links_stmt =
+                tx.prepare("DELETE FROM message_mailboxes WHERE message_id = ?1")?;
+            let mut del_atts_stmt = tx.prepare("DELETE FROM attachments WHERE message_id = ?1")?;
+            let mut del_msg_stmt = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
+
+            for (msg_id, thread_id, raw_blob_hash) in candidates {
+                if let Some(hash) = raw_blob_hash
+                    && !hash.is_empty()
+                {
+                    candidate_blobs.insert(hash);
+                }
+                let att_hashes =
+                    att_blob_stmt.query_map(params![&msg_id], |r| r.get::<_, String>(0))?;
+                for hash in att_hashes {
+                    let h = hash?;
+                    if !h.is_empty() {
+                        candidate_blobs.insert(h);
+                    }
+                }
+                del_links_stmt.execute(params![&msg_id])?;
+                del_atts_stmt.execute(params![&msg_id])?;
+                let removed = del_msg_stmt.execute(params![&msg_id])?;
+                if removed > 0 {
+                    affected_threads.insert(thread_id);
+                    pruned_message_ids.push(MessageId::new(msg_id));
+                }
+            }
+        }
+
+        let mut pruned_thread_count = 0usize;
+        for thread_id_str in affected_threads {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                params![&thread_id_str],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                let deleted_th =
+                    tx.execute("DELETE FROM threads WHERE id = ?1", params![&thread_id_str])?;
+                if deleted_th > 0 {
+                    pruned_thread_count += 1;
+                }
+            } else {
+                refresh_thread_summary_tx(&tx, &self.crypto, &ThreadId::new(thread_id_str))?;
+            }
+        }
+
+        let mut unreferenced_blob_hashes = Vec::new();
+        {
+            let mut ref_check_stmt = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE raw_blob_hash = ?1)
+                     OR EXISTS(SELECT 1 FROM attachments WHERE blob_hash = ?1)",
+            )?;
+            for hash in candidate_blobs {
+                let still_referenced: i64 =
+                    ref_check_stmt.query_row(params![&hash], |r| r.get(0))?;
+                if still_referenced == 0 {
+                    unreferenced_blob_hashes.push(BlobHash::new(hash));
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(LocalRetentionPruneReport {
+            pruned_message_ids,
+            pruned_thread_count,
+            unreferenced_blob_hashes,
+        })
     }
 
     /// Fetches and decrypts a single [`MessageRecord`] by its local [`MessageId`].

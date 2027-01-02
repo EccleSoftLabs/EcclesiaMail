@@ -121,9 +121,11 @@ pub fn App() -> impl IntoElement {
                 }
                 store.schedule_startup_update_check();
                 store.wake_due_snoozed_threads();
-                store.start_background_push_watchers();
-                if data_dir().is_some() && store.has_connected_external_account() {
-                    store.check_mail();
+                if store.sync_mode.get_untracked() == ecclesiamail_core::SyncMode::Auto {
+                    store.start_background_push_watchers();
+                    if data_dir().is_some() && store.has_connected_external_account() {
+                        store.check_mail();
+                    }
                 }
 
                 effect(move || {
